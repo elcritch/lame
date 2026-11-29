@@ -1,0 +1,12 @@
+# Wayland protocol sources
+
+Lame builds its server bindings from these unmodified protocol descriptions. Both XML files contain their upstream copyright and permission notices.
+
+| File | Upstream release | SHA-256 |
+| --- | --- | --- |
+| `wayland.xml` | [Wayland 1.24.0](https://github.com/wayland-mirror/wayland/blob/736d12ac67c20c60dc406dc49bb06be878501f86/protocol/wayland.xml) | `60abb5864546288a660f3d8af0c838fc87c85bb386582da23e52cb8476e9adbf` |
+| `xdg-shell.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/stable/xdg-shell/xdg-shell.xml) | `9d9e27038ca722f159a361293f8c6cd270dab907ab52de5b8ecfbb8d6b9651c2` |
+
+Run `nim r --outdir:build tools/waylandscan.nim` from the repository root to regenerate the checked-in Nim source. Add `--check` after the scanner filename to compare it with a fresh generation. The scanner uses the Nim standard library and runs offline.
+
+The XML reader follows the MIT-licensed schema parser in panno8M's `wayland-nim`. Lame’s emitter generates server-side wire operations in Nim. [Original scanner](https://github.com/panno8M/wayland-nim/blob/c58e58bd6fd6c646cf78f4bf586c655d9f7419d7/src/wayland/scanner.nim) · [Scanner license](wayland-nim-LICENSE)

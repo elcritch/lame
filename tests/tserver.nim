@@ -1,0 +1,144 @@
+import std/[os, posix, tables, tempfiles, unittest]
+import lame/[server, transport, wire]
+import fixtures/localclient
+
+suite "Wayland display over a Unix socket":
+  test "two clients can discover globals, bind an output and reuse the same IDs":
+    let dir = createTempDir("lame-", "")
+    defer:
+      removeDir(dir)
+    let path = dir / "display"
+    let display = newDisplayServer(path, 800, 600)
+    defer:
+      display.close()
+    let a = connectClient(path)
+    defer:
+      a.close()
+    let b = connectClient(path)
+    defer:
+      b.close()
+    for peer in [a, b]:
+      let globals = peer.discover(display)
+      check globals.len == 3
+      peer.bindGlobal(globals["wl_output"], "wl_output", 3)
+      peer.exchange(display)
+      discard peer.event(3, 0) # geometry
+      let mode = peer.event(3, 1)
+      var offset = HeaderSize
+      check readUint(mode, offset) == 3 # current and preferred
+      check readUint(mode, offset) == 800
+      check readUint(mode, offset) == 600
+    check display.clientCount == 2
+    a.close()
+    b.close()
+    display.step(0)
+    check display.clientCount == 0
+
+  test "a protocol error disconnects only the faulty client":
+    let dir = createTempDir("lame-", "")
+    defer:
+      removeDir(dir)
+    let path = dir / "display"
+    let display = newDisplayServer(path)
+    defer:
+      display.close()
+    let faulty = connectClient(path)
+    defer:
+      faulty.close()
+    let globals = faulty.discover(display)
+    faulty.bindGlobal(globals["wl_output"], "wl_output", 3, version = 2)
+    faulty.exchange(display)
+    let err = faulty.event(1, 0)
+    var offset = HeaderSize
+    check readUint(err, offset) == 2
+    check readUint(err, offset) == 0
+    check readString(err, offset).len > 0
+    check display.clientCount == 0
+    let peer = connectClient(path)
+    defer:
+      peer.close()
+    check "wl_output" in peer.discover(display)
+
+  test "a socket path is locked and regular files survive failed startup":
+    let dir = createTempDir("lame-", "")
+    defer:
+      removeDir(dir)
+    let path = dir / "display"
+    let display = newDisplayServer(path)
+    defer:
+      display.close()
+    expect OSError:
+      discard newDisplayServer(path)
+    let peer = connectClient(path)
+    defer:
+      peer.close()
+    check "wl_shm" in peer.discover(display)
+    display.close()
+    writeFile(path, "keep")
+    expect OSError:
+      discard newDisplayServer(path)
+    check readFile(path) == "keep"
+    removeFile(path)
+    let reopened = newDisplayServer(path)
+    reopened.close()
+
+  test "a commit snapshots the pixels of a buffer whose pool was destroyed":
+    let frame = captureFixtureFrame()
+    check frame.pixels.len == fixtureWidth * fixtureHeight
+
+  test "a half-closed pipeline drains across poll steps while a second client syncs":
+    let dir = createTempDir("lame-", "")
+    defer:
+      removeDir(dir)
+    let path = dir / "display"
+    let display = newDisplayServer(path)
+    defer:
+      display.close()
+    let busy = connectClient(path)
+    defer:
+      busy.close()
+    let other = connectClient(path)
+    defer:
+      other.close()
+    for id in 2'u32 .. 97'u32:
+      busy.request(1, 0, [id])
+    while busy.wantsWrite:
+      busy.flush()
+    require shutdown(SocketHandle(busy.socketFd), SHUT_WR) == 0
+    other.request(1, 0, [2'u32])
+    other.exchange(display)
+    discard other.event(2, 0)
+    discard other.event(1, 1)
+    for tick in 0 ..< 12:
+      display.step(0)
+    discard busy.readAvailable()
+    for id in 2'u32 .. 97'u32:
+      discard busy.event(id, 0)
+      let deleted = busy.event(1, 1)
+      var pos = HeaderSize
+      check readUint(deleted, pos) == id
+    check display.clientCount == 1
+
+  test "a frame observer can close its display during dispatch":
+    let dir = createTempDir("lame-", "")
+    defer:
+      removeDir(dir)
+    let path = dir / "display"
+    var display: DisplayServer
+    display = newDisplayServer(
+      path,
+      onCommit = proc(commit: SurfaceCommit) =
+        display.close(),
+    )
+    defer:
+      display.close()
+    let peer = connectClient(path)
+    defer:
+      peer.close()
+    peer.attachFixture(display)
+    peer.request(5, 6)
+    peer.flush()
+    display.step(0)
+    check display.clientCount == 0
+    expect ValueError:
+      display.step(0)

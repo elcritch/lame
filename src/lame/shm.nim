@@ -1,0 +1,166 @@
+## Read client-owned Wayland shared-memory buffers into a compositor-owned frame.
+## Pools borrow the supplied file descriptor and retain their own duplicate.
+
+import std/[oserrors, posix]
+
+when cpuEndian == bigEndian:
+  import std/endians
+
+const
+  ShmArgb8888* = 0'u32
+  ShmXrgb8888* = 1'u32
+  ShmInvalidFormat* = 0'u32
+  ShmInvalidStride* = 1'u32
+  ShmInvalidFd* = 2'u32
+  MaxShmDimension* = 16_384 ## Maximum width or height accepted by the CPU reader.
+  MaxShmFrameBytes* = 128 * 1024 * 1024 ## Maximum bytes copied for one frame.
+
+# Nim 2.2's POSIX bindings alias this command to F_DUPFD on some hosts.
+var dupFdCloExec {.importc: "F_DUPFD_CLOEXEC", header: "<fcntl.h>".}: cint
+
+type
+  ShmError* = object of ValueError
+    code*: uint32 ## Wayland wl_shm error code.
+
+  PoolState = object
+    fd: cint = -1
+    size: int32
+
+  ShmPool* = ref PoolState ## A pool and all its buffers share one descriptor.
+
+  ShmBuffer* = ref object
+    ## Layout within a retained pool. The client may reuse the bytes after release.
+    pool: ShmPool
+    offset, width, height, stride: int32
+    format: uint32
+
+  ShmFrame* = object
+    ## Packed, top-down pixels in host uint32 values with premultiplied ARGB.
+    width*, height*: int
+    pixels*: seq[uint32]
+
+proc `=destroy`(pool: PoolState) =
+  if pool.fd >= 0:
+    discard posix.close(pool.fd)
+
+proc `=wasMoved`(pool: var PoolState) =
+  pool.fd = -1
+  pool.size = 0
+
+proc `=copy`(dest: var PoolState, src: PoolState) {.error.}
+proc `=dup`(src: PoolState): PoolState {.error.}
+
+proc fail(code: uint32, message: string) {.noreturn, noinline.} =
+  let error = newException(ShmError, message)
+  error.code = code
+  raise error
+
+template retryInterrupted(call: untyped): untyped =
+  block:
+    var rc = call
+    while rc < 0 and errno == EINTR:
+      rc = call
+    rc
+
+proc checkBacking(fd: cint, size: int32) =
+  var info: Stat
+  if retryInterrupted(fstat(fd, info)) < 0:
+    fail(ShmInvalidFd, "unable to inspect shared memory: " & osErrorMsg(osLastError()))
+  if not S_ISREG(info.st_mode) or info.st_size < Off(size):
+    fail(ShmInvalidFd, "shared memory needs a regular file covering the pool")
+
+proc readExactly(fd: cint, destination: pointer, count: int, offset: Off) =
+  let bytes = cast[ptr UncheckedArray[byte]](destination)
+  var done = 0
+  while done < count:
+    let n =
+      retryInterrupted(pread(fd, addr bytes[done], count - done, offset + Off(done)))
+    if n < 0:
+      fail(
+        ShmInvalidFd,
+        "unable to read shared-memory pixels: " & osErrorMsg(osLastError()),
+      )
+    if n == 0:
+      fail(ShmInvalidFd, "unexpected end of shared-memory buffer")
+    done += n
+
+proc initShmPool*(fd: cint, size: int32): ShmPool =
+  ## Borrows a readable file descriptor and retains a close-on-exec duplicate.
+  ## Raises ShmError if the descriptor or declared size is unsuitable.
+  if size <= 0:
+    fail(ShmInvalidStride, "shared-memory pool size must be positive")
+  checkBacking(fd, size)
+  # Exercise the access method while the request still identifies the pool.
+  # A descriptor can pass fstat while disallowing positional reads.
+  var firstByte: byte
+  readExactly(fd, addr firstByte, 1, 0)
+  new(result)
+  result.fd = retryInterrupted(fcntl(fd, dupFdCloExec, 0.cint))
+  if result.fd < 0:
+    fail(
+      ShmInvalidFd,
+      "unable to duplicate shared-memory descriptor: " & osErrorMsg(osLastError()),
+    )
+  result.size = size
+
+proc resize*(pool: ShmPool, size: int32) =
+  ## Extends the pool after the client has grown the file. A failed resize
+  ## leaves the previously accepted size in effect.
+  if pool == nil or size < pool.size:
+    fail(ShmInvalidFd, "shared-memory pool must exist and can only grow")
+  checkBacking(pool.fd, size)
+  pool.size = size
+
+proc createBuffer*(
+    pool: ShmPool, offset, width, height, stride: int32, format: uint32
+): ShmBuffer =
+  ## Checks the client-specified layout, including final row padding. Retains
+  ## the pool so the protocol pool object may be destroyed immediately.
+  if pool == nil:
+    fail(ShmInvalidFd, "missing shared-memory pool")
+  if format != ShmArgb8888 and format != ShmXrgb8888:
+    fail(ShmInvalidFormat, "unsupported shared-memory pixel format")
+  if offset < 0 or width <= 0 or height <= 0 or
+      int64(stride) < int64(width) * sizeof(uint32):
+    fail(ShmInvalidStride, "invalid shared-memory buffer dimensions or stride")
+  if width > MaxShmDimension or height > MaxShmDimension or
+      int64(width) * height > MaxShmFrameBytes div sizeof(uint32):
+    fail(ShmInvalidStride, "shared-memory buffer exceeds the frame size limit")
+  if int64(offset) + int64(stride) * height > pool.size:
+    fail(ShmInvalidStride, "shared-memory buffer extends past the pool")
+  result = ShmBuffer(
+    pool: pool,
+    offset: offset,
+    width: width,
+    height: height,
+    stride: stride,
+    format: format,
+  )
+
+proc readFrame*(buffer: ShmBuffer): ShmFrame =
+  ## Copies the current pixel contents without changing the descriptor's seek
+  ## offset. A truncated file raises ShmError. Reuse of the client buffer
+  ## leaves frames already returned to the compositor intact.
+  if buffer == nil or buffer.pool == nil:
+    fail(ShmInvalidFd, "missing shared-memory buffer")
+  checkBacking(buffer.pool.fd, buffer.pool.size)
+  let
+    width = int(buffer.width)
+    height = int(buffer.height)
+    rowBytes = width * sizeof(uint32)
+  var pixels = newSeqUninit[uint32](width * height)
+  if rowBytes == buffer.stride:
+    readExactly(buffer.pool.fd, addr pixels[0], rowBytes * height, Off(buffer.offset))
+  else:
+    for y in 0 ..< height:
+      let offset = Off(buffer.offset) + Off(y) * Off(buffer.stride)
+      readExactly(buffer.pool.fd, addr pixels[y * width], rowBytes, offset)
+  # Both wl_shm formats store little-endian pixels in shared memory.
+  when cpuEndian == bigEndian:
+    for pixel in pixels.mitems:
+      let raw = pixel
+      littleEndian32(addr pixel, addr raw)
+  if buffer.format == ShmXrgb8888:
+    for pixel in pixels.mitems:
+      pixel = pixel or 0xff000000'u32
+  ShmFrame(width: width, height: height, pixels: pixels)

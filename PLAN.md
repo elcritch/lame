@@ -1,6 +1,6 @@
 # A Wayland server in pure Nim
 
-Build a reusable Wayland server with a CPU framebuffer that we can inspect in tests and display in a native macOS window. The first end-to-end target is a local test client sending a shared-memory buffer over a Unix socket and Lame presenting its pixels through Siwin and MetalX. The initial checkout includes a message-header decoder and a one-frame display smoke test.
+Build a reusable Wayland server with a CPU framebuffer that we can inspect in tests and display in a native macOS window. The first end-to-end path works locally. A test client passes a shared-memory file over a Unix socket, commits a roleless surface, and the native test displays the copied pixels through Siwin and MetalX. The headless executable also supports independent processes.
 
 Nim owns the wire codec, dispatch, objects, shell state, and composition. The protocol library uses `std/posix` for Unix IPC. Later, Weston's unmodified `weston-simple-shm` provides an independent Linux check. It binds version 1 of `wl_compositor`, `wl_shm`, and `xdg_wm_base` and exercises descriptor passing, configure, buffer reuse, and frame pacing. [Weston client source](https://github.com/wayland-mirror/weston/blob/14.0.2/clients/simple-shm.c)
 
@@ -42,6 +42,8 @@ For cooperation between processes we control, Thetos can export a `TrieVec[uint3
 
 ## Implementation order
 
+The generated bindings, Unix stream transport, registry and virtual output, and shared-memory attachment path are implemented. The current surface observer receives committed attachments. Shell roles, input and opaque-region state for mapped surfaces, composition of multiple surfaces, and frame callbacks driven by repaint remain in the rendering milestones below.
+
 ### 1. Generate Nim bindings and test the wire format
 
 Adapt the panno8M schema reader in `tools/waylandscan.nim` and generate typed request decoders, event encoders, and interface tables. Preserve XML declaration order for opcodes within each direction, argument types and nullability, destructor flags, and `since` versions. Handle the untyped `new_id` in `wl_registry.bind`, which carries an interface name and version before the ID.
@@ -74,6 +76,6 @@ Clip and blend mapped surfaces into one CPU framebuffer. Drive repaint from a mo
 
 ## Development and next backends
 
-Run `nim test` for protocol fixtures, `nim testAll` for memory-manager coverage, and `nim testLocal` for a real Siwin window and Metal command buffer. Next, feed the XML-generated request decoder from a Unix socket pair on macOS, then feed committed pixels to the presenter. Keep a CPU framebuffer assertion alongside the display test so rendering errors can be reproduced with exact pixel values.
+Run `nim test` for protocol and socket fixtures, `nim testAll` for memory-manager coverage, and `nim testLocal` to compare the Metal drawable with a Wayland client's committed pixels. Next, implement the initial xdg-shell toplevel handshake and drive frame callbacks from repaint so an independent window client can map and redraw.
 
 Once the headless target passes, add a nested backend that presents its framebuffer as a shared-memory surface to an existing Wayland compositor. Reuse the codec and generate the client side for that connection. Forward host input through `wl_seat` with pointer and keyboard focus. A standalone Linux backend can then reuse the same server and renderer with DRM/KMS for display, session-managed device access, and evdev for input.

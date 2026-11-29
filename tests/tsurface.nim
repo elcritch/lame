@@ -1,0 +1,140 @@
+import std/[endians, options, os, posix, tempfiles, unittest]
+import lame/[server, shm, transport, wire]
+import fixtures/localclient
+
+template withPendingSurface(peer, server, commits, body: untyped) =
+  block:
+    let dir = createTempDir("lame-", "")
+    defer:
+      removeDir(dir)
+    var commits: seq[SurfaceCommit]
+    let path = dir / "display"
+    let server = newDisplayServer(
+      path,
+      onCommit = proc(change: SurfaceCommit) =
+        commits.add(change),
+    )
+    defer:
+      server.close()
+    let peer = connectClient(path)
+    defer:
+      peer.close()
+    # Object 5 has a pending attachment to buffer 7. Its pool ID 6 is reusable.
+    peer.attachFixture(server)
+    body
+
+template withSecondBuffer(peer, pixel, file, body: untyped) =
+  block:
+    let (file, path) = createTempFile("lame-", ".bin")
+    defer:
+      file.close()
+    removeFile(path)
+    let value = pixel
+    var le: uint32
+    littleEndian32(addr le, addr value)
+    doAssert file.writeBuffer(addr le, sizeof(le)) == sizeof(le)
+    file.flushFile()
+    peer.request(4, 0, [6'u32, 4], [getFileHandle(file)])
+    peer.request(6, 0, [8'u32, 0, 1, 1, 4, ShmArgb8888])
+    peer.request(6, 1)
+    body
+
+proc deletedId(peer: Transport): uint32 =
+  let event = peer.event(1, 1)
+  var pos = HeaderSize
+  readUint(event, pos)
+
+proc checkProtocolError(peer: Transport, objectId, code: uint32) =
+  let event = peer.event(1, 0)
+  var pos = HeaderSize
+  check readUint(event, pos) == objectId
+  check readUint(event, pos) == code
+  check readString(event, pos).len > 0
+
+suite "core surface attachments and resource lifetime":
+  test "the last attach wins and only its buffer is released":
+    withPendingSurface(peer, server, commits):
+      const pixel = 0xff7ab35c'u32
+      withSecondBuffer(peer, pixel, backing):
+        peer.request(5, 1, [8'u32, cast[uint32](-3'i32), 4])
+      peer.exchange(server)
+      check peer.deletedId() == 6
+      check peer.peekHeader().isNone
+      check commits.len == 0
+
+      peer.request(5, 6) # commit
+      peer.request(5, 6) # no pending attachment
+      peer.exchange(server)
+      discard peer.event(8, 0) # buffer.release
+      check peer.peekHeader().isNone
+      require commits.len == 1
+      check commits[0].x == -3 and commits[0].y == 4
+      check commits[0].frame.get.pixels == @[pixel]
+
+  test "a null attachment removes the committed contents on the following commit":
+    withPendingSurface(peer, server, commits):
+      peer.request(5, 6)
+      peer.exchange(server)
+      discard peer.event(7, 0)
+      require commits.len == 1
+      require commits[0].frame.isSome
+
+      peer.request(5, 1, [0'u32, 0, 0])
+      peer.exchange(server)
+      check commits.len == 1
+      peer.request(5, 6)
+      peer.exchange(server)
+      require commits.len == 2
+      check commits[1].frame.isNone
+      check commits[0].frame.get.pixels[0] == fixturePixel(0, 0)
+      check peer.peekHeader().isNone
+
+  test "a destroyed pending buffer never releases an unrelated object reusing its ID":
+    withPendingSurface(peer, server, commits):
+      peer.request(7, 0) # destroy wl_buffer
+      peer.exchange(server)
+      check peer.deletedId() == 7
+      peer.request(3, 1, [7'u32]) # reuse 7 as a wl_region
+      peer.request(5, 6)
+      peer.request(1, 0, [6'u32]) # sync pins the event order
+      peer.exchange(server)
+      discard peer.event(6, 0) # callback.done must be the first event
+      check peer.deletedId() == 6
+      check peer.peekHeader().isNone
+
+  test "a request introduced after surface v1 raises a display invalid_method error":
+    withPendingSurface(peer, server, commits):
+      peer.request(5, 8, [2'u32]) # set_buffer_scale requires v3
+      peer.exchange(server)
+      peer.checkProtocolError(1, 1)
+      check server.clientCount == 0
+      check commits.len == 0
+
+  test "a surface factory rejects a gap before a newly allocated client ID":
+    withPendingSurface(peer, server, commits):
+      peer.request(3, 0, [9'u32]) # ID 8 has never existed
+      peer.exchange(server)
+      peer.checkProtocolError(1, 0)
+      check server.clientCount == 0
+
+  test "truncation after attach reports the buffer or the display when its ID is reused":
+    for destroyed in [false, true]:
+      withPendingSurface(peer, server, commits):
+        withSecondBuffer(peer, 0xffaabbcc'u32, backing):
+          peer.request(5, 1, [8'u32, 0, 0])
+          peer.exchange(server)
+          check peer.deletedId() == 6
+          if destroyed:
+            peer.request(8, 0)
+            peer.exchange(server)
+            check peer.deletedId() == 8
+            peer.request(3, 1, [8'u32]) # a replacement wl_region
+          require ftruncate(getFileHandle(backing), Off(0)) == 0
+          peer.request(5, 6)
+          peer.exchange(server)
+          if destroyed:
+            peer.checkProtocolError(1, 3) # wl_display.implementation
+          else:
+            peer.checkProtocolError(8, ShmInvalidFd)
+          check server.clientCount == 0
+          check commits.len == 0

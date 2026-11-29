@@ -1,5 +1,8 @@
-## Wayland server protocol primitives.
+## Wayland protocol codecs and the POSIX display server.
 
-import lame/wire
+import lame/[protocol, wire]
+export protocol, wire
 
-export wire
+when defined(posix):
+  import lame/[server, shm]
+  export server, shm

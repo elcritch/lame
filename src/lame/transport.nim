@@ -1,0 +1,338 @@
+## Nonblocking Wayland traffic on a connected Unix stream socket.
+## Each connection belongs to one event loop. Bytes and descriptors have
+## separate FIFO queues because their positions in the stream can differ.
+
+import std/[deques, options, oserrors, posix]
+import ./wire
+
+const
+  MaxQueuedBytes = 1024 * 1024
+  MaxQueuedFds = 256
+  MaxOutgoingChunks = 4096
+  MaxSendFds = 253 # Linux SCM_MAX_FD per sendmsg.
+  # XNU externalizes rights before copying the control message to userspace.
+  # Receive its full UIPC_MAX_CMSG_FD batch before applying our queue limit.
+  MaxReceiveFds = 512
+  ChunkSize = 16 * 1024
+  PumpBytes = 64 * 1024
+  PumpCalls = 32
+
+# Machine-word alignment is sufficient for cmsghdr on Darwin and Linux.
+type ControlBuffer =
+  array[MaxReceiveFds * sizeof(cint) div sizeof(csize_t) + 8, csize_t]
+
+# Some Nim POSIX platform modules bind F_DUPFD_CLOEXEC to F_DUPFD.
+var dupCloexec {.importc: "F_DUPFD_CLOEXEC", header: "<fcntl.h>".}: cint
+when defined(linux):
+  var recvFlags {.importc: "MSG_CMSG_CLOEXEC", header: "<sys/socket.h>".}: cint
+else:
+  const recvFlags = 0.cint
+
+type OwnedFd = object
+  number: cint
+  active: bool
+
+proc `=destroy`(fd: OwnedFd) =
+  if fd.active:
+    discard posix.close(fd.number)
+
+proc `=wasMoved`(fd: var OwnedFd) =
+  fd.active = false
+
+proc `=copy`(target: var OwnedFd, source: OwnedFd) {.error.}
+proc `=dup`(fd: OwnedFd): OwnedFd {.error.}
+
+func own(fd: cint): OwnedFd =
+  OwnedFd(number: fd, active: fd >= 0)
+
+type
+  IncomingMessage* = ref object
+    ## Complete wire frame. The message keeps its descriptors alive until
+    ## closeFds, takeFd, or destruction of the last handle.
+    bytes*: seq[byte]
+    descriptors: seq[OwnedFd]
+
+  OutgoingChunk = object
+    bytes: seq[byte]
+    offset: int
+    descriptors: seq[OwnedFd]
+
+  Transport* = ref object
+    socket: OwnedFd
+    eof: bool
+    input: seq[byte]
+    head: int
+    descriptors: Deque[OwnedFd]
+    output: Deque[OutgoingChunk]
+    queuedBytes, queuedFds: int
+
+template retryEintr(call: untyped): untyped =
+  block:
+    var n = call
+    while n == -1 and errno == EINTR:
+      n = call
+    n
+
+proc closeOnExec(fd: cint) =
+  let flags = retryEintr(fcntl(fd, F_GETFD))
+  if flags < 0 or retryEintr(fcntl(fd, F_SETFD, flags or FD_CLOEXEC)) < 0:
+    raiseOSError(osLastError())
+
+proc newTransport*(fd: cint): Transport =
+  ## Takes ownership of a connected Unix stream socket, including on failure.
+  var socket = own(fd)
+  closeOnExec(fd)
+  var
+    kind: cint
+    kindLen = SockLen(sizeof(kind))
+    peer: Sockaddr_storage
+    peerLen = SockLen(sizeof(peer))
+  if retryEintr(
+    getsockopt(SocketHandle(fd), SOL_SOCKET, SO_TYPE, addr kind, addr kindLen)
+  ) < 0 or
+      retryEintr(
+        getpeername(SocketHandle(fd), cast[ptr SockAddr](addr peer), addr peerLen)
+      ) < 0:
+    raiseOSError(osLastError())
+  if kind != SOCK_STREAM or cint(peer.ss_family) != AF_UNIX:
+    raise newException(
+      ValueError, "Wayland transport requires a connected Unix stream socket"
+    )
+  let flags = retryEintr(fcntl(fd, F_GETFL))
+  if flags < 0 or retryEintr(fcntl(fd, F_SETFL, flags or O_NONBLOCK)) < 0:
+    raiseOSError(osLastError())
+  when defined(macosx):
+    var enabled = 1.cint
+    if retryEintr(
+      setsockopt(
+        SocketHandle(fd),
+        SOL_SOCKET,
+        SO_NOSIGPIPE,
+        addr enabled,
+        SockLen(sizeof(enabled)),
+      )
+    ) < 0:
+      raiseOSError(osLastError())
+  Transport(socket: move(socket))
+
+func socketFd*(t: Transport): cint =
+  ## Borrows the socket for poll. Returns -1 after close.
+  if t != nil and t.socket.active: t.socket.number else: -1
+
+proc close*(t: Transport) =
+  ## Closes the socket and all descriptors still queued in either direction.
+  if t != nil:
+    reset(t.socket)
+    t.descriptors.clear()
+    t.output.clear()
+    t.queuedBytes = 0
+    t.queuedFds = 0
+    t.input.setLen(0)
+    t.head = 0
+    t.eof = true
+
+proc fds*(message: IncomingMessage): seq[cint] =
+  ## Borrows descriptor numbers in wire order. A transferred entry is -1.
+  for fd in message.descriptors:
+    result.add(if fd.active: fd.number else: -1)
+
+proc takeFd*(message: IncomingMessage, index: int): cint =
+  ## Transfers one descriptor to the caller.
+  if index < 0 or index >= message.descriptors.len or
+      not message.descriptors[index].active:
+    raise newException(ValueError, "descriptor is unavailable")
+  result = message.descriptors[index].number
+  message.descriptors[index].active = false
+
+proc closeFds*(message: IncomingMessage) =
+  ## Closes this message's remaining descriptors. Safe to call repeatedly.
+  message.descriptors.setLen(0)
+
+proc collectDescriptors(message: var Tmsghdr): seq[OwnedFd] =
+  # Adopt all complete SCM_RIGHTS entries before reporting truncation or
+  # making any fallible fcntl calls.
+  let headerBytes = int(CMSG_LEN(0))
+  let controlEnd = cast[uint](message.msg_control) + uint(message.msg_controllen)
+  var complete = (message.msg_flags and MSG_CTRUNC) == 0
+  var header = CMSG_FIRSTHDR(addr message)
+  while header != nil:
+    let remaining = int(controlEnd - cast[uint](header))
+    if remaining < headerBytes or int(header.cmsg_len) < headerBytes:
+      complete = false
+      break
+    let length = min(int(header.cmsg_len), remaining)
+    if header.cmsg_level == SOL_SOCKET and header.cmsg_type == SCM_RIGHTS:
+      let dataBytes = length - headerBytes
+      let data = cast[ptr UncheckedArray[cint]](CMSG_DATA(header))
+      for i in 0 ..< dataBytes div sizeof(cint):
+        result.add(own(data[i]))
+      if dataBytes mod sizeof(cint) != 0:
+        complete = false
+    if int(header.cmsg_len) > remaining:
+      complete = false
+      break
+    header = CMSG_NXTHDR(addr message, header)
+  if not complete:
+    raise newException(ValueError, "truncated socket control data")
+  when not defined(linux):
+    for fd in result:
+      closeOnExec(fd.number)
+
+proc appendInput(t: Transport, bytes: openArray[byte]) =
+  let pending = t.input.len - t.head
+  if bytes.len > MaxQueuedBytes - pending:
+    raise newException(ValueError, "Wayland input queue is full")
+  if t.head > 0 and (t.head >= pending or t.input.len + bytes.len > MaxQueuedBytes):
+    moveMem(addr t.input[0], addr t.input[t.head], pending)
+    t.input.setLen(pending)
+    t.head = 0
+  t.input.add(bytes)
+
+proc readAvailable*(t: Transport): bool =
+  ## Reads a bounded batch without waiting. False means EOF. Dispatch buffered
+  ## frames before disconnecting. Socket errors and queue overflow are fatal.
+  if t.eof:
+    return false
+  var buffer: array[ChunkSize, byte]
+  var receivedBytes = 0
+  try:
+    for attempt in 0 ..< PumpCalls:
+      var control: ControlBuffer
+      var iov = IOVec(
+        iov_base: addr buffer[0],
+        iov_len: csize_t(min(buffer.len, PumpBytes - receivedBytes)),
+      )
+      var message =
+        Tmsghdr(msg_iov: addr iov, msg_iovlen: 1, msg_control: addr control[0])
+      message.msg_controllen = typeof(message.msg_controllen)(sizeof(control))
+      let count = recvmsg(SocketHandle(t.socketFd), addr message, recvFlags)
+      if count < 0:
+        let error = osLastError()
+        if error == OSErrorCode(EINTR):
+          continue
+        if error == OSErrorCode(EAGAIN) or error == OSErrorCode(EWOULDBLOCK):
+          break
+        raiseOSError(error)
+      var delivered = collectDescriptors(message)
+      if count == 0 and delivered.len == 0:
+        t.eof = true
+        return false
+      if delivered.len > MaxQueuedFds - t.descriptors.len:
+        raise newException(ValueError, "too many queued Wayland descriptors")
+      if count > 0:
+        t.appendInput(buffer.toOpenArray(0, count - 1))
+      for fd in delivered.mitems:
+        t.descriptors.addLast(move(fd))
+      receivedBytes += count
+      if receivedBytes == PumpBytes:
+        break
+  except CatchableError:
+    t.close()
+    raise
+  true
+
+proc peekHeader*(t: Transport): Option[MessageHeader] =
+  ## Inspects the next frame without consuming bytes or descriptors.
+  let available = t.input.len - t.head
+  if available < HeaderSize:
+    if t.eof and (available != 0 or t.descriptors.len != 0):
+      raise newException(ValueError, "trailing Wayland bytes or descriptors at EOF")
+    return none(MessageHeader)
+  wire.peekHeader(t.input.toOpenArray(t.head, t.head + HeaderSize - 1))
+
+proc popMessage*(t: Transport, fdCount: int): Option[IncomingMessage] =
+  ## Takes the next frame once its bytes and the signature's descriptors have
+  ## arrived. Raises ValueError if EOF makes completion impossible.
+  if fdCount < 0 or fdCount > MaxQueuedFds:
+    raise newException(ValueError, "invalid Wayland descriptor count")
+  let header = t.peekHeader()
+  if header.isNone:
+    return none(IncomingMessage)
+  let size = int(header.get.size)
+  if t.input.len - t.head < size or t.descriptors.len < fdCount:
+    if t.eof:
+      raise newException(ValueError, "incomplete Wayland message at EOF")
+    return none(IncomingMessage)
+  let message = IncomingMessage(bytes: t.input[t.head ..< t.head + size])
+  for i in 0 ..< fdCount:
+    message.descriptors.add(t.descriptors.popFirst())
+  t.head += size
+  if t.head == t.input.len:
+    t.input.setLen(0)
+    t.head = 0
+  some(message)
+
+func wantsWrite*(t: Transport): bool =
+  ## True while the socket needs writable interest in the event loop.
+  t.output.len != 0
+
+proc enqueue*(t: Transport, bytes: openArray[byte], fds: openArray[cint] = []) =
+  ## Copies stream bytes and duplicates borrowed descriptors. The caller can
+  ## release its originals as soon as this returns.
+  if t.socketFd < 0:
+    raiseOSError(OSErrorCode(EBADF))
+  if bytes.len == 0:
+    if fds.len != 0:
+      raise newException(ValueError, "descriptor transfer requires a data byte")
+    return
+  if bytes.len > MaxQueuedBytes - t.queuedBytes or fds.len > MaxSendFds or
+      fds.len > MaxQueuedFds - t.queuedFds or t.output.len >= MaxOutgoingChunks:
+    raise newException(ValueError, "Wayland output queue is full")
+  var chunk = OutgoingChunk(bytes: @bytes)
+  for fd in fds:
+    let duplicate = retryEintr(fcntl(fd, dupCloexec, 0.cint))
+    if duplicate < 0:
+      raiseOSError(osLastError())
+    chunk.descriptors.add(own(duplicate))
+  t.output.addLast(move(chunk))
+  t.queuedBytes += bytes.len
+  t.queuedFds += fds.len
+
+proc sendChunk(socket: SocketHandle, chunk: OutgoingChunk, budget: int): int =
+  var iov = IOVec(
+    iov_base: addr chunk.bytes[chunk.offset],
+    iov_len: csize_t(min(budget, chunk.bytes.len - chunk.offset)),
+  )
+  var message = Tmsghdr(msg_iov: addr iov, msg_iovlen: 1)
+  var control: ControlBuffer
+  if chunk.descriptors.len != 0:
+    let size = csize_t(chunk.descriptors.len * sizeof(cint))
+    let space = CMSG_SPACE(size)
+    doAssert space <= csize_t(sizeof(control))
+    message.msg_control = addr control[0]
+    message.msg_controllen = typeof(message.msg_controllen)(space)
+    let header = CMSG_FIRSTHDR(addr message)
+    header.cmsg_len = typeof(header.cmsg_len)(CMSG_LEN(size))
+    header.cmsg_level = SOL_SOCKET
+    header.cmsg_type = SCM_RIGHTS
+    let data = cast[ptr UncheckedArray[cint]](CMSG_DATA(header))
+    for i in 0 ..< chunk.descriptors.len:
+      data[i] = chunk.descriptors[i].number
+  sendmsg(socket, addr message, MSG_NOSIGNAL)
+
+proc flush*(t: Transport) =
+  ## Sends a bounded batch. EAGAIN leaves bytes queued for the next writable
+  ## notification. A successful short send transfers its descriptors once.
+  var sentBytes = 0
+  for attempt in 0 ..< PumpCalls:
+    if t.output.len == 0 or sentBytes == PumpBytes:
+      break
+    let n = sendChunk(SocketHandle(t.socketFd), t.output[0], PumpBytes - sentBytes)
+    if n < 0:
+      let error = osLastError()
+      if error == OSErrorCode(EINTR):
+        continue
+      if error == OSErrorCode(EAGAIN) or error == OSErrorCode(EWOULDBLOCK):
+        break
+      t.close()
+      raiseOSError(error)
+    if n == 0:
+      t.close()
+      raise newException(IOError, "sendmsg made no progress on a nonempty stream")
+    sentBytes += n
+    t.queuedFds -= t.output[0].descriptors.len
+    t.output[0].descriptors.setLen(0)
+    t.output[0].offset += n
+    if t.output[0].offset == t.output[0].bytes.len:
+      t.queuedBytes -= t.output[0].bytes.len
+      discard t.output.popFirst()
