@@ -1,0 +1,67 @@
+{
+  "items": {
+    "metalx": {
+      "dir": "$deps/metalx",
+      "url": "https://github.com/elcritch/metalx",
+      "commit": "bd03b2bb7a78cb09d090869a4e38ca8e655d20c8",
+      "version": ""
+    },
+    "siwin": {
+      "dir": "$deps/siwin",
+      "url": "https://github.com/levovix0/siwin",
+      "commit": "f578769429494055ced45f0f83a70553b7b75525",
+      "version": ""
+    },
+    "darwin": {
+      "dir": "$deps/darwin",
+      "url": "https://github.com/yglukhov/darwin",
+      "commit": "30d16cf0983124057a57553a0f1f9fd5df525f84",
+      "version": ""
+    },
+    "chroma": {
+      "dir": "$deps/chroma",
+      "url": "https://github.com/treeform/chroma",
+      "commit": "8bf4a0933ff405f83dc3a176199f528601e5b796",
+      "version": ""
+    },
+    "vmath": {
+      "dir": "$deps/vmath",
+      "url": "https://github.com/treeform/vmath",
+      "commit": "7bd9f6e6b23ca3b751be42f20c8025d320881a00",
+      "version": ""
+    }
+  },
+  "nimcfg": [
+    "############# begin Atlas config section ##########",
+    "--noNimblePath",
+    "--path:\"deps/chroma/src\"",
+    "--path:\"deps/darwin\"",
+    "--path:\"deps/metalx/src\"",
+    "--path:\"deps/siwin/src\"",
+    "--path:\"deps/vmath/src\"",
+    "############# end Atlas config section   ##########",
+    ""
+  ],
+  "nimbleFile": {
+    "filename": "lame.nimble",
+    "content": [
+      "version = \"0.1.0\"",
+      "author = \"Jaremy Creechley\"",
+      "description = \"A Wayland display server in Nim\"",
+      "srcDir = \"src\"",
+      "",
+      "requires \"nim >= 2.2.12\"",
+      "",
+      "when defined(macosx):",
+      "  # The local display test presents a frame in a native Cocoa window.",
+      "  requires \"metalx >= 0.4.3\"",
+      "  requires \"siwin >= 1.1.2\"",
+      ""
+    ]
+  },
+  "hostOS": "macosx",
+  "hostCPU": "arm64",
+  "nimVersion": "2.4.2 b27dcb4f70883978e984e427cc24b64eeb7c875f",
+  "gccVersion": "",
+  "clangVersion": ""
+}
