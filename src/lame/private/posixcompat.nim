@@ -18,10 +18,10 @@ type
     ss_family*: TSa_Family
 
   Sockaddr_un* {.importc: "struct sockaddr_un", header: "<sys/un.h>".} = object
-    when defined(macosx):
+    when defined(bsd) or defined(macosx):
       sun_len*: uint8
     sun_family*: TSa_Family
-    when defined(macosx):
+    when defined(bsd) or defined(macosx):
       sun_path*: array[104, char]
     else:
       sun_path*: array[108, char]

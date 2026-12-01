@@ -36,7 +36,7 @@ nim testNimony
 nimony c --path:src --nimcache:build/nimony-cache -o:build/lame-headless examples/headless.nim
 ```
 
-The Nimony build has been tested on Apple silicon macOS. `LameError`, `WireError`, `LameOsError`, `LameIoError`, and `ShmError` are available from `import lame` under both compilers. Use Nim 2 for protocol XML regeneration and the Siwin/MetalX display test.
+The Nimony build has been tested on Apple silicon macOS and FreeBSD amd64. `LameError`, `WireError`, `LameOsError`, `LameIoError`, and `ShmError` are available from `import lame` under both compilers. Use Nim 2 for protocol XML regeneration and the Siwin/MetalX display test.
 
 ## Run the headless server
 
@@ -48,6 +48,15 @@ nim r --outdir:build examples/headless.nim "$runtime_dir/wayland-lame"
 ```
 
 With no argument, the example uses `$XDG_RUNTIME_DIR/wayland-nim-test`. Ctrl+C removes the socket and releases the advisory lock. The reusable `.lock` file stays in the runtime directory.
+
+## Run the Nimony simple-shm client
+
+The port of Weston's sample draws an animated shared-memory pattern and waits for each compositor frame callback. It connects to `WAYLAND_DISPLAY` in `XDG_RUNTIME_DIR` and uses `wayland-0` by default. Pass a frame count to exit after that many callbacks.
+
+```sh
+nimony c --path:src --nimcache:build/nimony-cache -o:build/simple-shm examples/simple_shm.nim
+build/simple-shm 60
+```
 
 ## Try experimental xdg-shell
 

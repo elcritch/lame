@@ -9,6 +9,8 @@ else:
   import lame/private/errors
 
 import std/[os, tables]
+when defined(bsd) or defined(macosx):
+  import std/strutils
 
 import lame/[server, transport, wire]
 import lame/private/oscompat
@@ -97,6 +99,24 @@ suite "Wayland display over a Unix socket":
     removeFile(path)
     let reopened = newDisplayServer(path)
     reopened.close()
+
+  when defined(bsd) or defined(macosx):
+    test "Unix socket paths reserve one byte for the BSD layout terminator":
+      let dir = createTempDir("lame-", "")
+      defer:
+        removeDir(dir)
+      let prefix = dir & "/"
+      let longest = prefix & repeat('x', 103 - prefix.len)
+      let display = newDisplayServer(longest)
+      defer:
+        display.close()
+      let peer = connectClient(longest)
+      defer:
+        peer.close()
+      check "wl_shm" in peer.discover(display)
+      expect WireError:
+        discard newDisplayServer(longest & "x")
+      check not fileExists(longest & "x.lock")
 
   test "a commit snapshots the pixels of a buffer whose pool was destroyed":
     let frame = captureFixtureFrame()
