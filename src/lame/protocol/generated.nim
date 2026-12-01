@@ -1173,6 +1173,52 @@ const interfaces* = [
       MessageInfo(name: "idled", opcode: 0, since: 1),
       MessageInfo(name: "resumed", opcode: 1, since: 1),
     ]),
+  InterfaceInfo(name: "zwp_pointer_constraints_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "lock_pointer", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_locked_pointer_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+        ArgumentInfo(name: "pointer", kind: akObject, interfaceName: "wl_pointer"),
+        ArgumentInfo(name: "region", kind: akObject, nullable: true, interfaceName: "wl_region"),
+        ArgumentInfo(name: "lifetime", kind: akUint, enumName: "lifetime"),
+      ]),
+      MessageInfo(name: "confine_pointer", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_confined_pointer_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+        ArgumentInfo(name: "pointer", kind: akObject, interfaceName: "wl_pointer"),
+        ArgumentInfo(name: "region", kind: akObject, nullable: true, interfaceName: "wl_region"),
+        ArgumentInfo(name: "lifetime", kind: akUint, enumName: "lifetime"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zwp_locked_pointer_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_cursor_position_hint", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "surface_x", kind: akFixed),
+        ArgumentInfo(name: "surface_y", kind: akFixed),
+      ]),
+      MessageInfo(name: "set_region", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "region", kind: akObject, nullable: true, interfaceName: "wl_region"),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "locked", opcode: 0, since: 1),
+      MessageInfo(name: "unlocked", opcode: 1, since: 1),
+    ]),
+  InterfaceInfo(name: "zwp_confined_pointer_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_region", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "region", kind: akObject, nullable: true, interfaceName: "wl_region"),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "confined", opcode: 0, since: 1),
+      MessageInfo(name: "unconfined", opcode: 1, since: 1),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1239,6 +1285,9 @@ func interfaceIndex(name: string): int =
   of "wp_cursor_shape_device_v1": 59
   of "ext_idle_notifier_v1": 60
   of "ext_idle_notification_v1": 61
+  of "zwp_pointer_constraints_v1": 62
+  of "zwp_locked_pointer_v1": 63
+  of "zwp_confined_pointer_v1": 64
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -3879,6 +3928,114 @@ proc encodeExtIdleNotificationV1Idled*(
   result.finishMessage()
 
 proc encodeExtIdleNotificationV1Resumed*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+type ZwpPointerConstraintsV1DestroyRequest* = object
+
+proc decodeZwpPointerConstraintsV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPointerConstraintsV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpPointerConstraintsV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpPointerConstraintsV1LockPointerRequest* = object
+  id*: uint32
+  surface*: uint32
+  pointer*: uint32
+  region*: uint32
+  lifetime*: uint32
+
+proc decodeZwpPointerConstraintsV1LockPointer*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPointerConstraintsV1LockPointerRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpPointerConstraintsV1LockPointerRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  result.pointer = readObjectId(bytes, pos)
+  result.region = readObjectId(bytes, pos, true)
+  result.lifetime = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpPointerConstraintsV1ConfinePointerRequest* = object
+  id*: uint32
+  surface*: uint32
+  pointer*: uint32
+  region*: uint32
+  lifetime*: uint32
+
+proc decodeZwpPointerConstraintsV1ConfinePointer*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPointerConstraintsV1ConfinePointerRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = ZwpPointerConstraintsV1ConfinePointerRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  result.pointer = readObjectId(bytes, pos)
+  result.region = readObjectId(bytes, pos, true)
+  result.lifetime = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpLockedPointerV1DestroyRequest* = object
+
+proc decodeZwpLockedPointerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLockedPointerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpLockedPointerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpLockedPointerV1SetCursorPositionHintRequest* = object
+  surfaceX*: WireFixed
+  surfaceY*: WireFixed
+
+proc decodeZwpLockedPointerV1SetCursorPositionHint*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLockedPointerV1SetCursorPositionHintRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpLockedPointerV1SetCursorPositionHintRequest()
+  result.surfaceX = WireFixed(cast[int32](readUint(bytes, pos)))
+  result.surfaceY = WireFixed(cast[int32](readUint(bytes, pos)))
+  finishRequest(bytes, pos)
+
+type ZwpLockedPointerV1SetRegionRequest* = object
+  region*: uint32
+
+proc decodeZwpLockedPointerV1SetRegion*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLockedPointerV1SetRegionRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = ZwpLockedPointerV1SetRegionRequest()
+  result.region = readObjectId(bytes, pos, true)
+  finishRequest(bytes, pos)
+
+proc encodeZwpLockedPointerV1Locked*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeZwpLockedPointerV1Unlocked*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+type ZwpConfinedPointerV1DestroyRequest* = object
+
+proc decodeZwpConfinedPointerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpConfinedPointerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpConfinedPointerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpConfinedPointerV1SetRegionRequest* = object
+  region*: uint32
+
+proc decodeZwpConfinedPointerV1SetRegion*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpConfinedPointerV1SetRegionRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpConfinedPointerV1SetRegionRequest()
+  result.region = readObjectId(bytes, pos, true)
+  finishRequest(bytes, pos)
+
+proc encodeZwpConfinedPointerV1Confined*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeZwpConfinedPointerV1Unconfined*(
   objectId: uint32
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
