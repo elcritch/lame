@@ -18,13 +18,34 @@ type
 
   Keymap = ref KeymapStorage
 
-  ClipboardSource* = ref object
+  DataSource* = ref object
     clientId*: uint64
-    id*: uint32
+    id*, version*, actions*: uint32
     transport*: Transport
     mimeTypes*: seq[string]
     mimeBytes*: int
     used*, actionsSet*: bool
+
+  DragOfferState* = enum
+    dragEntered
+    dragDropped
+    dragFinished
+    dragInvalidated
+
+  DragOffer* = ref object
+    source*: DataSource
+    id*, version*, serial*, action*: uint32
+    state*: DragOfferState
+    accepted*: bool
+    inAsk*: bool
+    actionAnnounced*: bool
+
+  DragSession* = ref object
+    origin*, target*: Layer
+    icon*: SurfaceIdentity
+    source*: DataSource
+    button*, deviceId*: uint32
+    offer*: DragOffer
 
   WindowGrab* = object
     target*: Layer
@@ -51,8 +72,16 @@ type
     windowGrab*: WindowGrab
     popupGrabs*: seq[PopupGrab]
     switchingWindow*: bool
-    selection*: ClipboardSource
+    selection*: DataSource
+    drag*: DragSession
+    discardDragButtons*: bool ## Suppress releases for buttons consumed by the drag.
     keymap: Keymap
+
+const
+  DragCopy* = 1'u32
+  DragMove* = 2'u32
+  DragAsk* = 4'u32
+  DragActions* = DragCopy or DragMove or DragAsk
 
 proc `=destroy`(map: KeymapStorage) =
   if map.fd >= 0:

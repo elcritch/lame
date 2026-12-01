@@ -1000,11 +1000,18 @@ suite "Wayland clipboard":
       upper.request(dragSource, 2, [1'u32])
       upper.request(dataDeviceId, 0, [dragSource, core, 0'u32, dragSerial])
       upper.exchange(display)
-      discard upper.event(dragSource, 2)
-      check upper.peekHeader().isNone
-      display.click(0)
+      discard upper.event(pointerId, 1)
+      let dragOffer = upper.expectWord(dataDeviceId, 0)
+      check upper.expectWord(dragOffer, 1) == 1
+      discard upper.event(dataDeviceId, 1)
+      display.sendInput(location(pointerMotion, 7))
       upper.receive(display)
-      discard upper.event(pointerId, 3)
+      discard upper.event(dataDeviceId, 2)
+      display.click(0)
+      display.sendInput(location(pointerMotion, 1))
+      upper.receive(display)
+      discard upper.event(dragSource, 2)
+      upper.expectEnter(1)
       let original = focusClipboard(upper, lower, display, 4, utf8Text)
 
       display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
@@ -1043,3 +1050,440 @@ suite "Wayland clipboard":
       lower.receive(display)
       lower.receive(display)
       check lower.expectWord(dataDeviceId, 5) == 0
+
+proc expectDragEnter(
+    peer: Transport, offer, x: uint32, surfaceId = core
+): uint32 {.lameRaises.} =
+  let enter = peer.event(dataDeviceId, 1)
+  var pos = HeaderSize
+  result = enter.readUint(pos)
+  check result != 0
+  check enter.readUint(pos) == surfaceId
+  check enter.readUint(pos) == x * 256
+  check enter.readUint(pos) == 32
+  check enter.readUint(pos) == offer
+
+proc expectDragOffer(
+    peer: Transport, types: openArray[string], actions: uint32, version = 3'u32
+): uint32 {.lameRaises.} =
+  result = peer.expectWord(dataDeviceId, 0)
+  check result >= 0xff00_0000'u32
+  for mime in types:
+    let event = peer.event(result, 0)
+    var pos = HeaderSize
+    check event.readString(pos) == mime
+  if version >= 3:
+    check peer.expectWord(result, 1) == actions
+
+proc acceptDrag(
+    peer: Transport, offer, serial: uint32, mime: Option[string]
+) {.lameRaises.} =
+  var msg = initWireMessage(offer, 0)
+  msg.addUint(serial)
+  msg.addNullableString(mime)
+  msg.finishMessage()
+  peer.enqueue(msg.bytes)
+
+proc expectDragMime(peer: Transport, mime: Option[string]) {.lameRaises.} =
+  let target = peer.event(sourceId, 0)
+  var pos = HeaderSize
+  check target.readNullableString(pos) == mime
+
+proc expectError(peer: Transport, id, code: uint32) {.lameRaises.} =
+  let event = peer.event(1, 0)
+  var pos = HeaderSize
+  check event.readUint(pos) == id
+  check event.readUint(pos) == code
+
+suite "Wayland drag-and-drop":
+  test "negotiate and finish an ask drop across clients while drawing the icon":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      let background = 0xff667788'u32
+      let foreground = 0xff123456'u32
+      lower.mapWindow(
+        display, 6, clipboardCaps, color = background, clipboardVersion = 3
+      )
+      upper.mapWindow(
+        display,
+        2,
+        clipboardCaps,
+        color = foreground,
+        clipboardVersion = 3,
+        bindSubcompositor = true,
+      )
+      display.sendInput(location(pointerEnter, 1))
+      upper.receive(display)
+      upper.expectEnter(1)
+      display.click(1)
+      upper.receive(display)
+      let button = upper.expectWord(pointerId, 3)
+      let icon = sourceId + 1
+      let child = icon + 1
+      let subsurface = child + 1
+      upper.makeSource([plainText, utf8Text])
+      upper.request(sourceId, 2, [7'u32])
+      upper.request(compositor, 0, [icon])
+      upper.request(compositor, 0, [child])
+      upper.request(subcompositorId, 1, [subsurface, child, icon])
+      upper.request(subsurface, 1, [1'u32, 1'u32])
+      upper.request(child, 1, [buffer, 0, 0])
+      upper.request(child, 6)
+      upper.request(icon, 1, [buffer, 0, 0])
+      upper.request(icon, 6)
+      upper.request(dataDeviceId, 0, [sourceId, core, icon, button + 100])
+      upper.exchange(display)
+      discard upper.event(buffer, 0)
+      discard upper.event(buffer, 0)
+      check upper.peekHeader().isNone
+      check display.compose().pixels[2] == background
+
+      upper.request(dataDeviceId, 0, [sourceId, core, icon, button])
+      upper.exchange(display)
+      discard upper.event(pointerId, 1)
+      let originOffer = upper.expectDragOffer([plainText, utf8Text], 7)
+      discard upper.expectDragEnter(originOffer, 1)
+      check display.compose().pixels[2] == foreground
+      check display.compose().pixels[10] == foreground
+
+      display.sendInput(location(pointerMotion, 4))
+      upper.receive(display)
+      discard upper.event(dataDeviceId, 2)
+      lower.receive(display)
+      let offer = lower.expectDragOffer([plainText, utf8Text], 7)
+      let serial = lower.expectDragEnter(offer, 4)
+      check display.compose().pixels[2] == background
+      check display.compose().pixels[5] == foreground
+      check display.compose().pixels[13] == foreground
+      expectRejectedPaste(upper, upper, display, originOffer, plainText)
+      upper.request(originOffer, 2)
+      upper.exchange(display)
+
+      display.sendInput(location(pointerMotion, 5))
+      lower.receive(display)
+      let motion = lower.event(dataDeviceId, 3)
+      var pos = HeaderSize
+      check motion.readUint(pos) == 50
+      check motion.readUint(pos) == 5'u32 * 256
+      check motion.readUint(pos) == 32
+      lower.acceptDrag(offer, serial + 100, some(plainText))
+      lower.exchange(display)
+      upper.receive(display)
+      check upper.peekHeader().isNone
+
+      lower.request(offer, 4, [7'u32, 4'u32])
+      lower.acceptDrag(offer, serial, some(plainText))
+      lower.exchange(display)
+      check lower.expectWord(offer, 2) == 4
+      upper.receive(display)
+      check upper.expectWord(sourceId, 5) == 4
+      upper.expectDragMime(some(plainText))
+      expectRejectedPaste(upper, lower, display, offer, "image/png")
+      expectPaste(upper, lower, display, offer, plainText, "preview")
+
+      display.click(0)
+      lower.receive(display)
+      discard lower.event(dataDeviceId, 4)
+      discard lower.event(dataDeviceId, 2)
+      lower.expectEnter(5)
+      upper.receive(display)
+      discard upper.event(sourceId, 3)
+      check display.compose().pixels[5] == background
+      check display.compose().pixels[14] == 0
+
+      expectPaste(upper, lower, display, offer, utf8Text, "drop payload")
+      lower.request(offer, 4, [3'u32, 2'u32])
+      lower.request(offer, 3)
+      lower.request(offer, 2)
+      lower.exchange(display)
+      check lower.peekHeader().isNone
+      upper.receive(display)
+      check upper.expectWord(sourceId, 5) == 2
+      discard upper.event(sourceId, 4)
+      check upper.peekHeader().isNone
+
+  test "use implicit copy with a legacy destination and finish when it destroys the offer":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 6, clipboardCaps, clipboardVersion = 1)
+      upper.mapWindow(display, 2, clipboardCaps, clipboardVersion = 3)
+      display.sendInput(location(pointerEnter, 1))
+      upper.receive(display)
+      upper.expectEnter(1)
+      display.click(1)
+      upper.receive(display)
+      let button = upper.expectWord(pointerId, 3)
+      upper.makeSource([plainText])
+      upper.request(sourceId, 2, [1'u32])
+      upper.request(dataDeviceId, 0, [sourceId, core, 0'u32, button])
+      upper.exchange(display)
+      discard upper.event(pointerId, 1)
+      let firstOffer = upper.expectDragOffer([plainText], 1)
+      discard upper.expectDragEnter(firstOffer, 1)
+      display.sendInput(location(pointerMotion, 4))
+      upper.receive(display)
+      discard upper.event(dataDeviceId, 2)
+      check upper.expectWord(sourceId, 5) == 1
+      lower.receive(display)
+      let offer = lower.expectDragOffer([plainText], 1, version = 1)
+      discard lower.expectDragEnter(offer, 4)
+      display.click(0)
+      lower.receive(display)
+      discard lower.event(dataDeviceId, 4)
+      discard lower.event(dataDeviceId, 2)
+      lower.expectEnter(4)
+      upper.receive(display)
+      discard upper.event(sourceId, 3)
+      expectPaste(upper, lower, display, offer, plainText, "legacy target")
+      lower.request(offer, 2)
+      lower.exchange(display)
+      upper.receive(display)
+      discard upper.event(sourceId, 4)
+
+  test "keep source-free drag-and-drop on the originating client":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 6, clipboardCaps, clipboardVersion = 3)
+      upper.mapWindow(display, 2, clipboardCaps, clipboardVersion = 3)
+      display.sendInput(location(pointerEnter, 1))
+      upper.receive(display)
+      upper.expectEnter(1)
+      display.click(1)
+      upper.receive(display)
+      let button = upper.expectWord(pointerId, 3)
+      upper.request(dataDeviceId, 0, [0'u32, core, 0'u32, button])
+      upper.exchange(display)
+      discard upper.event(pointerId, 1)
+      discard upper.expectDragEnter(0, 1)
+      display.sendInput(location(pointerMotion, 4))
+      upper.receive(display)
+      discard upper.event(dataDeviceId, 2)
+      lower.receive(display)
+      check lower.peekHeader().isNone
+      display.sendInput(location(pointerMotion, 0))
+      upper.receive(display)
+      discard upper.expectDragEnter(0, 0)
+      display.click(0)
+      upper.receive(display)
+      discard upper.event(dataDeviceId, 4)
+      discard upper.event(dataDeviceId, 2)
+      upper.expectEnter(0)
+
+  test "invalidate a drag when its source is destroyed and suppress the old release":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 6, clipboardCaps, clipboardVersion = 3)
+      upper.mapWindow(display, 2, clipboardCaps, clipboardVersion = 1)
+      display.sendInput(location(pointerEnter, 1))
+      upper.receive(display)
+      upper.expectEnter(1)
+      display.click(1)
+      upper.receive(display)
+      let button = upper.expectWord(pointerId, 3)
+      upper.makeSource([plainText])
+      upper.request(dataDeviceId, 0, [sourceId, core, 0'u32, button])
+      upper.exchange(display)
+      discard upper.event(pointerId, 1)
+      let selfOffer = upper.expectDragOffer([plainText], 1, version = 1)
+      discard upper.expectDragEnter(selfOffer, 1)
+      display.sendInput(location(pointerMotion, 4))
+      upper.receive(display)
+      discard upper.event(dataDeviceId, 2)
+      lower.receive(display)
+      let offer = lower.expectDragOffer([plainText], 1)
+      let serial = lower.expectDragEnter(offer, 4)
+      lower.request(offer, 4, [3'u32, 2'u32])
+      lower.acceptDrag(offer, serial, some(plainText))
+      lower.exchange(display)
+      check lower.expectWord(offer, 2) == 1
+      upper.receive(display)
+      upper.expectDragMime(some(plainText))
+
+      upper.request(sourceId, 1)
+      upper.exchange(display)
+      check upper.expectWord(1, 1) == sourceId
+      lower.receive(display)
+      discard lower.event(dataDeviceId, 2)
+      lower.expectEnter(4)
+      expectRejectedPaste(upper, lower, display, offer, plainText)
+      display.click(0)
+      lower.receive(display)
+      check lower.peekHeader().isNone
+      display.click(1)
+      lower.receive(display)
+      check lower.expectWord(pointerId, 3) != 0
+
+  test "reject action masks, preferred actions, and premature finish on an active offer":
+    for invalidRequest in 0 ..< 3:
+      withSeat(display, path):
+        display.sendInput(
+          InputEvent(kind: seatCapabilities, capabilities: clipboardCaps)
+        )
+        let peer = connectClient(path)
+        defer:
+          peer.close()
+        peer.mapWindow(display, 2, clipboardCaps, clipboardVersion = 3)
+        display.sendInput(location(pointerEnter, 1))
+        peer.receive(display)
+        peer.expectEnter(1)
+        display.click(1)
+        peer.receive(display)
+        let button = peer.expectWord(pointerId, 3)
+        peer.makeSource([plainText])
+        peer.request(sourceId, 2, [1'u32])
+        peer.request(dataDeviceId, 0, [sourceId, core, 0'u32, button])
+        peer.exchange(display)
+        discard peer.event(pointerId, 1)
+        let offer = peer.expectDragOffer([plainText], 1)
+        discard peer.expectDragEnter(offer, 1)
+        case invalidRequest
+        of 0:
+          peer.request(offer, 4, [8'u32, 0'u32])
+          peer.exchange(display)
+          peer.expectError(offer, 1)
+        of 1:
+          peer.request(offer, 4, [1'u32, 2'u32])
+          peer.exchange(display)
+          peer.expectError(offer, 2)
+        else:
+          peer.request(offer, 3)
+          peer.exchange(display)
+          peer.expectError(offer, 0)
+
+  test "cancel a dropped offer when its destination disconnects during another drag":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 6, clipboardCaps, clipboardVersion = 3)
+      upper.mapWindow(display, 2, clipboardCaps, clipboardVersion = 3)
+      display.sendInput(location(pointerEnter, 1))
+      upper.receive(display)
+      upper.expectEnter(1)
+      display.click(1)
+      upper.receive(display)
+      let button = upper.expectWord(pointerId, 3)
+      upper.makeSource([plainText])
+      upper.request(sourceId, 2, [1'u32])
+      upper.request(dataDeviceId, 0, [sourceId, core, 0'u32, button])
+      upper.exchange(display)
+      discard upper.event(pointerId, 1)
+      let selfOffer = upper.expectDragOffer([plainText], 1)
+      discard upper.expectDragEnter(selfOffer, 1)
+      display.sendInput(location(pointerMotion, 4))
+      upper.receive(display)
+      discard upper.event(dataDeviceId, 2)
+      lower.receive(display)
+      let offer = lower.expectDragOffer([plainText], 1)
+      let serial = lower.expectDragEnter(offer, 4)
+      lower.request(offer, 4, [1'u32, 1'u32])
+      lower.acceptDrag(offer, serial, some(plainText))
+      lower.exchange(display)
+      check lower.expectWord(offer, 2) == 1
+      upper.receive(display)
+      check upper.expectWord(sourceId, 5) == 1
+      upper.expectDragMime(some(plainText))
+      display.click(0)
+      lower.receive(display)
+      discard lower.event(dataDeviceId, 4)
+      discard lower.event(dataDeviceId, 2)
+      lower.expectEnter(4)
+      upper.receive(display)
+      discard upper.event(sourceId, 3)
+
+      display.sendInput(location(pointerMotion, 1))
+      display.click(1)
+      upper.receive(display)
+      upper.expectEnter(1)
+      let nextButton = upper.expectWord(pointerId, 3)
+      let nextSource = sourceId + 1
+      upper.request(managerId, 0, [nextSource])
+      upper.mimeRequest(nextSource, 0, plainText)
+      upper.request(nextSource, 2, [1'u32])
+      upper.request(dataDeviceId, 0, [nextSource, core, 0'u32, nextButton])
+      upper.exchange(display)
+      discard upper.event(pointerId, 1)
+      let nextOffer = upper.expectDragOffer([plainText], 1)
+      discard upper.expectDragEnter(nextOffer, 1)
+
+      expectPaste(upper, lower, display, offer, plainText, "previous drop")
+      discard lower.event(pointerId, 1)
+      lower.close()
+      upper.receive(display)
+      upper.receive(display)
+      discard upper.event(sourceId, 2)
+      check upper.peekHeader().isNone
+      display.sendInput(location(pointerMotion, 0))
+      upper.receive(display)
+      discard upper.event(dataDeviceId, 3)
+      display.click(0)
+      upper.receive(display)
+      discard upper.event(dataDeviceId, 2)
+      discard upper.event(nextSource, 2)
+      upper.expectEnter(0)
+
+  test "renew the drag offer when the data device is released and cancel on pointer loss":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      peer.mapWindow(display, 2, clipboardCaps, clipboardVersion = 3)
+      display.sendInput(location(pointerEnter, 1))
+      peer.receive(display)
+      peer.expectEnter(1)
+      display.click(1)
+      peer.receive(display)
+      let button = peer.expectWord(pointerId, 3)
+      peer.makeSource([plainText])
+      peer.request(sourceId, 2, [1'u32])
+      peer.request(dataDeviceId, 0, [sourceId, core, 0'u32, button])
+      peer.exchange(display)
+      discard peer.event(pointerId, 1)
+      let firstOffer = peer.expectDragOffer([plainText], 1)
+      let firstSerial = peer.expectDragEnter(firstOffer, 1)
+      peer.request(dataDeviceId, 2)
+      peer.exchange(display)
+      check peer.expectWord(1, 1) == dataDeviceId
+      expectRejectedPaste(peer, peer, display, firstOffer, plainText)
+
+      peer.request(managerId, 1, [dataDeviceId, seatId])
+      peer.exchange(display)
+      let nextOffer = peer.expectDragOffer([plainText], 1)
+      let nextSerial = peer.expectDragEnter(nextOffer, 1)
+      check nextOffer != firstOffer and nextSerial != firstSerial
+
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatKeyboard))
+      peer.receive(display)
+      discard peer.event(dataDeviceId, 2)
+      discard peer.event(sourceId, 2)
+      check peer.expectWord(seatId, 0) == SeatKeyboard
+      check peer.peekHeader().isNone

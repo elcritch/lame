@@ -9,6 +9,8 @@ when not defined(nimony):
   from ./errors import failWire
 include ./errorpragmas
 
+const KeyEscape = 1'u32
+
 proc deliver(
     clients: openArray[Client], target: Layer, event: InputEvent, serial = 0'u32
 ) =
@@ -46,18 +48,66 @@ proc dismissPopups(clients: openArray[Client], seat: Seat) =
         break
     seat.popupGrabs.setLen(0)
 
+func findClient(clients: openArray[Client], id: uint64): Client =
+  for i in 0 ..< clients.len:
+    if clients[i].connected(id):
+      return clients[i]
+  nil
+
+proc finishDrag(seat: Seat, clients: openArray[Client], drop: bool) =
+  let drag = seat.drag
+  if drag == nil:
+    return
+  var dropped = false
+  if drag.target != nil:
+    let target = clients.findClient(drag.target.identity.clientId)
+    if drop and target != nil:
+      dropped = target.dropDragTarget(drag)
+    target.leaveDragTarget(drag)
+  if not dropped:
+    drag.cancelDrag()
+  let owner = clients.findClient(drag.origin.identity.clientId)
+  if owner != nil:
+    owner.hideDragIcon(drag.icon)
+  seat.drag = nil
+
+proc refreshDrag(scene: Scene, seat: Seat, clients: openArray[Client]) =
+  let drag = seat.drag
+  if drag == nil:
+    return
+  if not seat.pointerInside or not drag.origin.mapped or
+      (drag.source != nil and drag.source.transport == nil):
+    seat.finishDrag(clients, false)
+    return
+  let hit = scene.hitTest(seat.pointerX, seat.pointerY)
+  let target =
+    if hit != nil and
+        (drag.source != nil or hit.identity.clientId == drag.origin.identity.clientId):
+      hit
+    else:
+      nil
+  if target == drag.target:
+    return
+  if drag.target != nil:
+    let previous = clients.findClient(drag.target.identity.clientId)
+    previous.leaveDragTarget(drag)
+  if target != nil:
+    let next = clients.findClient(target.identity.clientId)
+    if next != nil:
+      next.enterDragTarget(drag, target)
+
 proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let previous = seat.pointerFocus
   if seat.windowGrab.target != nil and not seat.windowGrab.target.visible():
     seat.windowGrab = WindowGrab()
     seat.buttons.setLen(0)
     seat.buttonSerial = 0
-  if previous != nil and not previous.visible():
+  if previous != nil and not previous.visible() and not seat.discardDragButtons:
     seat.buttons.setLen(0)
     seat.buttonSerial = 0
   var target =
-    if seat.pointerInside and seat.windowGrab.target == nil:
-      if seat.buttons.len > 0 and previous.visible():
+    if seat.pointerInside and seat.windowGrab.target == nil and seat.drag == nil:
+      if seat.buttons.len > 0 and previous.visible() and not seat.discardDragButtons:
         previous
       else:
         scene.hitTest(seat.pointerX, seat.pointerY)
@@ -159,6 +209,8 @@ proc resetPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
   seat.pointerInside = false
   seat.buttons.setLen(0)
   seat.buttonSerial = 0
+  seat.discardDragButtons = false
+  seat.finishDrag(clients, false)
   clients.updateGrab(seat, true)
   refreshPointer(scene, seat, clients)
 
@@ -174,7 +226,7 @@ proc pointerButton(
     refreshPointer(scene, seat, clients)
     refreshKeyboard(scene, seat, clients)
     return
-  if not changingWindow and not target.visible():
+  if not changingWindow and not seat.discardDragButtons and not target.visible():
     return
   var index = -1
   for i in 0 ..< seat.buttons.len:
@@ -183,7 +235,7 @@ proc pointerButton(
       break
   if event.state == 1 and index < 0:
     seat.buttons.add(event.code)
-    if not changingWindow:
+    if not changingWindow and not seat.discardDragButtons:
       if scene.manageWindows:
         scene.raiseWindow(target)
       seat.selected = target.keyboardLayer()
@@ -194,7 +246,13 @@ proc pointerButton(
       seat.buttonSerial = 0
   else:
     return
-  if changingWindow:
+  if seat.discardDragButtons:
+    if seat.drag != nil and event.state == 0 and event.code == seat.drag.button:
+      refreshDrag(scene, seat, clients)
+      seat.finishDrag(clients, true)
+    if seat.buttons.len == 0:
+      seat.discardDragButtons = false
+  elif changingWindow:
     if seat.buttons.len == 0:
       clients.updateGrab(seat, true)
   else:
@@ -238,13 +296,26 @@ proc routeInput*(
     if event.kind == pointerEnter:
       seat.pointerInside = true
     let previous = seat.pointerFocus
+    if seat.drag != nil:
+      scene.moveDragIcon(
+        (int64(int32(event.x)) shr 8) - (int64(int32(seat.pointerX)) shr 8),
+        (int64(int32(event.y)) shr 8) - (int64(int32(seat.pointerY)) shr 8),
+      )
     seat.pointerX = event.x
     seat.pointerY = event.y
     if seat.windowGrab.target != nil:
       clients.updateGrab(seat, false)
+    let previousDragTarget: Layer = if seat.drag == nil: nil else: seat.drag.target
+    refreshDrag(scene, seat, clients)
     refreshPointer(scene, seat, clients)
-    if event.kind == pointerMotion and seat.pointerFocus == previous:
-      clients.deliver(previous, event)
+    if event.kind == pointerMotion:
+      if seat.drag == nil and seat.pointerFocus == previous:
+        clients.deliver(previous, event)
+      elif seat.drag != nil and seat.drag.target != nil and
+          seat.drag.target == previousDragTarget:
+        let target = clients.findClient(previousDragTarget.identity.clientId)
+        if target != nil:
+          target.moveDragTarget(seat.drag, event.motionTime)
     refreshKeyboard(scene, seat, clients)
   of pointerLeave:
     resetPointer(scene, seat, clients)
@@ -275,13 +346,21 @@ proc routeInput*(
     refreshPointer(scene, seat, clients)
     refreshKeyboard(scene, seat, clients)
   of keyboardKey:
-    if seat.keyboardInside and not switchWindow(scene, seat, clients, event) and
-        seat.trackKey(event.code, event.state):
-      clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
+    if seat.keyboardInside:
+      if seat.drag != nil and event.code == KeyEscape and event.state == 1:
+        seat.finishDrag(clients, false)
+        refreshPointer(scene, seat, clients)
+      elif (seat.drag != nil or not switchWindow(scene, seat, clients, event)) and
+          seat.trackKey(event.code, event.state):
+        clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
   of keyboardModifiers:
     seat.modifiers = event
     clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
 
 proc refreshInput*(scene: Scene, seat: Seat, clients: openArray[Client]) =
   refreshPointer(scene, seat, clients)
+  if seat.drag != nil:
+    refreshDrag(scene, seat, clients)
+    if seat.drag == nil:
+      refreshPointer(scene, seat, clients)
   refreshKeyboard(scene, seat, clients)

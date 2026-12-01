@@ -81,7 +81,8 @@ type
     of inputPointer, inputKeyboard:
       listening: bool
     of dataSource, dataOffer:
-      clipboardSource: ClipboardSource
+      transferSource: DataSource
+      dragOffer: DragOffer
     of dataDevice:
       clipboardOffer: Resource
     of region:
@@ -142,7 +143,7 @@ type
     seat: Seat
     outputs, seats, pointers, keyboards, dataDevices: seq[Resource]
     clipboardFocused: bool
-    advertisedSelection: ClipboardSource
+    advertisedSelection: DataSource
     clipboardSerials: array[64, uint32]
     nextClipboardSerial: int
 
@@ -167,9 +168,11 @@ const
   DataSourceInvalidMask = 0'u32
   DataSourceInvalid = 1'u32
   DataOfferInvalidFinish = 0'u32
+  DataOfferInvalidMask = 1'u32
+  DataOfferInvalidAction = 2'u32
   DataOfferInvalid = 3'u32
-  MaxClipboardMimeTypes = 64
-  MaxClipboardMimeBytes = 16 * 1024
+  MaxDataMimeTypes = 64
+  MaxDataMimeBytes = 16 * 1024
   maxObjects = 4096
   requestsPerStep = 32
 
@@ -241,6 +244,46 @@ proc nullable(c: Client, id: uint32, kind: Kind): Resource {.lameRaises.} =
 
 proc send(c: Client, event: WireMessage) {.lameRaises, inline.} =
   c.transport.enqueue(event.bytes, event.fds)
+
+proc notifySource(source: DataSource, event: WireMessage) =
+  if source.transport == nil:
+    return
+  # A stalled source or descriptor duplication failure must not disconnect the receiver.
+  try:
+    source.transport.enqueue(event.bytes, event.fds)
+  except LameError:
+    discard
+
+proc cancelDragSource(source: DataSource) =
+  if source != nil and source.version >= 3:
+    try:
+      source.notifySource(encodeWlDataSourceCancelled(source.id))
+    except LameError:
+      discard
+
+proc finishDragOffer(offer: DragOffer) {.lameRaises.} =
+  offer.state = dragFinished
+  let source = offer.source
+  offer.source = nil
+  if source.version >= 3 and source.transport != nil:
+    if offer.inAsk:
+      source.notifySource(encodeWlDataSourceAction(source.id, offer.action))
+    source.notifySource(encodeWlDataSourceDndFinished(source.id))
+
+proc invalidateDragOffer(offer: DragOffer) =
+  if offer != nil and offer.state == dragEntered:
+    offer.state = dragInvalidated
+    let source = offer.source
+    offer.source = nil
+    try:
+      if offer.accepted:
+        source.notifySource(
+          encodeWlDataSourceTarget(source.id, default(Option[string]))
+        )
+      if offer.action != 0 and source.version >= 3:
+        source.notifySource(encodeWlDataSourceAction(source.id, 0))
+    except LameError:
+      discard
 
 when defined(nimony):
   {.pragma: untypedTemplate, untyped.}
@@ -403,7 +446,14 @@ proc showSurface(
     c: Client, core: Resource, parent, subsurfaceRoot: Layer
 ) {.lameRaises.} =
   if not core.layer.mapped:
-    c.scene.show(core.layer, parent, subsurfaceRoot, core.popupX, core.popupY)
+    c.scene.show(
+      core.layer,
+      parent,
+      subsurfaceRoot,
+      core.popupX,
+      core.popupY,
+      dragIcon = core.role == dragIconRole,
+    )
     c.mappedSurfaces.add(core)
     if core.role == toplevelRole:
       let role = c.objects.getOrDefault(core.roleId)
@@ -418,10 +468,11 @@ proc showSurface(
     for i in 0 ..< c.outputs.len:
       c.send encodeWlSurfaceEnter(core.id, c.outputs[i].id)
 
-proc hideSurface(c: Client, core: Resource) {.lameRaises.} =
+proc hideSurface(c: Client, core: Resource, notify = true) {.lameRaises.} =
   if core.layer != nil and core.layer.mapped:
-    for i in 0 ..< c.outputs.len:
-      c.send encodeWlSurfaceLeave(core.id, c.outputs[i].id)
+    if notify:
+      for i in 0 ..< c.outputs.len:
+        c.send encodeWlSurfaceLeave(core.id, c.outputs[i].id)
     for i in 0 ..< c.mappedSurfaces.len:
       if c.mappedSurfaces[i] == core:
         c.mappedSurfaces.delete(i)
@@ -641,10 +692,25 @@ proc gatherSubsurfaceLayers(
         layer.inputRegion = child.activeInputRegion
         c.gatherSubsurfaceLayers(child, root, stack)
 
+proc positionDragIcon(core: Resource, x, y: WireFixed) =
+  let layer = core.layer
+  layer.originX = int64(int32(x)) shr 8
+  layer.originY = int64(int32(y)) shr 8
+  layer.x = layer.originX + core.content.x
+  layer.y = layer.originY + core.content.y
+  layer.bounds =
+    Rect(x: layer.x, y: layer.y, width: core.content.width, height: core.content.height)
+
 proc updateSurfaceTree(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
   let main = c.mainSurface(core)
+  if main.role == dragIconRole and main.hasBuffer and c.seat.drag != nil and
+      c.seat.drag.icon == main.identity:
+    c.showSurface(main, nil, nil)
   if main.layer != nil and main.layer.mapped:
-    c.applyGeometry(main, ownCommit and main == core)
+    if main.role == dragIconRole:
+      main.positionDragIcon(c.seat.pointerX, c.seat.pointerY)
+    else:
+      c.applyGeometry(main, ownCommit and main == core)
     if main.activeChildren.len != 0:
       var stack: seq[Layer] = @[]
       c.gatherSubsurfaceLayers(main, main.layer, stack)
@@ -1057,8 +1123,8 @@ proc startWindowGrab(
     fail(1, 1, "window grab requires a wl_seat")
   let seat = c.seat
   let target = role.shellSurface.coreSurface.layer
-  if not c.scene.manageWindows or seat == nil or target == nil or serial == 0 or
-      serial != seat.buttonSerial or seat.buttons.len == 0 or
+  if not c.scene.manageWindows or seat == nil or seat.drag != nil or target == nil or
+      serial == 0 or serial != seat.buttonSerial or seat.buttons.len == 0 or
       seat.pointerFocus.rootLayer() != target or seat.windowGrab.target != nil or
       seat.popupGrabs.len != 0 or role.window.mode != windowed or
       target.windowMode != windowed:
@@ -1218,7 +1284,7 @@ proc handlePopup(
     let pointerSerial = req.serial == seat.buttonSerial and c.owns(seat.pointerFocus)
     let keyboardSerial = req.serial in c.clipboardSerials and c.owns(seat.keyboardFocus)
     if req.serial == 0 or not (pointerSerial or keyboardSerial) or
-        seat.windowGrab.target != nil:
+        seat.windowGrab.target != nil or seat.drag != nil:
       c.dismissPopup(resource)
       return
     resource.grabbed = true
@@ -1226,17 +1292,29 @@ proc handlePopup(
   else:
     fail(1, 1, "unknown request at the bound popup version")
 
-proc clearMapped(c: Client) =
+proc clearOwnedResources(c: Client) =
   if c.seat != nil:
     for i in countdown(c.seat.popupGrabs.high, 0):
       if c.seat.popupGrabs[i].clientId == c.id:
         c.seat.popupGrabs.delete(i)
   let objects = c.objects
   for _, resource in objects:
-    if resource.kind == surface:
+    case resource.kind
+    of surface:
       c.scene.remove(resource.layer)
       if resource.identity != nil:
         resource.identity.alive = false
+    of dataSource:
+      resource.transferSource.transport = nil
+    of dataOffer:
+      let offer = resource.dragOffer
+      if offer != nil and offer.state == dragDropped:
+        offer.state = dragInvalidated
+        if offer.source.clientId != c.id:
+          offer.source.cancelDragSource()
+        offer.source = nil
+    else:
+      discard
   c.mappedSurfaces.setLen(0)
   c.popupStack.setLen(0)
 
@@ -1246,8 +1324,11 @@ proc clearOwnedSelection(c: Client) =
 
 proc close*(c: Client) =
   c.clearOwnedSelection()
-  c.clearMapped()
+  c.clearOwnedResources()
   c.transport.close()
+
+func connected*(c: Client, id: uint64): bool =
+  c.id == id and not c.closing
 
 func toplevelAt(c: Client, layer: Layer): Resource =
   if not c.owns(layer) or not layer.mapped:
@@ -1261,7 +1342,7 @@ func toplevelAt(c: Client, layer: Layer): Resource =
 proc dropClient(c: Client) =
   c.closing = true
   c.clearOwnedSelection()
-  c.clearMapped()
+  c.clearOwnedResources()
 
 proc dismissPopupGrab*(c: Client, grab: PopupGrab) =
   try:
@@ -1276,22 +1357,25 @@ proc dismissPopupGrab*(c: Client, grab: PopupGrab) =
 
 proc invalidateOffer(device: Resource) =
   if device.clipboardOffer != nil:
-    device.clipboardOffer.clipboardSource = nil
+    device.clipboardOffer.transferSource = nil
     device.clipboardOffer = nil
 
-proc sendSelection(
-    c: Client, device: Resource, source: ClipboardSource
+proc advertiseOffer(
+    c: Client, device, offer: Resource, source: DataSource
 ) {.lameRaises.} =
+  c.send encodeWlDataDeviceDataOffer(device.id, offer.id)
+  for i in 0 ..< source.mimeTypes.len:
+    c.send encodeWlDataOfferOffer(offer.id, source.mimeTypes[i])
+
+proc sendSelection(c: Client, device: Resource, source: DataSource) {.lameRaises.} =
   device.invalidateOffer()
   var offerId = 0'u32
   if source != nil:
     let offer = c.registerOffer(device.version)
     offerId = offer.id
-    offer.clipboardSource = source
+    offer.transferSource = source
     device.clipboardOffer = offer
-    c.send encodeWlDataDeviceDataOffer(device.id, offerId)
-    for i in 0 ..< source.mimeTypes.len:
-      c.send encodeWlDataOfferOffer(offerId, source.mimeTypes[i])
+    c.advertiseOffer(device, offer, source)
   c.send encodeWlDataDeviceSelection(device.id, offerId)
 
 proc updateClipboard(c: Client, focused: bool) {.lameRaises.} =
@@ -1471,12 +1555,105 @@ proc removeDevice(devices: var seq[Resource], id: uint32) =
       devices.delete(i)
       break
 
-proc notifySource(source: ClipboardSource, event: WireMessage) =
-  # A stalled source or descriptor duplication failure must not disconnect the receiver.
+proc sendDragAction(c: Client, offer: DragOffer, action: uint32) {.lameRaises.} =
+  if action != offer.action or not offer.actionAnnounced:
+    offer.action = action
+    offer.actionAnnounced = true
+    if offer.version >= 3:
+      c.send encodeWlDataOfferAction(offer.id, action)
+    let source = offer.source
+    if source.version >= 3:
+      source.notifySource(encodeWlDataSourceAction(source.id, action))
+
+proc enterDragTarget*(c: Client, drag: DragSession, target: Layer) =
+  if c.dataDevices.len == 0:
+    return
+  # The first live data device owns drag focus for this client.
+  let device = c.dataDevices[0]
+  let source = drag.source
+  let serial = c.seat.nextSerial()
   try:
-    source.transport.enqueue(event.bytes, event.fds)
+    var offerId = 0'u32
+    if source != nil:
+      let resource = c.registerOffer(device.version)
+      offerId = resource.id
+      let offer =
+        DragOffer(source: source, id: offerId, version: device.version, serial: serial)
+      resource.dragOffer = offer
+      c.advertiseOffer(device, resource, source)
+      if device.version >= 3:
+        c.send encodeWlDataOfferSourceActions(offerId, source.actions)
+      elif (source.actions and DragCopy) != 0:
+        c.sendDragAction(offer, DragCopy)
+      drag.offer = offer
+    c.send encodeWlDataDeviceEnter(
+      device.id,
+      serial,
+      target.identity.surfaceId,
+      localCoordinate(c.seat.pointerX, target.originX),
+      localCoordinate(c.seat.pointerY, target.originY),
+      offerId,
+    )
+    drag.target = target
+    drag.deviceId = device.id
   except LameError:
-    discard
+    c.dropClient()
+
+proc moveDragTarget*(c: Client, drag: DragSession, time: uint32) =
+  let target = drag.target
+  try:
+    c.send encodeWlDataDeviceMotion(
+      drag.deviceId,
+      time,
+      localCoordinate(c.seat.pointerX, target.originX),
+      localCoordinate(c.seat.pointerY, target.originY),
+    )
+  except LameError:
+    c.dropClient()
+
+proc leaveDragTarget*(c: Client, drag: DragSession) =
+  let deviceId = drag.deviceId
+  drag.offer.invalidateDragOffer()
+  drag.target = nil
+  drag.offer = nil
+  drag.deviceId = 0
+  if c != nil and not c.closing and deviceId != 0:
+    try:
+      c.send encodeWlDataDeviceLeave(deviceId)
+    except LameError:
+      c.dropClient()
+
+proc dropDragTarget*(c: Client, drag: DragSession): bool =
+  let offer = drag.offer
+  if drag.source != nil and (
+    offer == nil or offer.state != dragEntered or offer.action == 0 or
+    (offer.version >= 3 and not offer.accepted)
+  ):
+    return false
+  try:
+    c.send encodeWlDataDeviceDrop(drag.deviceId)
+    if offer != nil:
+      offer.state = dragDropped
+      offer.inAsk = offer.action == DragAsk
+      let source = offer.source
+      if source.version >= 3:
+        source.notifySource(encodeWlDataSourceDndDropPerformed(source.id))
+    result = true
+  except LameError:
+    c.dropClient()
+    result = false
+
+proc hideDragIcon*(c: Client, icon: SurfaceIdentity) =
+  if icon != nil and icon.alive:
+    let core = c.objects.getOrDefault(icon.surfaceId)
+    try:
+      c.hideSubsurfaces(core)
+      c.hideSurface(core)
+    except LameError:
+      c.dropClient()
+
+proc cancelDrag*(drag: DragSession) =
+  drag.source.cancelDragSource()
 
 proc handleDataManager(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
@@ -1484,8 +1661,14 @@ proc handleDataManager(
   if name == "create_data_source":
     let req = packet.decode(decodeWlDataDeviceManagerCreateDataSource)
     let source = c.register(req.id, dataSource, resource.version)
-    source.clipboardSource =
-      ClipboardSource(id: req.id, clientId: c.id, transport: c.transport)
+    let actions = if resource.version < 3: DragCopy else: 0'u32
+    source.transferSource = DataSource(
+      id: req.id,
+      version: resource.version,
+      clientId: c.id,
+      transport: c.transport,
+      actions: actions,
+    )
   else:
     let req = packet.decode(decodeWlDataDeviceManagerGetDataDevice)
     if c.lookup(req.seat).kind != inputSeat:
@@ -1499,30 +1682,32 @@ proc handleDataManager(
 proc handleDataSource(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
-  let source = resource.clipboardSource
+  let source = resource.transferSource
   case name
   of "offer":
     let mime = packet.decode(decodeWlDataSourceOffer).mimeType
     if not source.used and mime.len > 0 and mime notin source.mimeTypes:
-      if source.mimeTypes.len >= MaxClipboardMimeTypes or
-          mime.len > MaxClipboardMimeBytes - source.mimeBytes:
-        fail(1, 2, "clipboard MIME type limit reached")
+      if source.mimeTypes.len >= MaxDataMimeTypes or
+          mime.len > MaxDataMimeBytes - source.mimeBytes:
+        fail(1, 2, "data source MIME type limit reached")
       source.mimeTypes.add(mime)
       source.mimeBytes += mime.len
   of "destroy":
     discard packet.decode(decodeWlDataSourceDestroy)
     if c.seat.selection == source:
       c.seat.selection = nil
+    source.transport = nil
     c.retire(resource.id)
     let focus = c.seat.keyboardFocus
     if c.owns(focus) and focus.mapped:
       c.updateClipboard(true)
   else:
     let req = packet.decode(decodeWlDataSourceSetActions)
-    if (req.dndActions and not 7'u32) != 0:
+    if (req.dndActions and not DragActions) != 0:
       fail(resource.id, DataSourceInvalidMask, "invalid drag-and-drop action mask")
     if source.used or source.actionsSet:
       fail(resource.id, DataSourceInvalid, "drag-and-drop actions are already set")
+    source.actions = req.dndActions
     source.actionsSet = true
 
 proc handleDataDevice(
@@ -1532,7 +1717,7 @@ proc handleDataDevice(
   of "set_selection":
     let req = packet.decode(decodeWlDataDeviceSetSelection)
     let resource = c.nullable(req.source, dataSource)
-    let source: ClipboardSource = if resource == nil: nil else: resource.clipboardSource
+    let source: DataSource = if resource == nil: nil else: resource.transferSource
     if source != nil and source.used:
       fail(device.id, DataDeviceUsedSource, "data source has already been used")
     if source != nil and source.actionsSet:
@@ -1554,37 +1739,124 @@ proc handleDataDevice(
     let resource = c.nullable(req.source, dataSource)
     let origin = c.nullable(req.origin, surface)
     let icon = c.nullable(req.icon, surface)
-    if origin == nil:
-      fail(1, 1, "drag requires an origin surface")
-    if resource != nil and resource.clipboardSource.used:
+    let source: DataSource = if resource == nil: nil else: resource.transferSource
+    if source != nil and source.used:
       fail(device.id, DataDeviceUsedSource, "data source has already been used")
     let seat = c.seat
-    if req.serial != 0 and req.serial == seat.buttonSerial and origin.layer != nil and
-        origin.layer.mapped and origin.layer == seat.pointerFocus:
-      if icon != nil:
-        if icon.xdgSurfaceId != 0 or icon.role notin {noRole, dragIconRole}:
-          fail(device.id, DataDeviceRole, "drag icon surface already has a role")
-        icon.role = dragIconRole
-      # There is no drag target on this seat. Cancel the drag without disturbing the clipboard.
-      if resource != nil:
-        resource.clipboardSource.used = true
-        if resource.version >= 3:
-          c.send encodeWlDataSourceCancelled(resource.id)
+    if seat.drag != nil or seat.windowGrab.target != nil or seat.popupGrabs.len != 0 or
+        req.serial == 0 or req.serial != seat.buttonSerial or seat.buttons.len != 1 or
+        origin.layer == nil or not origin.layer.mapped or
+        origin.layer != seat.pointerFocus:
+      return
+    var identity: SurfaceIdentity = nil
+    if icon != nil:
+      if icon.xdgSurfaceId != 0 or icon.role notin {noRole, dragIconRole}:
+        fail(device.id, DataDeviceRole, "drag icon surface already has a role")
+      icon.role = dragIconRole
+      identity = icon.identity
+    if source != nil:
+      source.used = true
+    seat.drag = DragSession(
+      origin: origin.layer, icon: identity, source: source, button: seat.serialButton
+    )
+    seat.discardDragButtons = true
+    seat.buttonSerial = 0
+    if icon != nil:
+      c.updateSurfaceTree(icon, false)
   else:
     discard packet.decode(decodeWlDataDeviceRelease)
+    let drag = c.seat.drag
+    if drag != nil and drag.deviceId == device.id and
+        drag.target.identity.clientId == c.id:
+      leaveDragTarget(nil, drag)
     device.invalidateOffer()
     c.dataDevices.removeDevice(device.id)
     c.retire(device.id)
 
+proc handleDragOffer(
+    c: Client, offer: DragOffer, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if offer.state == dragFinished and name != "destroy":
+    let code = if name == "finish": DataOfferInvalidFinish else: DataOfferInvalid
+    fail(offer.id, code, "drag-and-drop offer has already finished")
+  let source = offer.source
+  let live = source != nil and source.transport != nil
+  case name
+  of "accept":
+    let req = packet.decode(decodeWlDataOfferAccept)
+    if live and req.serial == offer.serial:
+      var mime = default(Option[string])
+      if req.mimeType.isSome and req.mimeType.get in source.mimeTypes:
+        mime = req.mimeType
+      offer.accepted = mime.isSome
+      source.notifySource(encodeWlDataSourceTarget(source.id, mime))
+  of "receive":
+    let req = packet.decode(decodeWlDataOfferReceive)
+    if live and req.mimeType in source.mimeTypes:
+      # Dispatch closes the original FD after enqueue duplicates it.
+      source.notifySource(encodeWlDataSourceSend(source.id, req.mimeType, req.fd))
+  of "destroy":
+    discard packet.decode(decodeWlDataOfferDestroy)
+    if offer.state == dragDropped:
+      if offer.version < 3:
+        offer.finishDragOffer()
+      else:
+        source.cancelDragSource()
+    offer.invalidateDragOffer()
+    c.retire(offer.id)
+  of "finish":
+    discard packet.decode(decodeWlDataOfferFinish)
+    if offer.state != dragDropped or not offer.accepted or
+        offer.action notin [DragCopy, DragMove]:
+      fail(
+        offer.id, DataOfferInvalidFinish, "drag-and-drop offer is not ready to finish"
+      )
+    offer.finishDragOffer()
+  else:
+    let req = packet.decode(decodeWlDataOfferSetActions)
+    if (req.dndActions and not DragActions) != 0:
+      fail(
+        offer.id, DataOfferInvalidMask, "invalid destination drag-and-drop action mask"
+      )
+    let preferred = req.preferredAction
+    if preferred != 0 and (
+      preferred notin [DragCopy, DragMove, DragAsk] or
+      (preferred and req.dndActions) == 0
+    ):
+      fail(offer.id, DataOfferInvalidAction, "invalid preferred drag-and-drop action")
+    if live:
+      let available = req.dndActions and source.actions
+      if offer.state == dragDropped:
+        if offer.inAsk:
+          if preferred notin [DragCopy, DragMove] or (preferred and available) == 0:
+            fail(
+              offer.id, DataOfferInvalidAction,
+              "choose a final action offered by the source",
+            )
+          offer.action = preferred
+      else:
+        var action = 0'u32
+        if (preferred and available) != 0:
+          action = preferred
+        else:
+          for candidate in [DragCopy, DragMove, DragAsk]:
+            if (candidate and available) != 0:
+              action = candidate
+              break
+        c.sendDragAction(offer, action)
+
 proc handleDataOffer(
     c: Client, offer: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
+  if offer.dragOffer != nil:
+    c.handleDragOffer(offer.dragOffer, name, packet)
+    return
   case name
   of "accept":
     discard packet.decode(decodeWlDataOfferAccept)
   of "receive":
     let req = packet.decode(decodeWlDataOfferReceive)
-    let source = offer.clipboardSource
+    let source = offer.transferSource
     let focus = c.seat.keyboardFocus
     if source != nil and source == c.seat.selection and c.owns(focus) and focus.mapped and
         req.mimeType in source.mimeTypes:
@@ -1592,7 +1864,7 @@ proc handleDataOffer(
       source.notifySource(encodeWlDataSourceSend(source.id, req.mimeType, req.fd))
   of "destroy":
     discard packet.decode(decodeWlDataOfferDestroy)
-    offer.clipboardSource = nil
+    offer.transferSource = nil
     c.retire(offer.id)
   of "finish":
     discard packet.decode(decodeWlDataOfferFinish)
@@ -1852,6 +2124,8 @@ proc handleSurface(
     discard packet.decode(decodeWlSurfaceDestroy)
     if resource.xdgSurfaceId != 0 or resource.subsurfaceId != 0:
       fail(resource.id, WlDefunctRole, "destroy role objects before wl_surface")
+    c.hideSubsurfaces(resource)
+    c.hideSurface(resource, notify = false)
     for i in 0 ..< resource.pendingChildren.len:
       let childId = resource.pendingChildren[i]
       if childId != 0:

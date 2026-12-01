@@ -36,6 +36,7 @@ type
     minimized*: bool
     inputRegion*: InputRegion
     mapped*: bool
+    dragIcon: bool
 
   Scene* = ref object
     width*, height*: int32
@@ -44,7 +45,7 @@ type
     manageWindows*: bool
     nextWindow: int
     bytes: int
-    layers: seq[Layer]
+    layers, dragLayers: seq[Layer]
 
 const maxSceneBytes = 2 * MaxShmFrameBytes
 
@@ -93,51 +94,89 @@ proc storeFrame*(scene: Scene, current: var Layer, frame: sink ShmFrame): bool =
   scene.bytes = retainedBytes + frameBytes
   true
 
+proc addChildLayer(layers: var seq[Layer], layer: Layer) =
+  var index = layers.len
+  while index > 0 and layers[index - 1].rootLayer() != layer.toplevel:
+    dec index
+  when defined(nimony):
+    assert index >= 0
+    layers.insert([layer], index)
+  else:
+    layers.insert(layer, index)
+
 proc show*(
-    scene: Scene, layer, parent, subsurfaceRoot: Layer, popupX = 0'i64, popupY = 0'i64
+    scene: Scene,
+    layer, parent, subsurfaceRoot: Layer,
+    popupX = 0'i64,
+    popupY = 0'i64,
+    dragIcon = false,
 ) =
   if parent == nil:
     layer.bounds = Rect()
-    if scene.manageWindows:
-      layer.bounds.x =
-        min(int64(scene.nextWindow * 48), max(0'i64, int64(scene.width) - 48))
-      layer.bounds.y =
-        min(int64(scene.nextWindow * 32), max(0'i64, int64(scene.height) - 32))
-      scene.nextWindow = (scene.nextWindow + 1) mod 8
-    scene.layers.add(layer)
+    layer.dragIcon = dragIcon
+    if dragIcon:
+      scene.dragLayers.add(layer)
+    else:
+      if scene.manageWindows:
+        layer.bounds.x =
+          min(int64(scene.nextWindow * 48), max(0'i64, int64(scene.width) - 48))
+        layer.bounds.y =
+          min(int64(scene.nextWindow * 32), max(0'i64, int64(scene.height) - 32))
+        scene.nextWindow = (scene.nextWindow + 1) mod 8
+      scene.layers.add(layer)
   else:
     layer.toplevel = parent.rootLayer()
     layer.subsurfaceRoot = subsurfaceRoot
+    layer.dragIcon = parent.dragIcon
     layer.bounds = Rect(x: parent.bounds.x + popupX, y: parent.bounds.y + popupY)
-    var index = scene.layers.len
-    while index > 0 and scene.layers[index - 1].rootLayer() != layer.toplevel:
-      dec index
-    when defined(nimony):
-      assert index >= 0
-      scene.layers.insert([layer], index)
+    if layer.dragIcon:
+      scene.dragLayers.addChildLayer(layer)
     else:
-      scene.layers.insert(layer, index)
+      scene.layers.addChildLayer(layer)
   layer.mapped = true
   scene.markChanged()
 
-proc restackSubsurfaces*(scene: Scene, root: Layer, stack: openArray[Layer]) =
+proc restackChildren(
+    layers: var seq[Layer], root: Layer, stack: openArray[Layer]
+): bool =
   var ordered: seq[Layer] = @[]
-  for i in 0 ..< scene.layers.len:
-    let layer = scene.layers[i]
+  for i in 0 ..< layers.len:
+    let layer = layers[i]
     if layer == root:
       for j in 0 ..< stack.len:
         ordered.add(stack[j])
     elif layer.subsurfaceRoot != root:
       ordered.add(layer)
-  if ordered.len != scene.layers.len:
-    scene.layers = ordered
-    scene.markChanged()
-    return
+  if ordered.len != layers.len:
+    layers = ordered
+    return true
   for i in 0 ..< ordered.len:
-    if ordered[i] != scene.layers[i]:
-      scene.layers = ordered
-      scene.markChanged()
-      return
+    if ordered[i] != layers[i]:
+      layers = ordered
+      return true
+  false
+
+proc restackSubsurfaces*(scene: Scene, root: Layer, stack: openArray[Layer]) =
+  let changed =
+    if root.dragIcon:
+      scene.dragLayers.restackChildren(root, stack)
+    else:
+      scene.layers.restackChildren(root, stack)
+  if changed:
+    scene.markChanged()
+
+proc moveDragIcon*(scene: Scene, dx, dy: int64) =
+  if scene.dragLayers.len == 0 or (dx == 0 and dy == 0):
+    return
+  for i in 0 ..< scene.dragLayers.len:
+    let layer = scene.dragLayers[i]
+    layer.originX += dx
+    layer.originY += dy
+    layer.x += dx
+    layer.y += dy
+    layer.bounds.x += dx
+    layer.bounds.y += dy
+  scene.markChanged()
 
 func windowGroup(layer: Layer): Layer =
   result = layer.rootLayer()
@@ -224,12 +263,18 @@ proc setMode*(scene: Scene, width, height, refreshMilliHz: int32) =
       if layer.toplevel == nil:
         scene.positionWindow(layer, layer.bounds.x, layer.bounds.y)
 
+proc removeLayer(layers: var seq[Layer], layer: Layer) =
+  for i in 0 ..< layers.len:
+    if layers[i] == layer:
+      layers.delete(i)
+      break
+
 proc hide*(scene: Scene, layer: Layer) =
   if layer != nil and layer.mapped:
-    for i in 0 ..< scene.layers.len:
-      if scene.layers[i] == layer:
-        scene.layers.delete(i)
-        break
+    if layer.dragIcon:
+      scene.dragLayers.removeLayer(layer)
+    else:
+      scene.layers.removeLayer(layer)
     layer.mapped = false
     layer.toplevel = nil
     layer.subsurfaceRoot = nil
@@ -358,3 +403,5 @@ proc compose*(scene: Scene): ShmFrame {.lameRaises.} =
   for i in first ..< scene.layers.len:
     if scene.layers[i].visible():
       result.draw(scene.layers[i])
+  for i in 0 ..< scene.dragLayers.len:
+    result.draw(scene.dragLayers[i])
