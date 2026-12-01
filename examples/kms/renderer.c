@@ -225,9 +225,14 @@ static int create_format_table(const struct lame_renderer *renderer) {
     };
 
   char path[] = "/tmp/lame-dmabuf.XXXXXX";
-  int writable = mkostemp(path, O_CLOEXEC);
+  int writable = mkstemp(path);
   if (writable < 0)
     return -1;
+  if (fcntl(writable, F_SETFD, FD_CLOEXEC) < 0) {
+    unlink(path);
+    close(writable);
+    return -1;
+  }
 
   size_t bytes = renderer->format_count * sizeof(entries[0]), done = 0;
   while (done < bytes) {
@@ -466,7 +471,11 @@ struct lame_image *lame_renderer_import(struct lame_renderer *renderer, int32_t 
                                         int32_t height, uint32_t format, uint64_t modifier,
                                         const struct lame_dmabuf_plane *planes, int count,
                                         uint32_t flags) {
-  size_t bytes = (size_t)width * height * 4;
+  if (count < 1 || count > max_planes || width <= 0 || height <= 0) {
+    errno = EINVAL;
+    return NULL;
+  }
+  uint64_t bytes = (uint64_t)width * height * 4;
   if (bytes > max_import_bytes - renderer->imported_bytes) {
     errno = ENOMEM;
     return NULL;

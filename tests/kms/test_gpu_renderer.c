@@ -2,10 +2,14 @@
 #include "kms/renderer.h"
 
 #include <GLES2/gl2.h>
+#include <drm_fourcc.h>
 #include <fcntl.h>
+#include <gbm.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
+#include <xf86drm.h>
 
 static int sample(int x, int y, uint32_t expected) {
   uint8_t rgba[4] = {0};
@@ -17,6 +21,52 @@ static int sample(int x, int y, uint32_t expected) {
     return 1;
   }
   return 0;
+}
+
+static int import_explicit_modifier(struct lame_renderer *renderer, int card) {
+  char *path = drmGetRenderDeviceNameFromFd(card);
+  if (!path)
+    return 1;
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  free(path);
+  if (fd < 0)
+    return 1;
+  struct gbm_device *producer = gbm_create_device(fd);
+  if (!producer) {
+    close(fd);
+    return 1;
+  }
+
+  uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
+  struct gbm_bo *buffer = gbm_bo_create_with_modifiers(producer, 64, 32, GBM_FORMAT_XRGB8888,
+                                                      &modifier, 1);
+  int failed = 1;
+  if (buffer) {
+    struct lame_dmabuf_plane plane = {
+      .fd = gbm_bo_get_fd_for_plane(buffer, 0),
+      .offset = gbm_bo_get_offset(buffer, 0),
+      .stride = gbm_bo_get_stride_for_plane(buffer, 0),
+    };
+    if (plane.fd >= 0) {
+      struct lame_image *imported = lame_renderer_import(
+        renderer, 64, 32, DRM_FORMAT_XRGB8888, modifier, &plane, 1, 0);
+      close(plane.fd);
+      if (imported) {
+        struct lame_image *copy = lame_renderer_snapshot(renderer, imported, 64, 32);
+        if (copy) {
+          failed = 0;
+          lame_renderer_delete(renderer, copy);
+        }
+        lame_renderer_delete(renderer, imported);
+      }
+    }
+    gbm_bo_destroy(buffer);
+  }
+  if (failed)
+    fprintf(stderr, "failed to import and copy a DMA-BUF with an explicit linear modifier\n");
+  gbm_device_destroy(producer);
+  close(fd);
+  return failed;
 }
 
 int main(int argc, char **argv) {
@@ -63,6 +113,7 @@ int main(int argc, char **argv) {
     }
   }
 
+  failed |= import_explicit_modifier(renderer, card);
   lame_renderer_delete(renderer, overlay);
   lame_renderer_delete(renderer, image);
   lame_gpu_target_destroy(second, 0);

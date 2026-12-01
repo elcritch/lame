@@ -652,6 +652,10 @@ int lame_output_begin_gpu(struct lame_output *output) {
 }
 
 int lame_output_present_gpu(struct lame_output *output, int cursor_x, int cursor_y) {
+  if (!lame_output_can_present(output) || !output->renderer) {
+    errno = EBUSY;
+    return -1;
+  }
   struct scanout *buffer = &output->buffers[output->front ^ 1];
   if (lame_gpu_target_end(buffer->gpu, cursor_x, cursor_y) < 0)
     return -1;
