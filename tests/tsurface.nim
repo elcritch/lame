@@ -71,6 +71,38 @@ proc checkProtocolError(peer: Transport, objectId, code: uint32) {.lameRaises.} 
   check readString(event, pos).len > 0
 
 suite "core surface attachments and resource lifetime":
+  test "single-pixel buffers are ordinary releasable Wayland buffers":
+    let dir = createTempDir("lame-pixel-", "")
+    defer:
+      removeDir(dir)
+    let path = dir / "display"
+    var commit = ShmFrame()
+    let server = newDisplayServer(
+      path,
+      onCommit = proc(change: SurfaceCommit) =
+        commit = change.frame.get(),
+    )
+    defer:
+      server.close()
+    let peer = connectClient(path)
+    defer:
+      peer.close()
+    let globals = peer.discover(server)
+    peer.bindGlobal(globalId(globals, "wl_compositor"), "wl_compositor", 3)
+    peer.bindGlobal(
+      globalId(globals, "wp_single_pixel_buffer_manager_v1"),
+      "wp_single_pixel_buffer_manager_v1",
+      4,
+    )
+    peer.request(4, 1, [5'u32, 0x80000000'u32, 0, 0, 0x80000000'u32])
+    peer.request(3, 0, [6'u32])
+    peer.request(6, 1, [5'u32, 0, 0])
+    peer.request(6, 6)
+    peer.exchange(server)
+    discard peer.event(5, 0)
+    check commit.width == 1 and commit.height == 1
+    check commit.pixels == @[0x80800000'u32]
+
   test "the last attach wins and only its buffer is released":
     withPendingSurface(peer, server, commits):
       const pixel = 0xff7ab35c'u32

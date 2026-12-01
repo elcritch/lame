@@ -33,7 +33,9 @@ suite "Wayland display over a Unix socket":
       b.close()
     for peer in [a, b]:
       let globals = peer.discover(display)
-      check globals.len == 4
+      check globalId(globals, "wl_compositor") != 0
+      check globalId(globals, "wl_subcompositor") != 0
+      check globalId(globals, "wl_shm") != 0
       peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", 3)
       peer.exchange(display)
       discard peer.event(3, 0) # geometry

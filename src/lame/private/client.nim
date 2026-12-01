@@ -4,9 +4,9 @@ when defined(nimony):
   {.feature: "lenientnils".}
   import std/[assertions, sequtils]
 
-import std/[options, tables]
+import std/[monotimes, options, tables]
 import ../[input, protocol, shm, transport, wire]
-import ./[dmabuf, rendering, scene, seat, xdgshell]
+import ./[activation, dmabuf, rendering, scene, seat, xdgshell]
 when not defined(nimony):
   import ./errors
 include ./errorpragmas
@@ -54,6 +54,9 @@ type
     dmaBufGlobal = "zwp_linux_dmabuf_v1"
     dmaBufParams = "zwp_linux_buffer_params_v1"
     dmaBufFeedback = "zwp_linux_dmabuf_feedback_v1"
+    activationGlobal = "xdg_activation_v1"
+    activationToken = "xdg_activation_token_v1"
+    singlePixelManager = "wp_single_pixel_buffer_manager_v1"
 
   SurfaceRole = enum
     noRole
@@ -82,6 +85,7 @@ type
     of buffer:
       storage: ShmBuffer
       dmaImage: RenderImage
+      singlePixel: Option[uint32]
     of dmaBufParams:
       params: DmaBufParams
     of inputPointer, inputKeyboard:
@@ -96,6 +100,7 @@ type
       inputBoundsShared: bool
     of surface:
       attaching, hasBuffer: bool
+      activateOnMap: bool
       role: SurfaceRole
       pendingBuffer: Resource
       x, y: int32
@@ -133,6 +138,10 @@ type
       dismissed, grabbed: bool
     of xdgPositioner:
       positioner: XdgPositioner
+    of activationToken:
+      activationSerial: uint32
+      activationOrigin: Resource
+      activationCommitted: bool
     else:
       discard
 
@@ -151,6 +160,8 @@ type
     clipboardFocused: bool
     advertisedSelection: DataSource
     clipboardSerials: array[64, uint32]
+    activationTriggers: array[16, ActivationTrigger]
+    nextActivationTrigger: int
     nextClipboardSerial, pendingDmaBufPlanes: int
 
 when defined(nimony):
@@ -164,7 +175,7 @@ else:
 const
   globals = [
     compositor, shmGlobal, output, xdgWmBase, inputSeat, dataManager, subcompositor,
-    dmaBufGlobal,
+    dmaBufGlobal, activationGlobal, singlePixelManager,
   ]
   FirstServerId = 0xff00_0000'u32
   WlInvalidScale = 0'u32
@@ -329,6 +340,8 @@ func advertises(c: Client, kind: Kind): bool =
   case kind
   of xdgWmBase:
     c.experimentalXdgShell
+  of activationGlobal:
+    c.experimentalXdgShell and c.seat != nil and c.scene.manageWindows
   of inputSeat, dataManager:
     c.seat != nil
   of dmaBufGlobal:
@@ -491,6 +504,15 @@ proc applyGeometry(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
       if role != nil and role.kind == xdgToplevel and not role.window.resizing:
         role.window = WindowConfigure(activated: role.window.activated)
 
+proc activateWindow(c: Client, core: Resource) =
+  if core.layer != nil and core.layer.mapped:
+    c.scene.restore(core.layer)
+    c.scene.raiseWindow(core.layer)
+    c.seat.selected = core.layer
+    core.activateOnMap = false
+  else:
+    core.activateOnMap = true
+
 proc showSurface(
     c: Client, core: Resource, parent, subsurfaceRoot: Layer
 ) {.lameRaises.} =
@@ -509,6 +531,8 @@ proc showSurface(
       if role.transientParent != nil:
         let parent = role.transientParent.shellSurface.coreSurface.layer
         c.scene.setTransient(core.layer, parent)
+      if core.activateOnMap:
+        c.activateWindow(core)
     if c.seat != nil and core.role == popupRole:
       for i in 0 ..< c.seat.popupGrabs.len:
         if c.seat.popupGrabs[i].clientId == c.id and
@@ -546,6 +570,8 @@ proc validateScale(c: Client, core: Resource) {.lameRaises.} =
     if attached != nil:
       if attached.dmaImage != nil:
         attached.dmaImage.dimensions()
+      elif attached.singlePixel.isSome:
+        (1, 1)
       else:
         attached.storage.bufferDimensions()
     elif core.attaching or core.cachedState.attaching:
@@ -627,7 +653,10 @@ proc applySurfaceState(
       let live = c.objects.getOrDefault(attached.id) == attached
       var frame = ShmFrame()
       try:
-        frame = readFrame(attached.storage)
+        if attached.singlePixel.isSome:
+          frame = ShmFrame(width: 1, height: 1, pixels: @[attached.singlePixel.get])
+        else:
+          frame = readFrame(attached.storage)
       except ShmError as err:
         if live:
           fail(attached.id, err.code, err.msg)
@@ -1583,6 +1612,16 @@ proc sendDevice(
     )
   if device.kind == inputPointer and device.version >= 5:
     c.send encodeWlPointerFrame(id)
+  if serial != 0 and c.experimentalXdgShell and c.scene.manageWindows and
+      event.kind in
+      {pointerEnter, pointerButton, keyboardEnter, keyboardKey, keyboardModifiers}:
+    let previous =
+      (c.nextActivationTrigger + c.activationTriggers.len - 1) mod
+      c.activationTriggers.len
+    if c.activationTriggers[previous].serial != serial:
+      c.activationTriggers[c.nextActivationTrigger] = newTrigger(serial)
+      c.nextActivationTrigger =
+        (c.nextActivationTrigger + 1) mod c.activationTriggers.len
   if c.clipboardFocused and
       event.kind in {keyboardEnter, keyboardKey, keyboardModifiers, pointerButton} and
       serial notin c.clipboardSerials:
@@ -2334,6 +2373,94 @@ proc handleDmaBufParams(
     let req = packet.decode(decodeZwpLinuxBufferParamsV1CreateImmed)
     c.createDmaBuf(resource, req.width, req.height, req.format, req.flags, req.bufferId)
 
+proc activationAuthorized(c: Client, token: Resource): bool =
+  let seat = c.seat
+  let keyboard =
+    if c.owns(seat.keyboardFocus):
+      seat.keyboardFocus.rootLayer()
+    else:
+      nil
+  let pointer =
+    if c.owns(seat.pointerFocus):
+      seat.pointerFocus.rootLayer()
+    else:
+      nil
+  if token.activationOrigin != nil:
+    let origin = token.activationOrigin.layer.rootLayer()
+    if origin == nil or (origin != pointer and origin != keyboard):
+      return false
+  elif keyboard == nil and pointer == nil:
+    return false
+  if token.activationSerial == 0:
+    return false
+  let now = getMonoTime()
+  for i in 0 ..< c.activationTriggers.len:
+    let trigger = c.activationTriggers[i]
+    if trigger.serial == token.activationSerial and now < trigger.deadline:
+      return true
+  false
+
+proc handleActivation(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "destroy":
+    discard packet.decode(decodeXdgActivationV1Destroy)
+    c.retire(resource.id)
+  of "get_activation_token":
+    let req = packet.decode(decodeXdgActivationV1GetActivationToken)
+    discard c.register(req.id, activationToken)
+  else:
+    let req = packet.decode(decodeXdgActivationV1Activate)
+    let core = c.nullable(req.surface, surface)
+    if core.role in {noRole, toplevelRole} and
+        c.seat.activationTokens.redeemToken(req.token):
+      c.activateWindow(core)
+
+proc handleActivationToken(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeXdgActivationTokenV1Destroy)
+    c.retire(resource.id)
+    return
+  if resource.activationCommitted:
+    fail(resource.id, 0, "activation token object has already been committed")
+  case name
+  of "set_serial":
+    let req = packet.decode(decodeXdgActivationTokenV1SetSerial)
+    if c.lookup(req.seat).kind != inputSeat:
+      fail(1, 1, "activation serial requires a wl_seat")
+    resource.activationSerial = req.serial
+  of "set_surface":
+    let req = packet.decode(decodeXdgActivationTokenV1SetSurface)
+    resource.activationOrigin = c.nullable(req.surface, surface)
+  of "set_app_id":
+    discard packet.decode(decodeXdgActivationTokenV1SetAppId)
+  else:
+    discard packet.decode(decodeXdgActivationTokenV1Commit)
+    let authorized = c.activationAuthorized(resource)
+    let token = c.seat.activationTokens.issueToken(authorized)
+    resource.activationCommitted = true
+    resource.activationOrigin = nil
+    c.send encodeXdgActivationTokenV1Done(resource.id, token)
+
+func channel8(value: uint32): uint32 =
+  uint32((uint64(value) * 255 + uint64(high(uint32)) div 2) div uint64(high(uint32)))
+
+proc handleSinglePixel(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeWpSinglePixelBufferManagerV1Destroy)
+    c.retire(resource.id)
+  else:
+    let req = packet.decode(decodeWpSinglePixelBufferManagerV1CreateU32RgbaBuffer)
+    let pixel =
+      channel8(req.a) shl 24 or channel8(req.r) shl 16 or channel8(req.g) shl 8 or
+      channel8(req.b)
+    c.register(req.id, buffer).singlePixel = some(pixel)
+
 proc dispatch(
     c: Client,
     resource: Resource,
@@ -2459,6 +2586,12 @@ proc dispatch(
     c.handleDataDevice(resource, name, packet)
   of dataOffer:
     c.handleDataOffer(resource, name, packet)
+  of activationGlobal:
+    c.handleActivation(resource, name, packet)
+  of activationToken:
+    c.handleActivationToken(resource, name, packet)
+  of singlePixelManager:
+    c.handleSinglePixel(resource, name, packet)
   of callback, output:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
 

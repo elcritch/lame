@@ -63,6 +63,7 @@ proc mapWindow(
     seatVersion = 1'u32,
     clipboardVersion = 0'u32,
     bindSubcompositor = false,
+    bindActivation = false,
 ) {.lameRaises.} =
   let globals = peer.discover(display)
   if bindSubcompositor:
@@ -110,6 +111,9 @@ proc mapWindow(
   peer.request(seatId, 0, [pointerId])
   peer.exchange(display)
   discard peer.event(buffer, 0)
+  if bindActivation:
+    peer.bindGlobal(globalId(globals, "xdg_activation_v1"), "xdg_activation_v1", 14)
+    peer.exchange(display)
   if outputId != 0:
     peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", outputId, version = 2)
     peer.exchange(display)
@@ -685,6 +689,68 @@ proc expectOutputMode(
   check mode.readUint(pos) == height
   check mode.readUint(pos) == refreshMilliHz
   discard peer.event(outputId, 2)
+
+proc activationToken(
+    peer: Transport, display: DisplayServer, serial: uint32
+): string {.lameRaises.} =
+  peer.request(14, 1, [15'u32]) # xdg_activation_v1.get_activation_token
+  peer.request(15, 0, [serial, seatId])
+  peer.request(15, 2, [core])
+  peer.request(15, 3) # commit
+  peer.exchange(display)
+  let done = peer.event(15, 0)
+  var pos = HeaderSize
+  result = done.readString(pos)
+  peer.request(15, 4)
+  peer.exchange(display)
+  discard peer.event(1, 1)
+
+proc requestActivation(peer: Transport, token: string) {.lameRaises.} =
+  var request = initWireMessage(14, 2)
+  request.addString(token)
+  request.addUint(core)
+  request.finishMessage()
+  peer.enqueue(request.bytes)
+
+suite "Wayland application activation":
+  test "a focused client can transfer focus with a single-use token":
+    withSeatOutput(display, path, 240, 180, true):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      const red = 0xffff0000'u32
+      const blue = 0xff0000ff'u32
+      lower.mapWindow(display, 80, SeatPointer, 75, red, bindActivation = true)
+      upper.mapWindow(display, 60, SeatPointer, 45, blue, bindActivation = true)
+      display.sendInput(point(pointerEnter, 60, 42))
+      display.click(1)
+      display.click(0)
+      upper.receive(display)
+      discard upper.event(pointerId, 0)
+      let button = upper.event(pointerId, 3)
+      var pos = HeaderSize
+      let serial = button.readUint(pos)
+      discard upper.event(pointerId, 3)
+
+      let rejected = lower.activationToken(display, serial)
+      check rejected.len == 32
+      lower.requestActivation(rejected)
+      lower.exchange(display)
+      check display.pixel(60, 42) == blue
+
+      let token = upper.activationToken(display, serial)
+      check token.len == 32 and token != rejected
+      lower.requestActivation(token)
+      lower.exchange(display)
+      check display.pixel(60, 42) == red
+
+      upper.requestActivation(token)
+      upper.exchange(display)
+      check display.pixel(60, 42) == red
 
 suite "live output mode":
   test "update a bound output in place and keep mapped buffers and frame callbacks":

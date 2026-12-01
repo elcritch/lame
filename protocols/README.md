@@ -7,6 +7,8 @@ Lame builds its server bindings from these unmodified protocol descriptions. Eac
 | `wayland.xml` | [Wayland 1.24.0](https://github.com/wayland-mirror/wayland/blob/736d12ac67c20c60dc406dc49bb06be878501f86/protocol/wayland.xml) | `60abb5864546288a660f3d8af0c838fc87c85bb386582da23e52cb8476e9adbf` |
 | `xdg-shell.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/stable/xdg-shell/xdg-shell.xml) | `9d9e27038ca722f159a361293f8c6cd270dab907ab52de5b8ecfbb8d6b9651c2` |
 | `linux-dmabuf-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/stable/linux-dmabuf/linux-dmabuf-v1.xml) | `ef39de11196083a41e865737f71e89a9ce3d61b94d2dbbed9b156cd89d6bb97f` |
+| `xdg-activation-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/staging/xdg-activation/xdg-activation-v1.xml) | `d8418be2d5738d50aff788bef1c7574f33f26659aa045447ff2ef9b78c58fe01` |
+| `single-pixel-buffer-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/staging/single-pixel-buffer/single-pixel-buffer-v1.xml) | `4c2cc1355b06a2d2fe68ccb1cf4b72cca51e1ba21c5d3e0c404f577f40d1301e` |
 
 Run `nim r --outdir:build tools/waylandscan.nim` from the repository root to regenerate the checked-in Nim source. Add `--check` after the scanner filename to compare it with a fresh generation. The scanner uses the Nim standard library and runs offline.
 

@@ -797,6 +797,52 @@ const interfaces* = [
         ArgumentInfo(name: "flags", kind: akUint, enumName: "tranche_flags"),
       ]),
     ]),
+  InterfaceInfo(name: "xdg_activation_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_activation_token", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "xdg_activation_token_v1"),
+      ]),
+      MessageInfo(name: "activate", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "token", kind: akString),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "xdg_activation_token_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "set_serial", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "wl_seat"),
+      ]),
+      MessageInfo(name: "set_app_id", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "app_id", kind: akString),
+      ]),
+      MessageInfo(name: "set_surface", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+      MessageInfo(name: "commit", opcode: 3, since: 1),
+      MessageInfo(name: "destroy", opcode: 4, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "done", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "token", kind: akString),
+      ]),
+    ]),
+  InterfaceInfo(name: "wp_single_pixel_buffer_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "create_u32_rgba_buffer", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "wl_buffer"),
+        ArgumentInfo(name: "r", kind: akUint),
+        ArgumentInfo(name: "g", kind: akUint),
+        ArgumentInfo(name: "b", kind: akUint),
+        ArgumentInfo(name: "a", kind: akUint),
+      ]),
+    ],
+    events: @[
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -832,6 +878,9 @@ func interfaceIndex(name: string): int =
   of "zwp_linux_dmabuf_v1": 28
   of "zwp_linux_buffer_params_v1": 29
   of "zwp_linux_dmabuf_feedback_v1": 30
+  of "xdg_activation_v1": 31
+  of "xdg_activation_token_v1": 32
+  of "wp_single_pixel_buffer_manager_v1": 33
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -2716,3 +2765,105 @@ proc encodeZwpLinuxDmabufFeedbackV1TrancheFlags*(
   result = initWireMessage(objectId, 6)
   result.addUint(flags)
   result.finishMessage()
+
+type XdgActivationV1DestroyRequest* = object
+
+proc decodeXdgActivationV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgActivationV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = XdgActivationV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type XdgActivationV1GetActivationTokenRequest* = object
+  id*: uint32
+
+proc decodeXdgActivationV1GetActivationToken*(bytes: openArray[byte], fds: openArray[cint] = []): XdgActivationV1GetActivationTokenRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = XdgActivationV1GetActivationTokenRequest()
+  result.id = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type XdgActivationV1ActivateRequest* = object
+  token*: string
+  surface*: uint32
+
+proc decodeXdgActivationV1Activate*(bytes: openArray[byte], fds: openArray[cint] = []): XdgActivationV1ActivateRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = XdgActivationV1ActivateRequest()
+  result.token = readString(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type XdgActivationTokenV1SetSerialRequest* = object
+  serial*: uint32
+  seat*: uint32
+
+proc decodeXdgActivationTokenV1SetSerial*(bytes: openArray[byte], fds: openArray[cint] = []): XdgActivationTokenV1SetSerialRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = XdgActivationTokenV1SetSerialRequest()
+  result.serial = readUint(bytes, pos)
+  result.seat = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type XdgActivationTokenV1SetAppIdRequest* = object
+  appId*: string
+
+proc decodeXdgActivationTokenV1SetAppId*(bytes: openArray[byte], fds: openArray[cint] = []): XdgActivationTokenV1SetAppIdRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = XdgActivationTokenV1SetAppIdRequest()
+  result.appId = readString(bytes, pos)
+  finishRequest(bytes, pos)
+
+type XdgActivationTokenV1SetSurfaceRequest* = object
+  surface*: uint32
+
+proc decodeXdgActivationTokenV1SetSurface*(bytes: openArray[byte], fds: openArray[cint] = []): XdgActivationTokenV1SetSurfaceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = XdgActivationTokenV1SetSurfaceRequest()
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type XdgActivationTokenV1CommitRequest* = object
+
+proc decodeXdgActivationTokenV1Commit*(bytes: openArray[byte], fds: openArray[cint] = []): XdgActivationTokenV1CommitRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 3, 0)
+  result = XdgActivationTokenV1CommitRequest()
+  finishRequest(bytes, pos)
+
+type XdgActivationTokenV1DestroyRequest* = object
+
+proc decodeXdgActivationTokenV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgActivationTokenV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 4, 0)
+  result = XdgActivationTokenV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeXdgActivationTokenV1Done*(
+  objectId: uint32,
+  token: string
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addString(token)
+  result.finishMessage()
+
+type WpSinglePixelBufferManagerV1DestroyRequest* = object
+
+proc decodeWpSinglePixelBufferManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): WpSinglePixelBufferManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = WpSinglePixelBufferManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type WpSinglePixelBufferManagerV1CreateU32RgbaBufferRequest* = object
+  id*: uint32
+  r*: uint32
+  g*: uint32
+  b*: uint32
+  a*: uint32
+
+proc decodeWpSinglePixelBufferManagerV1CreateU32RgbaBuffer*(bytes: openArray[byte], fds: openArray[cint] = []): WpSinglePixelBufferManagerV1CreateU32RgbaBufferRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = WpSinglePixelBufferManagerV1CreateU32RgbaBufferRequest()
+  result.id = readObjectId(bytes, pos)
+  result.r = readUint(bytes, pos)
+  result.g = readUint(bytes, pos)
+  result.b = readUint(bytes, pos)
+  result.a = readUint(bytes, pos)
+  finishRequest(bytes, pos)

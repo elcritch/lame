@@ -8,7 +8,7 @@ else:
 
 import std/oserrors
 import ../[input, transport, wire]
-import ./[oscompat, scene, xdgshell]
+import ./[activation, oscompat, scene, xdgshell]
 include ./errorpragmas
 
 type
@@ -71,6 +71,7 @@ type
     buttonX*, buttonY*: WireFixed
     windowGrab*: WindowGrab
     popupGrabs*: seq[PopupGrab]
+    activationTokens*: ActivationTokens
     switchingWindow*: bool
     selection*: DataSource
     drag*: DragSession
