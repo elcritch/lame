@@ -4,7 +4,7 @@ when defined(nimony):
   {.feature: "lenientnils".}
   import std/[assertions, sequtils]
 
-import std/[monotimes, options, tables]
+import std/[monotimes, options, tables, times]
 import ../[input, protocol, shm, transport, wire]
 import ./[activation, dmabuf, presentation, rendering, scene, seat, xdgshell]
 when not defined(nimony):
@@ -83,6 +83,8 @@ type
     alphaModifierSurface = "wp_alpha_modifier_surface_v1"
     cursorShapeManager = "wp_cursor_shape_manager_v1"
     cursorShapeDevice = "wp_cursor_shape_device_v1"
+    idleNotifier = "ext_idle_notifier_v1"
+    idleNotification = "ext_idle_notification_v1"
 
   SurfaceRole = enum
     noRole
@@ -133,6 +135,10 @@ type
       inhibition: IdleInhibition
     of idleInhibitManager:
       idleManagerActive: bool
+    of idleNotification:
+      idleDeadline: MonoTime
+      idleTimeout: uint32
+      inputIdleOnly, idled, idleInhibited: bool
     of region:
       inputBounds: InputRegion
       inputBoundsShared: bool
@@ -223,6 +229,7 @@ type
     selectionSerials: array[64, uint32]
     shortcutInhibitors: seq[Resource]
     relativePointers: seq[Resource]
+    idleNotifications: seq[Resource]
     nextSelectionSerial, pendingDmaBufPlanes: int
 
 when defined(nimony):
@@ -239,7 +246,7 @@ const
     dmaBufGlobal, activationGlobal, singlePixelManager, xdgDecorationManager,
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
     shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
-    relativePointerManager, alphaModifier, cursorShapeManager,
+    relativePointerManager, alphaModifier, cursorShapeManager, idleNotifier,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -438,6 +445,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.scene.presentationEnabled
   of idleInhibitManager:
     c.scene.enableIdleInhibit
+  of idleNotifier:
+    c.scene.idleNotificationsEnabled
   of cursorShapeManager:
     c.seat != nil and c.scene.hasCursorTheme()
   else:
@@ -451,7 +460,7 @@ func globalVersion(c: Client, kind: Kind): uint32 =
     6'u32
   of output:
     4'u32
-  of shmGlobal, cursorShapeManager:
+  of shmGlobal, cursorShapeManager, idleNotifier:
     2'u32
   of inputSeat:
     5'u32
@@ -3327,6 +3336,50 @@ proc handleCursorShapeDevice(
     if c.canSetCursor(pointer, req.serial):
       c.scene.setCursorShape(req.shape)
 
+proc idlePollTimeout*(c: Client, now: MonoTime, timeoutMs: int32): int32 =
+  result = timeoutMs
+  if c.closing:
+    return
+  for i in 0 ..< c.idleNotifications.len:
+    let timer = c.idleNotifications[i]
+    if not timer.idled and not timer.idleInhibited:
+      let nanoseconds = (timer.idleDeadline - now).inNanoseconds
+      let wait = int32(
+        min(int64(high(int32)), (max(0'i64, nanoseconds) + 999_999) div 1_000_000)
+      )
+      if result < 0 or wait < result:
+        result = wait
+
+proc updateIdleNotifications*(c: Client, now: MonoTime, input, inhibited: bool) =
+  if c.closing:
+    return
+  try:
+    for i in 0 ..< c.idleNotifications.len:
+      let timer = c.idleNotifications[i]
+      let ignoreIdle = inhibited and not timer.inputIdleOnly
+      if input or timer.idleInhibited != ignoreIdle:
+        if timer.idled:
+          c.send encodeExtIdleNotificationV1Resumed(timer.id)
+          timer.idled = false
+        timer.idleDeadline = now + initDuration(milliseconds = int64(timer.idleTimeout))
+        timer.idleInhibited = ignoreIdle
+      elif not timer.idled and not ignoreIdle and now >= timer.idleDeadline:
+        c.send encodeExtIdleNotificationV1Idled(timer.id)
+        timer.idled = true
+  except LameError:
+    c.closing = true
+
+proc createIdleNotification(
+    c: Client, manager: Resource, id, timeout, seat: uint32, inputOnly: bool
+) {.lameRaises.} =
+  if c.lookup(seat).kind != inputSeat:
+    fail(1, 1, "idle notification requires a wl_seat")
+  let timer = c.register(id, idleNotification, manager.version)
+  timer.idleTimeout = timeout
+  timer.idleDeadline = getMonoTime() + initDuration(milliseconds = int64(timeout))
+  timer.inputIdleOnly = inputOnly
+  c.idleNotifications.add(timer)
+
 proc dispatch(
     c: Client,
     resource: Resource,
@@ -3564,6 +3617,21 @@ proc dispatch(
     discard packet.decode(decodeZwpIdleInhibitorV1Destroy)
     if resource.inhibition != nil:
       dec resource.inhibition.count
+    c.retire(resource.id)
+  of idleNotifier:
+    case name
+    of "destroy":
+      discard packet.decode(decodeExtIdleNotifierV1Destroy)
+      c.retire(resource.id)
+    of "get_idle_notification":
+      let req = packet.decode(decodeExtIdleNotifierV1GetIdleNotification)
+      c.createIdleNotification(resource, req.id, req.timeout, req.seat, false)
+    else:
+      let req = packet.decode(decodeExtIdleNotifierV1GetInputIdleNotification)
+      c.createIdleNotification(resource, req.id, req.timeout, req.seat, true)
+  of idleNotification:
+    discard packet.decode(decodeExtIdleNotificationV1Destroy)
+    c.idleNotifications.removeDevice(resource.id)
     c.retire(resource.id)
   of output:
     discard packet.decode(decodeWlOutputRelease)

@@ -81,7 +81,7 @@ type
     width*, height*: int32
     revision*: uint64
     refreshMilliHz*: int32 = 60_000
-    manageWindows*, enableIdleInhibit*: bool
+    manageWindows*, enableIdleInhibit*, idleNotificationsEnabled*: bool
     presentationEnabled*: bool
     relativePointerEnabled*: bool
     presentationClock*: uint32

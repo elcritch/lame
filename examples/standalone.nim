@@ -352,6 +352,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   defer:
     display.close()
   display.enableRelativePointer()
+  display.enableIdleNotifications()
+  display.setIdleInhibitAvailable(true)
 
   let clock = session.presentationClock()
   if clock >= 0:

@@ -81,6 +81,7 @@ proc run() {.lameRaises.} =
     window.close()
   if window.supportsRelativePointer():
     display.enableRelativePointer()
+  display.enableIdleNotifications()
   echo "WAYLAND_DISPLAY=", path
   stdout.flushFile()
 

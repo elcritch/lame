@@ -90,7 +90,7 @@ proc discover*(
       assert version == 6
     of "zwp_linux_dmabuf_v1":
       assert version == 3 or version == 5
-    of "wp_presentation", "wp_cursor_shape_manager_v1":
+    of "wp_presentation", "wp_cursor_shape_manager_v1", "ext_idle_notifier_v1":
       assert version == 2
     else:
       assert version == 1

@@ -127,6 +127,19 @@ proc enableRelativePointer*(server: DisplayServer) {.lameRaises.} =
     )
   server.scene.relativePointerEnabled = true
 
+proc enableIdleNotifications*(server: DisplayServer) {.lameRaises.} =
+  ## Publishes idle timers driven by the display's input events and monotonic clock.
+  if server.endpoint.fd < 0 or server.seat == nil or server.nextClient != 0:
+    failWire("enable idle notifications before accepting clients on an input display")
+  server.scene.idleNotificationsEnabled = true
+
+proc updateIdleNotifications(server: DisplayServer, input: bool) =
+  if server.scene.idleNotificationsEnabled:
+    let now = getMonoTime()
+    let inhibited = server.scene.idleInhibited()
+    for i in 0 ..< server.clients.len:
+      server.clients[i].updateIdleNotifications(now, input, inhibited)
+
 proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
   ## Routes host events to the virtual seat. Pointer coordinates use output
   ## pixels in Wayland fixed-point units. Call this from the display event loop.
@@ -138,6 +151,9 @@ proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
   if server.stepping:
     failWire("cannot deliver input during a display step")
   routeInput(server.scene, seat, server.clients, event)
+  if event.kind in
+      {pointerMotion, pointerRelativeMotion, pointerButton, pointerAxis, keyboardKey}:
+    server.updateIdleNotifications(true)
 
 proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   ## Waits up to `timeoutMs` milliseconds and services ready clients once.
@@ -154,7 +170,8 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   var polls = newSeq[TPollfd](1 + server.clients.len)
   polls[0] = TPollfd(fd: server.endpoint.fd, events: POLLIN)
   var timeout = timeoutMs
-  let retryIn = server.retryAcceptAt - getMonoTime()
+  let now = getMonoTime()
+  let retryIn = server.retryAcceptAt - now
   if retryIn.inNanoseconds > 0:
     polls[0].fd = -1
     let retryMs = int32(retryIn.inMilliseconds + 1)
@@ -167,6 +184,7 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
       events = events or POLLOUT
     if c.bufferedWork and not c.closing:
       timeout = 0
+    timeout = c.idlePollTimeout(now, timeout)
     polls[i + 1] = TPollfd(fd: c.transport.socketFd, events: events)
   if systemPosix.poll(addr polls[0], Tnfds(polls.len), timeout) < 0:
     if lastErrno() == EINTR:
@@ -194,6 +212,7 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
     server.acceptClients()
   if server.seat != nil:
     refreshInput(server.scene, server.seat, server.clients)
+  server.updateIdleNotifications(false)
 
 proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
   ## Completes committed frame callbacks on mapped surfaces. The host supplies
