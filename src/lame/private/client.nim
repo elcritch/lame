@@ -63,6 +63,8 @@ type
     primaryDevice = "zwp_primary_selection_device_v1"
     primarySource = "zwp_primary_selection_source_v1"
     primaryOffer = "zwp_primary_selection_offer_v1"
+    xdgOutputManager = "zxdg_output_manager_v1"
+    xdgOutput = "zxdg_output_v1"
 
   SurfaceRole = enum
     noRole
@@ -101,6 +103,8 @@ type
       dragOffer: DragOffer
     of dataDevice, primaryDevice:
       selectionOffer: Resource
+    of xdgOutput:
+      outputBase: Resource
     of region:
       inputBounds: InputRegion
       inputBoundsShared: bool
@@ -173,6 +177,7 @@ type
     activationTriggers: array[16, ActivationTrigger]
     nextActivationTrigger: int
     outputs, seats, pointers, keyboards, dataDevices, primaryDevices: seq[Resource]
+    xdgOutputs: seq[Resource]
     selectionFocused: bool
     advertisedSelection, advertisedPrimarySelection: DataSource
     selectionSerials: array[64, uint32]
@@ -190,7 +195,7 @@ const
   globals = [
     compositor, shmGlobal, output, xdgWmBase, inputSeat, dataManager, subcompositor,
     dmaBufGlobal, activationGlobal, singlePixelManager, xdgDecorationManager,
-    primaryManager,
+    primaryManager, xdgOutputManager,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -383,7 +388,7 @@ func globalVersion(c: Client, kind: Kind): uint32 =
     2'u32
   of inputSeat:
     5'u32
-  of dataManager:
+  of dataManager, xdgOutputManager:
     3'u32
   of dmaBufGlobal:
     if c.scene.renderer.dmaBuf.tableFd >= 0: 5'u32 else: 3'u32
@@ -396,6 +401,38 @@ proc sendOutputMode(c: Client, bound: Resource) {.lameRaises.} =
   )
   if bound.version >= 2:
     c.send encodeWlOutputDone(bound.id)
+
+func usesWlOutputDone(c: Client, bound: Resource): bool =
+  let base = bound.outputBase
+  bound.version >= 3 and base.version >= 2 and c.objects.getOrDefault(base.id) == base
+
+proc sendXdgOutputSize(c: Client, bound: Resource) {.lameRaises.} =
+  c.send encodeZxdgOutputV1LogicalSize(bound.id, c.scene.width, c.scene.height)
+  # A version 1 wl_output has no done event.
+  if not c.usesWlOutputDone(bound):
+    c.send encodeZxdgOutputV1Done(bound.id)
+
+proc handleXdgOutputManager(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "get_xdg_output":
+    let req = packet.decode(decodeZxdgOutputManagerV1GetXdgOutput)
+    let base = c.lookup(req.output)
+    if base.kind != output:
+      fail(1, 1, "xdg output requires a wl_output")
+    let bound = c.register(req.id, xdgOutput, resource.version)
+    bound.outputBase = base
+    c.xdgOutputs.add(bound)
+    c.send encodeZxdgOutputV1LogicalPosition(bound.id, 0, 0)
+    if bound.version >= 2:
+      c.send encodeZxdgOutputV1Name(bound.id, "LAME-1")
+      c.send encodeZxdgOutputV1Description(bound.id, "Lame virtual output")
+    c.sendXdgOutputSize(bound)
+    if c.usesWlOutputDone(bound):
+      c.send encodeWlOutputDone(base.id)
+  else:
+    discard packet.decode(decodeZxdgOutputManagerV1Destroy)
+    c.retire(resource.id)
 
 proc advertiseDmaBufFormats(c: Client, resource: Resource) {.lameRaises.} =
   let renderer = c.scene.renderer.dmaBuf
@@ -1742,6 +1779,9 @@ proc syncSelections*(c: Client, target: Layer) =
 proc outputModeChanged*(c: Client, resized: bool) =
   if not c.closing:
     try:
+      if resized:
+        for i in 0 ..< c.xdgOutputs.len:
+          c.sendXdgOutputSize(c.xdgOutputs[i])
       for i in 0 ..< c.outputs.len:
         c.sendOutputMode(c.outputs[i])
       if resized:
@@ -2957,6 +2997,12 @@ proc dispatch(
     c.handlePrimarySource(resource, name, packet)
   of primaryOffer:
     c.handlePrimaryOffer(resource, name, packet)
+  of xdgOutputManager:
+    c.handleXdgOutputManager(resource, name, packet)
+  of xdgOutput:
+    discard packet.decode(decodeZxdgOutputV1Destroy)
+    c.xdgOutputs.removeDevice(resource.id)
+    c.retire(resource.id)
   of callback, output:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
 

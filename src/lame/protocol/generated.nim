@@ -922,6 +922,37 @@ const interfaces* = [
       ]),
       MessageInfo(name: "cancelled", opcode: 1, since: 1),
     ]),
+  InterfaceInfo(name: "zxdg_output_manager_v1", version: 3,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_xdg_output", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zxdg_output_v1"),
+        ArgumentInfo(name: "output", kind: akObject, interfaceName: "wl_output"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zxdg_output_v1", version: 3,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "logical_position", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+      ]),
+      MessageInfo(name: "logical_size", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+      ]),
+      MessageInfo(name: "done", opcode: 2, since: 1),
+      MessageInfo(name: "name", opcode: 3, since: 2, args: @[
+        ArgumentInfo(name: "name", kind: akString),
+      ]),
+      MessageInfo(name: "description", opcode: 4, since: 2, args: @[
+        ArgumentInfo(name: "description", kind: akString),
+      ]),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -966,6 +997,8 @@ func interfaceIndex(name: string): int =
   of "zwp_primary_selection_device_v1": 37
   of "zwp_primary_selection_offer_v1": 38
   of "zwp_primary_selection_source_v1": 39
+  of "zxdg_output_manager_v1": 40
+  of "zxdg_output_v1": 41
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -3119,4 +3152,71 @@ proc encodeZwpPrimarySelectionSourceV1Cancelled*(
   objectId: uint32
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+type ZxdgOutputManagerV1DestroyRequest* = object
+
+proc decodeZxdgOutputManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgOutputManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZxdgOutputManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZxdgOutputManagerV1GetXdgOutputRequest* = object
+  id*: uint32
+  output*: uint32
+
+proc decodeZxdgOutputManagerV1GetXdgOutput*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgOutputManagerV1GetXdgOutputRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZxdgOutputManagerV1GetXdgOutputRequest()
+  result.id = readObjectId(bytes, pos)
+  result.output = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZxdgOutputV1DestroyRequest* = object
+
+proc decodeZxdgOutputV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgOutputV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZxdgOutputV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZxdgOutputV1LogicalPosition*(
+  objectId: uint32,
+  x: int32,
+  y: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(cast[uint32](x))
+  result.addUint(cast[uint32](y))
+  result.finishMessage()
+
+proc encodeZxdgOutputV1LogicalSize*(
+  objectId: uint32,
+  width: int32,
+  height: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(cast[uint32](width))
+  result.addUint(cast[uint32](height))
+  result.finishMessage()
+
+proc encodeZxdgOutputV1Done*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.finishMessage()
+
+proc encodeZxdgOutputV1Name*(
+  objectId: uint32,
+  name: string
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.addString(name)
+  result.finishMessage()
+
+proc encodeZxdgOutputV1Description*(
+  objectId: uint32,
+  description: string
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 4)
+  result.addString(description)
   result.finishMessage()

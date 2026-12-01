@@ -8,7 +8,7 @@ else:
   import std/tempfiles
   import lame/private/errors
 
-import std/[os, tables]
+import std/[options, os, tables]
 when defined(bsd) or defined(macosx):
   import std/strutils
 
@@ -36,6 +36,8 @@ suite "Wayland display over a Unix socket":
       check globalId(globals, "wl_compositor") != 0
       check globalId(globals, "wl_subcompositor") != 0
       check globalId(globals, "wl_shm") != 0
+      check "wl_seat" notin globals
+      check "zwp_primary_selection_device_manager_v1" notin globals
       peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", 3)
       peer.exchange(display)
       discard peer.event(3, 0) # geometry
@@ -49,6 +51,101 @@ suite "Wayland display over a Unix socket":
     b.close()
     display.step(0)
     check display.clientCount == 0
+
+  test "publish logical output size and close updates on the versioned done event":
+    for (managerVersion, outputVersion) in [
+      (1'u32, 1'u32), (2'u32, 2'u32), (3'u32, 1'u32), (3'u32, 2'u32)
+    ]:
+      const
+        managerInterface = "zxdg_output_manager_v1"
+        outputId = 3'u32
+        managerId = 4'u32
+        logicalId = 5'u32
+      let dir = createTempDir("lame-output-", "")
+      defer:
+        removeDir(dir)
+      let path = dir / "display"
+      let display = newDisplayServer(path, 800, 600)
+      defer:
+        display.close()
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      let globals = peer.discover(display)
+      peer.bindGlobal(
+        globalId(globals, "wl_output"), "wl_output", outputId, outputVersion
+      )
+      peer.bindGlobal(
+        globalId(globals, managerInterface), managerInterface, managerId, managerVersion
+      )
+      peer.exchange(display)
+      discard peer.event(outputId, 0)
+      if outputVersion >= 2:
+        discard peer.event(outputId, 3)
+      discard peer.event(outputId, 1)
+      if outputVersion >= 2:
+        discard peer.event(outputId, 2)
+
+      peer.request(managerId, 1, [logicalId, outputId])
+      peer.exchange(display)
+      let position = peer.event(logicalId, 0)
+      var offset = HeaderSize
+      check readUint(position, offset) == 0
+      check readUint(position, offset) == 0
+      if managerVersion >= 2:
+        let name = peer.event(logicalId, 3)
+        offset = HeaderSize
+        check readString(name, offset) == "LAME-1"
+        let description = peer.event(logicalId, 4)
+        offset = HeaderSize
+        check readString(description, offset) == "Lame virtual output"
+      let initial = peer.event(logicalId, 1)
+      offset = HeaderSize
+      check readUint(initial, offset) == 800
+      check readUint(initial, offset) == 600
+      let coreDone = managerVersion >= 3 and outputVersion >= 2
+      if coreDone:
+        discard peer.event(outputId, 2)
+      else:
+        discard peer.event(logicalId, 2)
+      check peer.peekHeader().isNone
+
+      peer.request(managerId, 0)
+      peer.exchange(display)
+      let deleted = peer.event(1, 1)
+      offset = HeaderSize
+      check readUint(deleted, offset) == managerId
+      display.setOutputMode(1280, 720, 59_940)
+      peer.exchange(display)
+      let resized = peer.event(logicalId, 1)
+      offset = HeaderSize
+      check readUint(resized, offset) == 1280
+      check readUint(resized, offset) == 720
+      if not coreDone:
+        discard peer.event(logicalId, 2)
+      discard peer.event(outputId, 1)
+      if outputVersion >= 2:
+        discard peer.event(outputId, 2)
+      check peer.peekHeader().isNone
+
+      display.setOutputMode(1280, 720, 60_000)
+      peer.exchange(display)
+      discard peer.event(outputId, 1)
+      if outputVersion >= 2:
+        discard peer.event(outputId, 2)
+      check peer.peekHeader().isNone
+
+      peer.request(logicalId, 0)
+      peer.exchange(display)
+      let removed = peer.event(1, 1)
+      offset = HeaderSize
+      check readUint(removed, offset) == logicalId
+      display.setOutputMode(1920, 1080)
+      peer.exchange(display)
+      discard peer.event(outputId, 1)
+      if outputVersion >= 2:
+        discard peer.event(outputId, 2)
+      check peer.peekHeader().isNone
 
   test "a protocol error disconnects only the faulty client":
     let dir = createTempDir("lame-", "")
