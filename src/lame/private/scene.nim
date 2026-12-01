@@ -96,7 +96,7 @@ type
     refreshMilliHz*: int32 = 60_000
     manageWindows*, enableIdleInhibit*, idleNotificationsEnabled*: bool
     presentationEnabled*: bool
-    relativePointerEnabled*, pointerConstraintsEnabled*: bool
+    relativePointerEnabled*, pointerConstraintsEnabled*, pointerGesturesEnabled*: bool
     presentationClock*: uint32
     renderer*: Renderer
     pendingDmaBufPlanes*: int

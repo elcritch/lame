@@ -31,6 +31,12 @@ type
     dxUnaccel {.importc: "dx_unaccel".}: int32
     dyUnaccel {.importc: "dy_unaccel".}: int32
     depressed, latched, locked, group: uint32
+    gestureKind {.importc: "gesture_kind".}: uint32
+    gesturePhase {.importc: "gesture_phase".}: uint32
+    gestureFingers {.importc: "gesture_fingers".}: uint32
+    gestureCancelled {.importc: "gesture_cancelled".}: uint32
+    gestureScale {.importc: "gesture_scale".}: int32
+    gestureRotation {.importc: "gesture_rotation".}: int32
 
   NativePresentation {.
     importc: "struct lame_presentation_sample", header: "kms/session.h"
@@ -124,6 +130,7 @@ let
   buttonEvent {.importc: "LAME_POINTER_BUTTON".}: cint
   scrollEvent {.importc: "LAME_SCROLL".}: cint
   keyEvent {.importc: "LAME_KEY".}: cint
+  gestureEvent {.importc: "LAME_GESTURE".}: cint
 {.pop.}
 
 proc isCharacterDevice(mode: Mode): cint {.importc: "S_ISCHR", header: "<sys/stat.h>".}
@@ -222,6 +229,22 @@ proc syncPointerPosition(
       input.x = pointer.x
       input.y = pointer.y
 
+proc sendGesture(display: DisplayServer, event: DeviceEvent) {.lameRaises.} =
+  display.sendInput InputEvent(
+    kind: pointerGesture,
+    gesture: GestureEvent(
+      kind: GestureKind(event.gestureKind),
+      phase: GesturePhase(event.gesturePhase),
+      time: event.time,
+      fingers: event.gestureFingers,
+      dx: WireFixed(event.dx),
+      dy: WireFixed(event.dy),
+      scale: WireFixed(event.gestureScale),
+      rotation: WireFixed(event.gestureRotation),
+      cancelled: event.gestureCancelled != 0,
+    ),
+  )
+
 proc dispatchInput(
     session: ptr Session, display: DisplayServer, input: var InputState
 ) {.lameRaises.} =
@@ -232,6 +255,8 @@ proc dispatchInput(
     if received == 0:
       break
     if event.kind == capsEvent:
+      if event.gestureCancelled != 0:
+        display.sendGesture(event)
       display.sendInput(
         InputEvent(kind: seatCapabilities, capabilities: event.capabilities)
       )
@@ -285,6 +310,8 @@ proc dispatchInput(
             kind: pointerAxis, axisTime: event.time, axis: 0, value: WireFixed(event.y)
           )
         )
+    elif event.kind == gestureEvent:
+      display.sendGesture(event)
     elif event.kind == keyEvent:
       display.sendInput(
         InputEvent(
@@ -368,6 +395,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   defer:
     display.close()
   display.enableRelativePointer()
+  display.enablePointerGestures()
   display.enableIdleNotifications()
   display.setIdleInhibitAvailable(true)
   display.enablePointerConstraints()

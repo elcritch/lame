@@ -15,6 +15,15 @@ enum lame_input_kind {
   LAME_POINTER_BUTTON,
   LAME_SCROLL,
   LAME_KEY,
+  LAME_GESTURE,
+};
+
+/* The order matches GestureKind and GesturePhase in lame/input.nim. */
+enum lame_gesture_kind { LAME_GESTURE_SWIPE, LAME_GESTURE_PINCH, LAME_GESTURE_HOLD };
+enum lame_gesture_phase {
+  LAME_GESTURE_BEGIN,
+  LAME_GESTURE_UPDATE,
+  LAME_GESTURE_END,
 };
 
 struct lame_input_event {
@@ -24,6 +33,8 @@ struct lame_input_event {
   uint64_t relative_time;
   int32_t dx, dy, dx_unaccel, dy_unaccel;
   uint32_t depressed, latched, locked, group;
+  uint32_t gesture_kind, gesture_phase, gesture_fingers, gesture_cancelled;
+  int32_t gesture_scale, gesture_rotation;
 };
 
 struct lame_session *lame_session_create(const char *card, const char *connector,

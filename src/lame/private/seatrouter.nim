@@ -54,6 +54,42 @@ func findClient(clients: openArray[Client], id: uint64): Client =
       return clients[i]
   nil
 
+proc finishGesture(
+    seat: Seat, clients: openArray[Client], time: uint32, cancelled: bool
+) =
+  let active = seat.gesture
+  if active.target != nil:
+    seat.gesture = PointerGesture()
+    # An unmap or wl_surface destruction can remove focus before cancellation.
+    let owner = clients.findClient(active.target.identity.clientId)
+    if owner != nil:
+      owner.deliverInput(
+        InputEvent(
+          kind: pointerGesture,
+          gesture: GestureEvent(
+            kind: active.kind, phase: gestureEnd, time: time, cancelled: cancelled
+          ),
+        ),
+        active.target,
+        seat.nextSerial(),
+      )
+
+proc routeGesture(seat: Seat, clients: openArray[Client], event: InputEvent) =
+  let gesture = event.gesture
+  if gesture.phase == gestureBegin:
+    let target = seat.pointerFocus
+    if target.visible() and gesture.fingers != 0:
+      seat.finishGesture(clients, gesture.time, true)
+      seat.gesture =
+        PointerGesture(kind: gesture.kind, target: target, time: gesture.time)
+      clients.deliver(target, event, seat.nextSerial())
+  elif seat.gesture.target != nil and seat.gesture.kind == gesture.kind:
+    if gesture.phase == gestureEnd:
+      seat.finishGesture(clients, gesture.time, gesture.cancelled)
+    elif gesture.kind != gestureHold:
+      seat.gesture.time = gesture.time
+      clients.deliver(seat.gesture.target, event)
+
 proc finishDrag(seat: Seat, clients: openArray[Client], drop: bool) =
   let drag = seat.drag
   if drag == nil:
@@ -151,6 +187,7 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
   if seat.constraint != constraint or (constraint != nil and constraint.layer != target):
     scene.deactivateConstraint(seat, clients)
   if target != previous:
+    seat.finishGesture(clients, seat.gesture.time, true)
     seat.pointerFocus = target
     scene.setCursorShape(1)
     let serial = seat.nextSerial()
@@ -437,6 +474,9 @@ proc routeInput*(
   of pointerRelativeMotion:
     if scene.relativePointerEnabled and seat.drag == nil:
       clients.deliver(seat.pointerFocus, event)
+  of pointerGesture:
+    if scene.pointerGesturesEnabled:
+      seat.routeGesture(clients, event)
   of keyboardKeymap:
     if (seat.capabilities and SeatKeyboard) != 0:
       seat.saveKeymap(event)

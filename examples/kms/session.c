@@ -53,6 +53,8 @@ struct lame_session {
   bool renderer_attempted;
 #endif
   struct libinput *input;
+  struct libinput_device *gesture_device;
+  uint32_t gesture_kind, gesture_time;
   struct xkb_state *keyboard;
   struct input_fd inputs[max_devices];
   struct input_path input_paths[max_devices];
@@ -345,6 +347,7 @@ failed:
 }
 
 static void stop_input(struct lame_session *session) {
+  session->gesture_device = NULL;
   if (session->input) {
     for (unsigned i = 0; i < session->path_count; i++) {
       struct input_path *slot = &session->input_paths[i];
@@ -846,6 +849,13 @@ static int update_capabilities(struct lame_session *session, struct libinput_eve
   uint32_t before = capabilities(session);
   struct libinput_device *device = libinput_event_get_device(event);
   if (!added) {
+    if (device == session->gesture_device) {
+      result->gesture_kind = session->gesture_kind;
+      result->gesture_phase = LAME_GESTURE_END;
+      result->gesture_cancelled = 1;
+      result->time = session->gesture_time;
+      session->gesture_device = NULL;
+    }
     for (unsigned i = 0; i < session->path_count; i++) {
       struct input_path *slot = &session->input_paths[i];
       if (slot->device == device) {
@@ -871,7 +881,7 @@ static int update_capabilities(struct lame_session *session, struct libinput_eve
     }
   }
   result->capabilities = capabilities(session);
-  if (result->capabilities == before)
+  if (result->capabilities == before && !result->gesture_cancelled)
     return 0;
   result->kind = LAME_CAPABILITIES;
   result->x = (int32_t)(session->x * 256);
@@ -945,6 +955,61 @@ static int pointer_event(struct lame_session *session, enum libinput_event_type 
   return 1;
 }
 
+static int gesture_event(struct lame_session *session, enum libinput_event_type type,
+                         struct libinput_event *event, struct lame_input_event *result) {
+  switch (type) {
+  case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
+  case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE:
+  case LIBINPUT_EVENT_GESTURE_SWIPE_END:
+    result->gesture_kind = LAME_GESTURE_SWIPE;
+    break;
+  case LIBINPUT_EVENT_GESTURE_PINCH_BEGIN:
+  case LIBINPUT_EVENT_GESTURE_PINCH_UPDATE:
+  case LIBINPUT_EVENT_GESTURE_PINCH_END:
+    result->gesture_kind = LAME_GESTURE_PINCH;
+    break;
+  default:
+    result->gesture_kind = LAME_GESTURE_HOLD;
+    break;
+  }
+  const bool begin = type == LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN ||
+    type == LIBINPUT_EVENT_GESTURE_PINCH_BEGIN || type == LIBINPUT_EVENT_GESTURE_HOLD_BEGIN;
+  const bool end = type == LIBINPUT_EVENT_GESTURE_SWIPE_END ||
+    type == LIBINPUT_EVENT_GESTURE_PINCH_END || type == LIBINPUT_EVENT_GESTURE_HOLD_END;
+  struct libinput_device *device = libinput_event_get_device(event);
+  if (begin) {
+    /* A seat delivers one gesture at a time, even with multiple touchpads. */
+    if (session->gesture_device && session->gesture_device != device)
+      return 0;
+    session->gesture_device = device;
+    session->gesture_kind = result->gesture_kind;
+  } else if (session->gesture_device != device || session->gesture_kind != result->gesture_kind) {
+    return 0;
+  }
+
+  struct libinput_event_gesture *gesture = libinput_event_get_gesture_event(event);
+  result->kind = LAME_GESTURE;
+  result->time = libinput_event_gesture_get_time(gesture);
+  session->gesture_time = result->time;
+  if (begin) {
+    result->gesture_phase = LAME_GESTURE_BEGIN;
+    result->gesture_fingers = (uint32_t)libinput_event_gesture_get_finger_count(gesture);
+  } else if (end) {
+    result->gesture_phase = LAME_GESTURE_END;
+    result->gesture_cancelled = libinput_event_gesture_get_cancelled(gesture);
+    session->gesture_device = NULL;
+  } else {
+    result->gesture_phase = LAME_GESTURE_UPDATE;
+    result->dx = fixed_motion(libinput_event_gesture_get_dx(gesture));
+    result->dy = fixed_motion(libinput_event_gesture_get_dy(gesture));
+    if (result->gesture_kind == LAME_GESTURE_PINCH) {
+      result->gesture_scale = fixed_motion(libinput_event_gesture_get_scale(gesture));
+      result->gesture_rotation = fixed_motion(libinput_event_gesture_get_angle_delta(gesture));
+    }
+  }
+  return 1;
+}
+
 static int keyboard_event(struct lame_session *session, struct libinput_event_keyboard *event,
                           struct lame_input_event *result) {
   result->state = libinput_event_keyboard_get_key_state(event) == LIBINPUT_KEY_STATE_PRESSED;
@@ -988,6 +1053,16 @@ int lame_session_event(struct lame_session *session, struct lame_input_event *re
       break;
     case LIBINPUT_EVENT_KEYBOARD_KEY:
       status = keyboard_event(session, libinput_event_get_keyboard_event(event), result);
+      break;
+    case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
+    case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE:
+    case LIBINPUT_EVENT_GESTURE_SWIPE_END:
+    case LIBINPUT_EVENT_GESTURE_PINCH_BEGIN:
+    case LIBINPUT_EVENT_GESTURE_PINCH_UPDATE:
+    case LIBINPUT_EVENT_GESTURE_PINCH_END:
+    case LIBINPUT_EVENT_GESTURE_HOLD_BEGIN:
+    case LIBINPUT_EVENT_GESTURE_HOLD_END:
+      status = gesture_event(session, type, event, result);
       break;
     default:
       break;

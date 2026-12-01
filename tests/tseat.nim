@@ -8,7 +8,7 @@ else:
   {.pragma: untypedTemplate.}
   {.pragma: lameRaises.}
 
-import std/[endians, options, os]
+import std/[endians, options, os, tables]
 import lame/[server, shm, transport, wire]
 import fixtures/localclient
 
@@ -34,6 +34,7 @@ const
   idleManagerId = 14'u32
   exporterId = 14'u32
   importerId = 15'u32
+  gesturesId = 14'u32
 
 template withSeatOutput(
     display, path, width, height, manage, body: untyped
@@ -79,6 +80,7 @@ proc mapWindow(
     bindPrimarySelection = false,
     bindIdleInhibit = false,
     bindForeign = false,
+    gesturesVersion = 0'u32,
 ) {.lameRaises.} =
   let globals = peer.discover(display)
   if bindSubcompositor:
@@ -190,6 +192,10 @@ proc mapWindow(
       importer = "zxdg_importer_v2"
     peer.bindGlobal(globalId(globals, exporter), exporter, exporterId)
     peer.bindGlobal(globalId(globals, importer), importer, importerId)
+    peer.exchange(display)
+  if gesturesVersion != 0:
+    const iface = "zwp_pointer_gestures_v1"
+    peer.bindGlobal(globalId(globals, iface), iface, gesturesId, gesturesVersion)
     peer.exchange(display)
 
 proc receive(peer: Transport, display: DisplayServer) {.lameRaises.} =
@@ -2114,6 +2120,179 @@ proc expectError(peer: Transport, id, code: uint32) {.lameRaises.} =
   var pos = HeaderSize
   check event.readUint(pos) == id
   check event.readUint(pos) == code
+
+proc sendGesture(display: DisplayServer, event: GestureEvent) {.lameRaises.} =
+  display.sendInput InputEvent(kind: pointerGesture, gesture: event)
+
+proc expectGesture(
+    peer: Transport, id: uint32, opcode: uint16, words: openArray[uint32], serial = true
+) {.lameRaises.} =
+  let event = peer.event(id, opcode)
+  var pos = HeaderSize
+  if serial:
+    check event.readUint(pos) != 0
+  for word in words:
+    check event.readUint(pos) == word
+
+suite "Wayland pointer gestures":
+  test "deliver swipes, pinches and holds to one focus with matched begin and end":
+    withSeat(display, path):
+      display.enablePointerGestures()
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 6, SeatPointer, gesturesVersion = 3)
+      upper.mapWindow(display, 2, SeatPointer, gesturesVersion = 3)
+      const
+        swipe = 15'u32
+        pinch = 16'u32
+        hold = 17'u32
+        latePinch = 18'u32
+      for peer in [lower, upper]:
+        peer.request(gesturesId, 0, [swipe, pointerId])
+        peer.request(gesturesId, 1, [pinch, pointerId])
+        peer.request(gesturesId, 3, [hold, pointerId])
+        peer.exchange(display)
+      upper.request(gesturesId, 2)
+      upper.exchange(display)
+      check upper.expectWord(1, 1) == gesturesId
+      display.sendInput(location(pointerEnter, 1))
+      display.sendGesture(
+        GestureEvent(kind: gestureSwipe, phase: gestureBegin, time: 12, fingers: 3)
+      )
+      display.sendGesture GestureEvent(
+        kind: gestureSwipe,
+        phase: gestureUpdate,
+        time: 13,
+        dx: WireFixed(256),
+        dy: WireFixed(-128),
+      )
+      upper.receive(display)
+      upper.expectEnter(1)
+      upper.expectGesture(swipe, 0, [12'u32, core, 3])
+      upper.expectGesture(
+        swipe, 1, [13'u32, 256, cast[uint32](-128'i32)], serial = false
+      )
+      lower.receive(display)
+      check lower.peekHeader().isNone
+
+      display.sendInput(location(pointerMotion, 4))
+      upper.receive(display)
+      upper.expectGesture(swipe, 2, [13'u32, 1])
+      discard upper.event(pointerId, 1)
+      lower.receive(display)
+      lower.expectEnter(4)
+      display.sendGesture(
+        GestureEvent(kind: gestureSwipe, phase: gestureUpdate, time: 14)
+      )
+      display.sendGesture(GestureEvent(kind: gestureSwipe, phase: gestureEnd, time: 15))
+
+      display.sendGesture(
+        GestureEvent(kind: gesturePinch, phase: gestureBegin, time: 16, fingers: 2)
+      )
+      lower.receive(display)
+      lower.expectGesture(pinch, 0, [16'u32, core, 2])
+      lower.request(gesturesId, 1, [latePinch, pointerId])
+      lower.exchange(display)
+      display.sendGesture GestureEvent(
+        kind: gesturePinch,
+        phase: gestureUpdate,
+        time: 17,
+        dx: WireFixed(-64),
+        dy: WireFixed(128),
+        scale: WireFixed(320),
+        rotation: WireFixed(-24),
+      )
+      display.sendGesture(GestureEvent(kind: gesturePinch, phase: gestureEnd, time: 18))
+      lower.receive(display)
+      lower.expectGesture(
+        pinch,
+        1,
+        [17'u32, cast[uint32](-64'i32), 128, 320, cast[uint32](-24'i32)],
+        serial = false,
+      )
+      lower.expectGesture(pinch, 2, [18'u32, 0])
+      check lower.peekHeader().isNone
+      lower.request(latePinch, 0)
+      lower.exchange(display)
+      check lower.expectWord(1, 1) == latePinch
+
+      display.sendGesture(
+        GestureEvent(kind: gestureHold, phase: gestureBegin, time: 19, fingers: 1)
+      )
+      display.sendGesture(
+        GestureEvent(kind: gestureHold, phase: gestureUpdate, time: 20)
+      )
+      display.sendGesture(
+        GestureEvent(kind: gestureHold, phase: gestureEnd, time: 21, cancelled: true)
+      )
+      lower.receive(display)
+      lower.expectGesture(hold, 0, [19'u32, core, 1])
+      lower.expectGesture(hold, 1, [21'u32, 1])
+      check lower.peekHeader().isNone
+      check upper.peekHeader().isNone
+
+  test "cancel on base pointer release and keep old subscriptions inert after ID reuse":
+    withSeat(display, path):
+      display.enablePointerGestures()
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      peer.mapWindow(display, 6, SeatPointer, seatVersion = 3, gesturesVersion = 3)
+      const
+        oldHold = 15'u32
+        newHold = 16'u32
+      peer.request(gesturesId, 3, [oldHold, pointerId])
+      peer.exchange(display)
+      display.sendInput(location(pointerEnter, 1))
+      display.sendGesture(
+        GestureEvent(kind: gestureHold, phase: gestureBegin, time: 22, fingers: 1)
+      )
+      peer.receive(display)
+      peer.expectEnter(1)
+      peer.expectGesture(oldHold, 0, [22'u32, core, 1])
+      peer.request(pointerId, 1)
+      peer.exchange(display)
+      peer.expectGesture(oldHold, 1, [22'u32, 1])
+      check peer.expectWord(1, 1) == pointerId
+      peer.request(seatId, 0, [pointerId])
+      peer.request(gesturesId, 3, [newHold, pointerId])
+      peer.exchange(display)
+      peer.expectEnter(1)
+      display.sendGesture(
+        GestureEvent(kind: gestureHold, phase: gestureBegin, time: 23, fingers: 2)
+      )
+      display.sendInput(InputEvent(kind: seatCapabilities))
+      peer.receive(display)
+      peer.expectGesture(newHold, 0, [23'u32, core, 2])
+      peer.expectGesture(newHold, 1, [23'u32, 1])
+      discard peer.event(pointerId, 1)
+      check peer.expectWord(seatId, 0) == 0
+      check peer.peekHeader().isNone
+
+  test "hide the manager without a backend and reject requests above the bound version":
+    withSeat(display, path):
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      check not peer.discover(display).hasKey("zwp_pointer_gestures_v1")
+    for (version, opcode) in [(1'u32, 2'u16), (2'u32, 3'u16)]:
+      withSeat(display, path):
+        display.enablePointerGestures()
+        let peer = connectClient(path)
+        defer:
+          peer.close()
+        const iface = "zwp_pointer_gestures_v1"
+        let globals = peer.discover(display)
+        peer.bindGlobal(globalId(globals, iface), iface, 3, version)
+        peer.request(3, opcode)
+        peer.exchange(display)
+        peer.expectError(1, 1)
 
 proc exportHandle(
     peer: Transport, display: DisplayServer, id: uint32

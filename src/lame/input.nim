@@ -20,6 +20,26 @@ type
     keyboardKey
     keyboardModifiers
     pointerRelativeMotion
+    pointerGesture
+
+  GestureKind* = enum
+    gestureSwipe
+    gesturePinch
+    gestureHold
+
+  GesturePhase* = enum
+    gestureBegin
+    gestureUpdate
+    gestureEnd
+
+  GestureEvent* = object
+    kind*: GestureKind
+    phase*: GesturePhase
+    time*, fingers*: uint32
+    dx*, dy*: WireFixed
+    scale*: WireFixed ## Pinch scale relative to the beginning of the gesture.
+    rotation*: WireFixed ## Clockwise degrees since the preceding pinch event.
+    cancelled*: bool
 
   InputEvent* = object
     case kind*: InputKind
@@ -36,6 +56,8 @@ type
     of pointerRelativeMotion:
       motionUsec*: uint64
       dx*, dy*, dxUnaccel*, dyUnaccel*: WireFixed
+    of pointerGesture:
+      gesture*: GestureEvent
     of keyboardKeymap:
       format*, size*: uint32
       fd*: cint ## Borrowed for the duration of delivery.

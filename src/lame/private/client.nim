@@ -59,6 +59,10 @@ type
     xdgDialog = "xdg_dialog_v1"
     relativePointerManager = "zwp_relative_pointer_manager_v1"
     relativePointer = "zwp_relative_pointer_v1"
+    pointerGestures = "zwp_pointer_gestures_v1"
+    swipeGesture = "zwp_pointer_gesture_swipe_v1"
+    pinchGesture = "zwp_pointer_gesture_pinch_v1"
+    holdGesture = "zwp_pointer_gesture_hold_v1"
     pointerConstraints = "zwp_pointer_constraints_v1"
     lockedPointer = "zwp_locked_pointer_v1"
     confinedPointer = "zwp_confined_pointer_v1"
@@ -138,6 +142,9 @@ type
       listening: bool
     of relativePointer:
       relativePointerBase: Resource
+    of swipeGesture, pinchGesture, holdGesture:
+      gesturePointer: Resource
+      gestureActive: bool
     of cursorShapeDevice:
       cursorPointer: Resource
     of lockedPointer, confinedPointer:
@@ -271,6 +278,7 @@ type
     selectionSerials: array[64, uint32]
     shortcutInhibitors: seq[Resource]
     relativePointers: seq[Resource]
+    gestures: seq[Resource]
     idleNotifications: seq[Resource]
     nextSelectionSerial, pendingDmaBufPlanes: int
 
@@ -289,7 +297,7 @@ const
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
     shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
     relativePointerManager, alphaModifier, cursorShapeManager, idleNotifier,
-    pointerConstraints, xdgExporter, xdgImporter, layerShell,
+    pointerConstraints, xdgExporter, xdgImporter, layerShell, pointerGestures,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -483,6 +491,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.seat != nil and c.scene.manageWindows
   of relativePointerManager:
     c.scene.relativePointerEnabled
+  of pointerGestures:
+    c.scene.pointerGesturesEnabled
   of pointerConstraints:
     c.scene.pointerConstraintsEnabled
   of inputSeat, dataManager, primaryManager:
@@ -514,7 +524,7 @@ func globalVersion(c: Client, kind: Kind): uint32 =
     c.scene.cursorShapeVersion
   of inputSeat, layerShell:
     5'u32
-  of dataManager, xdgOutputManager:
+  of dataManager, xdgOutputManager, pointerGestures:
     3'u32
   of dmaBufGlobal:
     if c.scene.renderer.dmaBuf.tableFd >= 0: 5'u32 else: 3'u32
@@ -2463,7 +2473,7 @@ proc sendDevice(
     c.send encodeWlKeyboardModifiers(
       id, serial, event.depressed, event.latched, event.locked, event.group
     )
-  of pointerRelativeMotion:
+  of pointerRelativeMotion, pointerGesture:
     return
   if device.kind == inputPointer and device.version >= 5:
     c.send encodeWlPointerFrame(id)
@@ -2497,6 +2507,79 @@ proc deliverRelativeMotion(c: Client, event: InputEvent) {.lameRaises.} =
         event.dyUnaccel,
       )
 
+proc sendGesture(
+    c: Client, device: Resource, event: GestureEvent, surfaceId, serial: uint32
+) {.lameRaises.} =
+  let id = device.id
+  case event.phase
+  of gestureBegin:
+    case device.kind
+    of swipeGesture:
+      c.send encodeZwpPointerGestureSwipeV1Begin(
+        id, serial, event.time, surfaceId, event.fingers
+      )
+    of pinchGesture:
+      c.send encodeZwpPointerGesturePinchV1Begin(
+        id, serial, event.time, surfaceId, event.fingers
+      )
+    else:
+      c.send encodeZwpPointerGestureHoldV1Begin(
+        id, serial, event.time, surfaceId, event.fingers
+      )
+    device.gestureActive = true
+  of gestureUpdate:
+    case device.kind
+    of swipeGesture:
+      c.send encodeZwpPointerGestureSwipeV1Update(id, event.time, event.dx, event.dy)
+    of pinchGesture:
+      c.send encodeZwpPointerGesturePinchV1Update(
+        id, event.time, event.dx, event.dy, event.scale, event.rotation
+      )
+    else:
+      discard
+  of gestureEnd:
+    let cancelled = int32(event.cancelled)
+    case device.kind
+    of swipeGesture:
+      c.send encodeZwpPointerGestureSwipeV1End(id, serial, event.time, cancelled)
+    of pinchGesture:
+      c.send encodeZwpPointerGesturePinchV1End(id, serial, event.time, cancelled)
+    else:
+      c.send encodeZwpPointerGestureHoldV1End(id, serial, event.time, cancelled)
+    device.gestureActive = false
+
+proc deliverGesture(
+    c: Client, event: GestureEvent, target: Layer, serial: uint32
+) {.lameRaises.} =
+  let kind =
+    case event.kind
+    of gestureSwipe: swipeGesture
+    of gesturePinch: pinchGesture
+    of gestureHold: holdGesture
+  for i in 0 ..< c.gestures.len:
+    let device = c.gestures[i]
+    if device.kind == kind:
+      if event.phase == gestureBegin:
+        let pointer = device.gesturePointer
+        if pointer.listening and c.objects.getOrDefault(pointer.id) == pointer:
+          c.sendGesture(device, event, target.identity.surfaceId, serial)
+      elif device.gestureActive:
+        c.sendGesture(device, event, 0, serial)
+
+proc releaseGesturePointer(c: Client, pointer: Resource) {.lameRaises.} =
+  var serial = 0'u32
+  for i in 0 ..< c.gestures.len:
+    let device = c.gestures[i]
+    if device.gesturePointer == pointer and device.gestureActive:
+      if serial == 0:
+        serial = c.seat.nextSerial()
+      c.sendGesture(
+        device,
+        GestureEvent(phase: gestureEnd, time: c.seat.gesture.time, cancelled: true),
+        0,
+        serial,
+      )
+
 proc deliverInput*(c: Client, event: InputEvent, target: Layer, serial: uint32) =
   if c.closing:
     return
@@ -2517,6 +2600,8 @@ proc deliverInput*(c: Client, event: InputEvent, target: Layer, serial: uint32) 
           c.sendDevice(c.pointers[i], event, target, serial)
     of pointerRelativeMotion:
       c.deliverRelativeMotion(event)
+    of pointerGesture:
+      c.deliverGesture(event.gesture, target, serial)
     else:
       for i in 0 ..< c.keyboards.len:
         if c.keyboards[i].listening:
@@ -2529,6 +2614,31 @@ proc removeDevice(devices: var seq[Resource], id: uint32) =
     if devices[i].id == id:
       devices.delete(i)
       break
+
+proc registerGesture(
+    c: Client, id, pointerId: uint32, kind: Kind, version: uint32
+) {.lameRaises.} =
+  let pointer = c.nullable(pointerId, inputPointer)
+  let gesture = c.register(id, kind, version)
+  gesture.gesturePointer = pointer
+  c.gestures.add(gesture)
+
+proc handlePointerGestures(
+    c: Client, manager: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "get_swipe_gesture":
+    let req = packet.decode(decodeZwpPointerGesturesV1GetSwipeGesture)
+    c.registerGesture(req.id, req.pointer, swipeGesture, min(manager.version, 2'u32))
+  of "get_pinch_gesture":
+    let req = packet.decode(decodeZwpPointerGesturesV1GetPinchGesture)
+    c.registerGesture(req.id, req.pointer, pinchGesture, min(manager.version, 2'u32))
+  of "get_hold_gesture":
+    let req = packet.decode(decodeZwpPointerGesturesV1GetHoldGesture)
+    c.registerGesture(req.id, req.pointer, holdGesture, manager.version)
+  else:
+    discard packet.decode(decodeZwpPointerGesturesV1Release)
+    c.retire(manager.id)
 
 proc sendDragAction(c: Client, offer: DragOffer, action: uint32) {.lameRaises.} =
   if action != offer.action or not offer.actionAnnounced:
@@ -4081,6 +4191,7 @@ proc dispatch(
   of inputPointer:
     if name == "release":
       discard packet.decode(decodeWlPointerRelease)
+      c.releaseGesturePointer(resource)
       c.pointers.removeDevice(resource.id)
       c.retire(resource.id)
     else:
@@ -4141,6 +4252,18 @@ proc dispatch(
   of relativePointer:
     discard packet.decode(decodeZwpRelativePointerV1Destroy)
     c.relativePointers.removeDevice(resource.id)
+    c.retire(resource.id)
+  of pointerGestures:
+    c.handlePointerGestures(resource, name, packet)
+  of swipeGesture, pinchGesture, holdGesture:
+    case resource.kind
+    of swipeGesture:
+      discard packet.decode(decodeZwpPointerGestureSwipeV1Destroy)
+    of pinchGesture:
+      discard packet.decode(decodeZwpPointerGesturePinchV1Destroy)
+    else:
+      discard packet.decode(decodeZwpPointerGestureHoldV1Destroy)
+    c.gestures.removeDevice(resource.id)
     c.retire(resource.id)
   of primaryManager:
     c.handlePrimaryManager(resource, name, packet)

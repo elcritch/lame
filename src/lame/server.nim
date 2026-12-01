@@ -131,6 +131,13 @@ proc enableRelativePointer*(server: DisplayServer) {.lameRaises.} =
     )
   server.scene.relativePointerEnabled = true
 
+proc enablePointerGestures*(server: DisplayServer) {.lameRaises.} =
+  ## Publishes touchpad gestures before accepting clients. The host supplies
+  ## swipe, pinch and hold events with `pointerGesture`.
+  if server.endpoint.fd < 0 or server.seat == nil or server.nextClient != 0:
+    failWire("enable pointer gestures before accepting clients on an input display")
+  server.scene.pointerGesturesEnabled = true
+
 proc enableIdleNotifications*(server: DisplayServer) {.lameRaises.} =
   ## Publishes idle timers driven by the display's input events and monotonic clock.
   if server.endpoint.fd < 0 or server.seat == nil or server.nextClient != 0:
@@ -179,8 +186,12 @@ proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
   if server.stepping:
     failWire("cannot deliver input during a display step")
   routeInput(server.scene, seat, server.clients, event)
+  let gestureActivity =
+    server.scene.pointerGesturesEnabled and event.kind == pointerGesture and
+    not event.gesture.cancelled
   if event.kind in
-      {pointerMotion, pointerRelativeMotion, pointerButton, pointerAxis, keyboardKey}:
+      {pointerMotion, pointerRelativeMotion, pointerButton, pointerAxis, keyboardKey} or
+      gestureActivity:
     server.updateIdleNotifications(true)
 
 proc layoutDesktop(server: DisplayServer, notifyWindows = true) =

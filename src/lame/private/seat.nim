@@ -58,12 +58,18 @@ type
     id*: uint32
     layer*: Layer
 
+  PointerGesture* = object
+    target*: Layer
+    kind*: GestureKind
+    time*: uint32
+
   Seat* = ref object
     capabilities*, supported*: uint32
     pointerInside*, keyboardInside*: bool
     pointerX*, pointerY*: WireFixed
     pointerFocus*, keyboardFocus*, selected*: Layer
     constraint*: PointerConstraint
+    gesture*: PointerGesture
     buttons*: seq[uint32]
     keys*: seq[byte]
     modifiers*: InputEvent
