@@ -58,7 +58,14 @@ func rootLayer*(layer: Layer): Layer =
   if layer != nil and layer.toplevel != nil: layer.toplevel else: layer
 
 func visible*(layer: Layer): bool =
-  layer != nil and layer.mapped and not layer.rootLayer().minimized
+  if layer == nil or not layer.mapped:
+    return false
+  var window = layer.rootLayer()
+  while window != nil:
+    if window.minimized:
+      return false
+    window = window.transientFor
+  true
 
 func keyboardLayer*(layer: Layer): Layer =
   if layer != nil and layer.subsurfaceRoot != nil: layer.subsurfaceRoot else: layer
@@ -238,10 +245,18 @@ proc moveWindow*(scene: Scene, root: Layer, x, y: int64) =
       layer.originY += dy
   scene.markChanged()
 
-proc minimize*(scene: Scene, layer: Layer, minimized: bool) =
-  if layer.minimized != minimized:
-    layer.minimized = minimized
+proc minimize*(scene: Scene, layer: Layer) =
+  if not layer.minimized:
+    layer.minimized = true
     scene.markChanged()
+
+proc restore*(scene: Scene, layer: Layer) =
+  var window = layer.rootLayer()
+  while window != nil:
+    if window.minimized:
+      window.minimized = false
+      scene.markChanged()
+    window = window.transientFor
 
 proc positionWindow*(scene: Scene, root: Layer, x, y: int64) =
   let visibleX = min(32'i64, min(root.bounds.width, int64(scene.width)))

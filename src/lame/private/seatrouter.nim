@@ -197,7 +197,7 @@ proc switchWindow(
       dismissPopups(clients, seat)
       let next = scene.nextWindow(seat.selected)
       if next != nil:
-        scene.minimize(next, false)
+        scene.restore(next)
         seat.selected = next
         scene.raiseWindow(next)
       refreshPointer(scene, seat, clients)

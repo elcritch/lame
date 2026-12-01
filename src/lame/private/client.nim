@@ -1204,7 +1204,7 @@ proc handleXdgToplevel(
     let core = resource.shellSurface.coreSurface
     if c.scene.manageWindows and core.layer != nil and core.layer.mapped:
       c.dismissChildren(core)
-      c.scene.minimize(core.layer, true)
+      c.scene.minimize(core.layer)
   of "set_min_size":
     let req = packet.decode(decodeXdgToplevelSetMinSize)
     if req.width < 0 or req.height < 0:
