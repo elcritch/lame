@@ -12,14 +12,16 @@ when not defined(nimony):
   import ./private/errors
 include ./private/errorpragmas
 import ./private/oscompat
-import ./private/[client, displaysocket, scene]
-import ./[shm, transport]
+import ./private/[client, displaysocket, scene, seat, seatrouter]
+import ./[input, shm, transport]
 
 export SurfaceCommit, CommitHandler
+export input
 
 type DisplayServer* = ref object
   endpoint: DisplaySocket
   scene: Scene
+  seat: Seat
   clients: seq[Client]
   nextClient: uint64
   onCommit: CommitHandler
@@ -32,20 +34,26 @@ proc newDisplayServer*(
     height: Positive = 480,
     onCommit: CommitHandler = nil,
     experimentalXdgShell = false,
+    enableInput = false,
 ): DisplayServer {.lameRaises.} =
   ## Listens at an absolute socket path in an existing private runtime directory.
   ## `onCommit` runs inside `step` and observes copied attachments, including
   ## those on roleless surfaces. The callback may retain the frame.
   ## `experimentalXdgShell` enables the initial toplevel handshake. The host
   ## calls `repaint` when mapped surfaces can draw their next frame.
+  ## `enableInput` publishes a seat fed by `sendInput`. Use it with xdg-shell
+  ## so applications can map surfaces that receive focus.
   if int64(width) > high(int32) or int64(height) > high(int32):
     failWire("output dimensions exceed the Wayland integer range")
-  DisplayServer(
+  let server = DisplayServer(
     endpoint: openDisplaySocket(socketPath),
     scene: Scene(width: int32(width), height: int32(height)),
     onCommit: onCommit,
     experimentalXdgShell: experimentalXdgShell,
   )
+  if enableInput:
+    server.seat = Seat(modifiers: InputEvent(kind: keyboardModifiers))
+  server
 
 proc clientCount*(server: DisplayServer): int =
   ## The number of connected clients.
@@ -59,6 +67,7 @@ proc close*(server: DisplayServer) =
   for i in 0 ..< server.clients.len:
     server.clients[i].close()
   server.clients.setLen(0)
+  server.seat = nil
   server.onCommit = nil
 
 proc acceptClients(server: DisplayServer) {.lameRaises.} =
@@ -85,8 +94,20 @@ proc acceptClients(server: DisplayServer) {.lameRaises.} =
         continue
       inc server.nextClient
       server.clients.add newClient(
-        server.nextClient, peer, server.scene, server.experimentalXdgShell
+        server.nextClient, peer, server.scene, server.experimentalXdgShell, server.seat
       )
+
+proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
+  ## Routes host events to the virtual seat. Pointer coordinates use output
+  ## pixels in Wayland fixed-point units. Call this from the display event loop.
+  if server.endpoint.fd < 0:
+    failWire("display is closed")
+  let seat = server.seat
+  if seat == nil:
+    failWire("display input is disabled")
+  if server.stepping:
+    failWire("cannot deliver input during a display step")
+  routeInput(server.scene, seat, server.clients, event)
 
 proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   ## Waits up to `timeoutMs` milliseconds and services ready clients once.
@@ -141,6 +162,8 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
       server.clients.delete(i)
   if (polls[0].revents and POLLIN) != 0:
     server.acceptClients()
+  if server.seat != nil:
+    refreshInput(server.scene, server.seat, server.clients)
 
 proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
   ## Completes committed frame callbacks on mapped surfaces. The host supplies
@@ -154,6 +177,8 @@ proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
     if not c.repaint(timeMs):
       c.close()
       server.clients.delete(i)
+  if server.seat != nil:
+    refreshInput(server.scene, server.seat, server.clients)
 
 proc compose*(server: DisplayServer): ShmFrame {.lameRaises.} =
   ## Returns an independent, output-sized snapshot of the mapped surfaces.

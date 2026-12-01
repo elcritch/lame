@@ -1,0 +1,81 @@
+## State shared by client connections on the virtual seat.
+
+when defined(nimony):
+  {.feature: "lenientnils".}
+  import ./posixcompat as systemPosix
+else:
+  import std/posix as systemPosix
+
+import std/oserrors
+import ../[input, wire]
+import ./[oscompat, scene]
+include ./errorpragmas
+
+type
+  KeymapStorage = object
+    fd: cint = -1
+    format, size: uint32
+
+  Keymap = ref KeymapStorage
+
+  Seat* = ref object
+    capabilities*, supported*: uint32
+    pointerInside*, keyboardInside*: bool
+    pointerX*, pointerY*: WireFixed
+    pointerFocus*, keyboardFocus*, selected*: Layer
+    buttons*: seq[uint32]
+    keys*: seq[byte]
+    modifiers*: InputEvent
+    serial, pointerSerial*, keyboardSerial*: uint32
+    keymap: Keymap
+
+proc `=destroy`(map: KeymapStorage) =
+  if map.fd >= 0:
+    discard systemPosix.close(map.fd)
+
+proc `=wasMoved`(map: var KeymapStorage) =
+  map.fd = -1
+
+proc `=copy`(dest: var KeymapStorage, src: KeymapStorage) {.error.}
+proc `=dup`(src: KeymapStorage): KeymapStorage {.error.}
+
+proc saveKeymap*(seat: Seat, event: InputEvent) {.lameRaises.} =
+  let fd = duplicateFd(event.fd)
+  if fd < 0:
+    failOs(osLastError())
+  seat.keymap = Keymap(fd: fd, format: event.format, size: event.size)
+
+proc nextSerial*(seat: Seat): uint32 =
+  inc seat.serial
+  if seat.serial == 0:
+    inc seat.serial
+  seat.serial
+
+proc clearKeymap*(seat: Seat) =
+  seat.keymap = nil
+
+func keymap*(seat: Seat): InputEvent =
+  if seat.keymap == nil:
+    InputEvent(kind: keyboardKeymap, fd: -1)
+  else:
+    InputEvent(
+      kind: keyboardKeymap,
+      format: seat.keymap.format,
+      size: seat.keymap.size,
+      fd: seat.keymap.fd,
+    )
+
+func localCoordinate*(position: WireFixed, origin: int64): WireFixed =
+  # Clamp before scaling the origin so even a long sequence of offsets is safe.
+  let pixel = int64(int32(position)) shr 8
+  if origin < pixel - 8_388_608:
+    return WireFixed(high(int32))
+  if origin > pixel + 8_388_608:
+    return WireFixed(low(int32))
+  WireFixed(
+    int32(
+      clamp(
+        int64(int32(position)) - origin * 256, int64(low(int32)), int64(high(int32))
+      )
+    )
+  )

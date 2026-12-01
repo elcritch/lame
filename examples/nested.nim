@@ -1,9 +1,10 @@
 ## Run LAME inside an existing Wayland compositor with a private client socket.
 
 {.feature: "assumeSync".}
+{.feature: "autoclosures".}
 
 import std/[cmdline, envvars, monotimes, syncio, times, volatile]
-import lame/[server, waylandwindow]
+import lame/[server, waylandwindow, wire]
 import lame/private/posixcompat
 include ../src/lame/private/errorpragmas
 
@@ -27,15 +28,45 @@ proc downstreamPath(): string {.lameRaises.} =
   else:
     failWire("Usage: lame-nested [absolute-downstream-socket-path]")
 
+func scaleCoordinate(position: WireFixed, source, destination: int): WireFixed =
+  let numerator = int64(int32(position)) * int64(destination)
+  let rounding =
+    if numerator < 0:
+      int64(source - 1)
+    else:
+      0'i64
+  let scaled = (numerator - rounding) div int64(source)
+  WireFixed(int32(clamp(scaled, int64(low(int32)), int64(high(int32)))))
+
 proc run() {.lameRaises.} =
   let path = downstreamPath()
-  let display = newDisplayServer(path, width, height, experimentalXdgShell = true)
+  let display = newDisplayServer(
+    path, width, height, experimentalXdgShell = true, enableInput = true
+  )
   defer:
     display.close()
   discard signal(SIGINT, stop)
   discard signal(SIGTERM, stop)
-  let window =
-    openWaylandWindow(width, height, "LAME nested display", "org.lame.nested")
+  let window = openWaylandWindow(
+    width,
+    height,
+    "LAME nested display",
+    "org.lame.nested",
+    onInput = proc(event: InputEvent, hostWidth, hostHeight: int) {.lameRaises.} =
+      var routed = event
+      case event.kind
+      of pointerEnter, pointerMotion:
+        routed.x = scaleCoordinate(event.x, hostWidth, width)
+        routed.y = scaleCoordinate(event.y, hostHeight, height)
+      of pointerAxis:
+        if event.axis == 0:
+          routed.value = scaleCoordinate(event.value, hostHeight, height)
+        else:
+          routed.value = scaleCoordinate(event.value, hostWidth, width)
+      else:
+        discard
+      display.sendInput(routed),
+  )
   defer:
     window.close()
   echo "WAYLAND_DISPLAY=", path

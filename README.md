@@ -73,7 +73,9 @@ From another terminal, point the demo client at the nested socket.
 WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-nested" build/simple-shm
 ```
 
-LAME scales the composed output to the host window size and uses host frame callbacks to pace its clients. The nested display and client were tested on Sway 1.12 on FreeBSD.
+LAME scales the composed output to the host window size and uses host frame callbacks to pace its clients. The host's first Wayland seat supplies pointer motion, buttons, scrolling, and keyboard input. Click a nested surface to give it keyboard focus. LAME scales pointer coordinates with the window and shows a fixed arrow cursor.
+
+The nested display, frame callbacks, and input forwarding were tested on Sway 1.12 on FreeBSD.
 
 ## Try experimental xdg-shell
 

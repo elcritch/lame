@@ -4,8 +4,8 @@ when defined(nimony):
   {.feature: "lenientnils".}
 
 import std/[options, tables]
-import ../[protocol, shm, transport, wire]
-import ./[scene, xdgshell]
+import ../[input, protocol, shm, transport, wire]
+import ./[scene, seat, xdgshell]
 when not defined(nimony):
   import ./errors
 include ./errorpragmas
@@ -32,6 +32,9 @@ type
     shmGlobal = "wl_shm"
     shmPool = "wl_shm_pool"
     buffer = "wl_buffer"
+    inputSeat = "wl_seat"
+    inputPointer = "wl_pointer"
+    inputKeyboard = "wl_keyboard"
     xdgWmBase = "xdg_wm_base"
     xdgSurface = "xdg_surface"
     xdgToplevel = "xdg_toplevel"
@@ -42,6 +45,7 @@ type
     noRole
     toplevelRole
     popupRole
+    cursorRole
 
   Resource = ref object
     id, version: uint32
@@ -50,6 +54,9 @@ type
       pool: ShmPool
     of buffer:
       storage: ShmBuffer
+    of region:
+      inputBounds: InputRegion
+      inputBoundsShared: bool
     of surface:
       attaching, hasBuffer: bool
       role: SurfaceRole
@@ -62,6 +69,9 @@ type
       content: Rect
       windowX, windowY: int64
       layer: Layer
+      identity: SurfaceIdentity
+      pendingInputRegion, activeInputRegion: InputRegion
+      inputRegionChanged: bool
     of xdgWmBase:
       shellSurfaces: int
     of xdgSurface:
@@ -85,6 +95,8 @@ type
     eof, experimentalXdgShell: bool
     mappedSurfaces, popupStack: seq[Resource]
     scene: Scene
+    seat: Seat
+    seats, pointers, keyboards: seq[uint32]
 
 when defined(nimony):
   type ProtocolError = ref object of LameError
@@ -95,7 +107,7 @@ else:
     objectId, code: uint32
 
 const
-  globals = [compositor, shmGlobal, output, xdgWmBase]
+  globals = [compositor, shmGlobal, output, xdgWmBase, inputSeat]
   WlDefunctRole = 4'u32
   maxObjects = 4096
   requestsPerStep = 32
@@ -122,7 +134,11 @@ proc register(
     inc c.nextObject
 
 proc newClient*(
-    id: uint64, transport: Transport, scene: Scene, experimentalXdgShell: bool
+    id: uint64,
+    transport: Transport,
+    scene: Scene,
+    experimentalXdgShell: bool,
+    seat: Seat = nil,
 ): Client {.lameRaises.} =
   result = Client(
     id: id,
@@ -130,6 +146,7 @@ proc newClient*(
     transport: transport,
     scene: scene,
     experimentalXdgShell: experimentalXdgShell,
+    seat: seat,
   )
   discard result.register(1, display)
 
@@ -162,17 +179,22 @@ proc retire(c: Client, id: uint32) {.lameRaises.} =
   c.objects.del(id)
   c.send encodeWlDisplayDeleteId(1, id)
 
-func globalCount(c: Client): int {.inline.} =
-  if c.experimentalXdgShell:
-    globals.len
+func advertises(c: Client, kind: Kind): bool =
+  case kind
+  of xdgWmBase:
+    c.experimentalXdgShell
+  of inputSeat:
+    c.seat != nil
   else:
-    globals.len - 1
+    true
 
 proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRaises.} =
   let request = decodeWlRegistryBind(packet.bytes, packet.fds)
-  if request.name == 0 or request.name > uint32(c.globalCount):
+  if request.name == 0 or request.name > uint32(globals.len):
     fail(resource.id, 0, "unknown registry global " & $request.name)
   let kind = globals[int(request.name) - 1]
+  if not c.advertises(kind):
+    fail(resource.id, 0, "unknown registry global " & $request.name)
   if request.id.interfaceName != $kind or request.id.version != 1:
     fail(resource.id, 0, "invalid interface or version for " & $kind)
   let id = request.id.id
@@ -184,6 +206,9 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
   of shmGlobal:
     c.send encodeWlShmFormat(id, ShmArgb8888)
     c.send encodeWlShmFormat(id, ShmXrgb8888)
+  of inputSeat:
+    c.seats.add(id)
+    c.send encodeWlSeatCapabilities(id, c.seat.capabilities)
   else:
     discard
 
@@ -203,6 +228,9 @@ proc applyGeometry(core: Resource) {.lameRaises.} =
     let bounds = core.windowGeometry()
     core.layer.x = core.windowX + core.content.x - bounds.x
     core.layer.y = core.windowY + core.content.y - bounds.y
+    core.layer.originX = core.windowX - bounds.x
+    core.layer.originY = core.windowY - bounds.y
+    core.layer.inputRegion = core.activeInputRegion
 
 proc commitAttachment(
     c: Client, resource: Resource, parent: Layer, onCommit: CommitHandler
@@ -234,6 +262,7 @@ proc commitAttachment(
       )
       if not c.scene.setFrame(resource.layer, parent, frame):
         fail(1, 2, "display surface memory limit reached")
+      resource.layer.identity = resource.identity
       resource.applyGeometry()
     if live:
       c.send encodeWlBufferRelease(attached.id)
@@ -321,15 +350,22 @@ proc sendConfigure(c: Client, core, popup: Resource) {.lameRaises.} =
       popup.id, int32(rect.x), int32(rect.y), int32(rect.width), int32(rect.height)
     )
 
-  inc c.configureSerial
-  if c.configureSerial == 0:
+  if c.seat == nil:
     inc c.configureSerial
+    if c.configureSerial == 0:
+      inc c.configureSerial
+  else:
+    c.configureSerial = c.seat.nextSerial()
   c.send encodeXdgSurfaceConfigure(core.xdgSurfaceId, c.configureSerial)
   core.mapping.sentConfigure(c.configureSerial)
 
 proc commitSurface(
     c: Client, resource: Resource, onCommit: CommitHandler
 ) {.lameRaises.} =
+  if resource.inputRegionChanged:
+    resource.activeInputRegion = resource.pendingInputRegion
+    resource.pendingInputRegion = nil
+    resource.inputRegionChanged = false
   var parentLayer: Layer = nil
   if resource.xdgSurfaceId != 0:
     if resource.roleId == 0:
@@ -574,8 +610,10 @@ proc handlePopup(
         break
   of "grab":
     let req = packet.decode(decodeXdgPopupGrab)
-    discard c.lookup(req.seat) # There is no wl_seat global in the headless display.
-    fail(1, 0, "popup grab does not reference a seat")
+    let boundSeat = c.lookup(req.seat)
+    if boundSeat.kind != inputSeat:
+      fail(1, 0, "popup grab does not reference a seat")
+    fail(resource.id, 0, "popup grabs are unsupported")
   else:
     fail(1, 1, "unknown request at the bound popup version")
 
@@ -588,6 +626,106 @@ proc clearMapped(c: Client) =
 proc close*(c: Client) =
   c.clearMapped()
   c.transport.close()
+
+func owns*(c: Client, target: Layer): bool =
+  target != nil and target.identity != nil and target.identity.alive and
+    target.identity.clientId == c.id and not c.closing
+
+proc sendDevice(
+    c: Client, id: uint32, event: InputEvent, target: Layer, serial: uint32
+) {.lameRaises.} =
+  case event.kind
+  of seatCapabilities:
+    c.send encodeWlSeatCapabilities(id, event.capabilities)
+  of pointerEnter:
+    c.send encodeWlPointerEnter(
+      id,
+      serial,
+      target.identity.surfaceId,
+      localCoordinate(event.x, target.originX),
+      localCoordinate(event.y, target.originY),
+    )
+  of pointerMotion:
+    c.send encodeWlPointerMotion(
+      id,
+      event.motionTime,
+      localCoordinate(event.x, target.originX),
+      localCoordinate(event.y, target.originY),
+    )
+  of pointerLeave:
+    c.send encodeWlPointerLeave(id, serial, target.identity.surfaceId)
+  of pointerButton:
+    c.send encodeWlPointerButton(id, serial, event.time, event.code, event.state)
+  of pointerAxis:
+    c.send encodeWlPointerAxis(id, event.axisTime, event.axis, event.value)
+  of keyboardKeymap:
+    c.send encodeWlKeyboardKeymap(id, event.format, event.fd, event.size)
+  of keyboardEnter:
+    c.send encodeWlKeyboardEnter(id, serial, target.identity.surfaceId, event.keys)
+  of keyboardLeave:
+    c.send encodeWlKeyboardLeave(id, serial, target.identity.surfaceId)
+  of keyboardKey:
+    c.send encodeWlKeyboardKey(id, serial, event.time, event.code, event.state)
+  of keyboardModifiers:
+    c.send encodeWlKeyboardModifiers(
+      id, serial, event.depressed, event.latched, event.locked, event.group
+    )
+
+proc deliverInput*(c: Client, event: InputEvent, target: Layer, serial: uint32) =
+  if c.closing:
+    return
+  try:
+    case event.kind
+    of seatCapabilities:
+      for i in 0 ..< c.seats.len:
+        c.sendDevice(c.seats[i], event, target, serial)
+    of pointerEnter, pointerLeave, pointerMotion, pointerButton, pointerAxis:
+      for i in 0 ..< c.pointers.len:
+        c.sendDevice(c.pointers[i], event, target, serial)
+    else:
+      for i in 0 ..< c.keyboards.len:
+        c.sendDevice(c.keyboards[i], event, target, serial)
+  except LameError:
+    c.closing = true
+    c.clearMapped()
+
+proc handleSeat(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "get_pointer":
+    let id = packet.decode(decodeWlSeatGetPointer).id
+    if (c.seat.supported and SeatPointer) == 0:
+      fail(resource.id, 0, "seat has no pointer capability")
+    discard c.register(id, inputPointer)
+    c.pointers.add(id)
+    let focus = c.seat.pointerFocus
+    if c.owns(focus) and focus.mapped:
+      c.sendDevice(
+        id,
+        InputEvent(kind: pointerEnter, x: c.seat.pointerX, y: c.seat.pointerY),
+        focus,
+        c.seat.pointerSerial,
+      )
+  of "get_keyboard":
+    let id = packet.decode(decodeWlSeatGetKeyboard).id
+    if (c.seat.supported and SeatKeyboard) == 0:
+      fail(resource.id, 0, "seat has no keyboard capability")
+    discard c.register(id, inputKeyboard)
+    c.keyboards.add(id)
+    let keymap = c.seat.keymap()
+    if keymap.fd >= 0:
+      c.sendDevice(id, keymap, nil, 0)
+    let focus = c.seat.keyboardFocus
+    if c.owns(focus) and focus.mapped:
+      let serial = c.seat.keyboardSerial
+      c.sendDevice(
+        id, InputEvent(kind: keyboardEnter, keys: c.seat.keys), focus, serial
+      )
+      c.sendDevice(id, c.seat.modifiers, focus, serial)
+  else:
+    discard packet.decode(decodeWlSeatGetTouch)
+    fail(resource.id, 0, "seat has no touch capability")
 
 proc repaint*(c: Client, timeMs: uint32): bool =
   if c.closing:
@@ -637,7 +775,12 @@ proc handleSurface(
     # The CPU reader copies the entire new attachment.
     discard packet.decode(decodeWlSurfaceDamage)
   of "set_input_region":
-    discard c.nullable(packet.decode(decodeWlSurfaceSetInputRegion).region, region)
+    let bounds = c.nullable(packet.decode(decodeWlSurfaceSetInputRegion).region, region)
+    resource.pendingInputRegion = nil
+    if bounds != nil and c.seat != nil:
+      resource.pendingInputRegion = bounds.inputBounds
+      bounds.inputBoundsShared = true
+    resource.inputRegionChanged = true
   of "set_opaque_region":
     discard c.nullable(packet.decode(decodeWlSurfaceSetOpaqueRegion).region, region)
   of "frame":
@@ -649,6 +792,8 @@ proc handleSurface(
     if resource.xdgSurfaceId != 0:
       fail(resource.id, WlDefunctRole, "destroy shell objects before wl_surface")
     c.retireFrameCallbacks(resource)
+    if resource.identity != nil:
+      resource.identity.alive = false
     c.retire(resource.id)
   else:
     fail(resource.id, 1, "unsupported wl_surface request")
@@ -670,27 +815,44 @@ proc dispatch(
     else:
       let id = packet.decode(decodeWlDisplayGetRegistry).registry
       discard c.register(id, registry)
-      for index in 0 ..< c.globalCount:
-        c.send encodeWlRegistryGlobal(id, uint32(index + 1), $globals[index], 1)
+      for index in 0 ..< globals.len:
+        if c.advertises(globals[index]):
+          c.send encodeWlRegistryGlobal(id, uint32(index + 1), $globals[index], 1)
   of registry:
     c.bindGlobal(packet, resource)
   of compositor:
     if name == "create_surface":
-      discard c.register(packet.decode(decodeWlCompositorCreateSurface).id, surface)
+      let id = packet.decode(decodeWlCompositorCreateSurface).id
+      let core = c.register(id, surface)
+      if c.seat != nil:
+        core.identity = SurfaceIdentity(clientId: c.id, surfaceId: id, alive: true)
     else:
-      discard c.register(packet.decode(decodeWlCompositorCreateRegion).id, region)
+      let bounds = c.register(packet.decode(decodeWlCompositorCreateRegion).id, region)
+      if c.seat != nil:
+        bounds.inputBounds = InputRegion()
   of surface:
     c.handleSurface(resource, name, packet, onCommit)
   of region:
-    # There is no input device or occlusion culling in the headless backend.
+    var bounds = Rect()
     case name
     of "add":
-      discard packet.decode(decodeWlRegionAdd)
+      let req = packet.decode(decodeWlRegionAdd)
+      bounds = Rect(x: req.x, y: req.y, width: req.width, height: req.height)
     of "subtract":
-      discard packet.decode(decodeWlRegionSubtract)
+      let req = packet.decode(decodeWlRegionSubtract)
+      bounds = Rect(x: req.x, y: req.y, width: req.width, height: req.height)
     else:
       discard packet.decode(decodeWlRegionDestroy)
       c.retire(resource.id)
+    if c.seat != nil and bounds.width > 0 and bounds.height > 0:
+      if resource.inputBounds.operations.len >= 128:
+        fail(1, 2, "input region operation limit reached")
+      if resource.inputBoundsShared:
+        resource.inputBounds = InputRegion(operations: resource.inputBounds.operations)
+        resource.inputBoundsShared = false
+      resource.inputBounds.operations.add(
+        InputRegionOp(bounds: bounds, add: name == "add")
+      )
   of shmGlobal:
     let req = packet.decode(decodeWlShmCreatePool)
     c.register(req.id, shmPool).pool = initShmPool(req.fd, req.size)
@@ -719,7 +881,16 @@ proc dispatch(
     c.handlePositioner(resource, name, packet)
   of xdgPopup:
     c.handlePopup(resource, name, packet)
-  of callback, output:
+  of inputSeat:
+    c.handleSeat(resource, name, packet)
+  of inputPointer:
+    let req = packet.decode(decodeWlPointerSetCursor)
+    let core = c.nullable(req.surface, surface)
+    if core != nil and c.owns(c.seat.pointerFocus) and req.serial == c.seat.pointerSerial:
+      if core.role notin {noRole, cursorRole}:
+        fail(resource.id, 0, "cursor surface already has a role")
+      core.role = cursorRole
+  of callback, output, inputKeyboard:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
 
 proc dispatchAvailable(c: Client, onCommit: CommitHandler) {.lameRaises.} =

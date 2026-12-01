@@ -28,7 +28,7 @@ DEALINGS IN THE SOFTWARE.
 {.feature: "lenientnils".}
 
 import std/[envvars, files, options, oserrors, paths, syncio, tempfiles]
-import ./[shm, transport, wire]
+import ./[input, shm, transport, wire]
 import ./private/[oscompat, posixcompat, shmpixels]
 include ./private/errorpragmas
 
@@ -48,6 +48,14 @@ type
     nextId: uint32
     recycled: seq[uint32]
     registry, sync, compositor, shm, wmBase, surface, shell, toplevel, callback: uint32
+    seat, seatName, seatVersion, pointerId, keyboardId, capabilities: uint32
+    retiredKeyboards: seq[uint32]
+    cursorSurface: uint32
+    cursorBuffer: Buffer
+    pointerInside, keyboardInside: bool
+    pointerX, pointerY: WireFixed
+    pointerTime: uint32
+    onInput: InputHandler
     buffers: array[2, Buffer]
     scaled: seq[uint32]
     width, height, pendingWidth, pendingHeight: int
@@ -116,18 +124,157 @@ proc textRequest(
   client.peer.send(msg)
 
 proc bindGlobal(
-    client: WaylandWindow, global: uint32, interfaceName: string
+    client: WaylandWindow, global: uint32, interfaceName: string, version = 1'u32
 ): uint32 {.lameRaises.} =
   let id = client.allocateId()
   var msg = initWireMessage(client.registry, 0)
   msg.addUint(global)
   msg.addString(interfaceName)
-  msg.addUint(1)
+  msg.addUint(version)
   msg.addObjectId(id)
   client.peer.send(msg)
   id
 
-proc handleEvent(client: WaylandWindow, bytes: seq[byte]) {.lameRaises.} =
+proc showCursor(client: WaylandWindow, serial: uint32) {.lameRaises.}
+
+proc emitInput(client: WaylandWindow, event: InputEvent) {.lameRaises.} =
+  client.onInput(event, client.width, client.height)
+
+proc updateDevices(client: WaylandWindow, capabilities: uint32) {.lameRaises.} =
+  let retained = capabilities and (SeatPointer or SeatKeyboard)
+  if retained == client.capabilities:
+    return
+  if (retained and SeatPointer) != 0:
+    if client.pointerId == 0:
+      client.pointerId = client.allocateId()
+      client.peer.request(client.seat, 0, [client.pointerId])
+  else:
+    if client.pointerId != 0 and client.seatVersion >= 3:
+      client.peer.request(client.pointerId, 1)
+    client.pointerId = 0
+    client.pointerInside = false
+  if (retained and SeatKeyboard) != 0:
+    if client.keyboardId == 0:
+      client.keyboardId = client.allocateId()
+      client.peer.request(client.seat, 1, [client.keyboardId])
+  else:
+    if client.keyboardId != 0:
+      client.retiredKeyboards.add(client.keyboardId)
+      if client.seatVersion >= 3:
+        client.peer.request(client.keyboardId, 0)
+    client.keyboardId = 0
+    client.keyboardInside = false
+  client.capabilities = retained
+  client.emitInput(InputEvent(kind: seatCapabilities, capabilities: retained))
+
+proc handlePointer(
+    client: WaylandWindow, opcode: uint16, bytes: seq[byte]
+) {.lameRaises.} =
+  var pos = HeaderSize
+  case opcode
+  of 0:
+    let serial = bytes.readUint(pos)
+    if bytes.readUint(pos) == client.surface:
+      client.pointerX = WireFixed(cast[int32](bytes.readUint(pos)))
+      client.pointerY = WireFixed(cast[int32](bytes.readUint(pos)))
+      client.pointerInside = true
+      client.showCursor(serial)
+      client.emitInput(
+        InputEvent(kind: pointerEnter, x: client.pointerX, y: client.pointerY)
+      )
+  of 1:
+    discard bytes.readUint(pos)
+    if bytes.readUint(pos) == client.surface and client.pointerInside:
+      client.pointerInside = false
+      client.emitInput(InputEvent(kind: pointerLeave))
+  of 2:
+    if client.pointerInside:
+      client.pointerTime = bytes.readUint(pos)
+      client.pointerX = WireFixed(cast[int32](bytes.readUint(pos)))
+      client.pointerY = WireFixed(cast[int32](bytes.readUint(pos)))
+      client.emitInput(
+        InputEvent(
+          kind: pointerMotion,
+          x: client.pointerX,
+          y: client.pointerY,
+          motionTime: client.pointerTime,
+        )
+      )
+  of 3:
+    if client.pointerInside:
+      discard bytes.readUint(pos)
+      client.emitInput(
+        InputEvent(
+          kind: pointerButton,
+          time: bytes.readUint(pos),
+          code: bytes.readUint(pos),
+          state: bytes.readUint(pos),
+        )
+      )
+  of 4:
+    if client.pointerInside:
+      client.emitInput(
+        InputEvent(
+          kind: pointerAxis,
+          axisTime: bytes.readUint(pos),
+          axis: bytes.readUint(pos),
+          value: WireFixed(cast[int32](bytes.readUint(pos))),
+        )
+      )
+  else:
+    discard
+
+proc handleKeyboard(
+    client: WaylandWindow, opcode: uint16, bytes: seq[byte], packet: IncomingMessage
+) {.lameRaises.} =
+  var pos = HeaderSize
+  case opcode
+  of 0:
+    client.emitInput(
+      InputEvent(
+        kind: keyboardKeymap,
+        format: bytes.readUint(pos),
+        size: bytes.readUint(pos),
+        fd: packet.fds()[0],
+      )
+    )
+  of 1:
+    discard bytes.readUint(pos)
+    if bytes.readUint(pos) == client.surface:
+      client.keyboardInside = true
+      client.emitInput(InputEvent(kind: keyboardEnter, keys: bytes.readArray(pos)))
+  of 2:
+    discard bytes.readUint(pos)
+    if bytes.readUint(pos) == client.surface and client.keyboardInside:
+      client.keyboardInside = false
+      client.emitInput(InputEvent(kind: keyboardLeave))
+  of 3:
+    if client.keyboardInside:
+      discard bytes.readUint(pos)
+      client.emitInput(
+        InputEvent(
+          kind: keyboardKey,
+          time: bytes.readUint(pos),
+          code: bytes.readUint(pos),
+          state: bytes.readUint(pos),
+        )
+      )
+  of 4:
+    discard bytes.readUint(pos)
+    client.emitInput(
+      InputEvent(
+        kind: keyboardModifiers,
+        depressed: bytes.readUint(pos),
+        latched: bytes.readUint(pos),
+        locked: bytes.readUint(pos),
+        group: bytes.readUint(pos),
+      )
+    )
+  else:
+    discard
+
+proc handleEvent(client: WaylandWindow, packet: IncomingMessage) {.lameRaises.} =
+  let bytes = packet.bytes
   let header = peekHeader(bytes).get
   let sender = header.objectId
   let opcode = header.opcode
@@ -140,7 +287,12 @@ proc handleEvent(client: WaylandWindow, bytes: seq[byte]) {.lameRaises.} =
       let message = bytes.readString(pos)
       failWire("Wayland error " & $code & " on object " & $objectId & ": " & message)
     of 1:
-      client.recycled.add(bytes.readUint(pos))
+      let id = bytes.readUint(pos)
+      for i in 0 ..< client.retiredKeyboards.len:
+        if client.retiredKeyboards[i] == id:
+          client.retiredKeyboards.delete(i)
+          break
+      client.recycled.add(id)
     else:
       discard
   elif sender == client.registry and opcode == 0:
@@ -158,8 +310,26 @@ proc handleEvent(client: WaylandWindow, bytes: seq[byte]) {.lameRaises.} =
       of "xdg_wm_base":
         if client.wmBase == 0:
           client.wmBase = client.bindGlobal(global, name)
+      of "wl_seat":
+        if client.onInput != nil and client.seat == 0:
+          client.seatName = global
+          client.seatVersion = min(version, 5'u32)
+          client.seat = client.bindGlobal(global, name, client.seatVersion)
       else:
         discard
+  elif sender == client.registry and opcode == 1:
+    if bytes.readUint(pos) == client.seatName:
+      client.updateDevices(0)
+      if client.seatVersion >= 5:
+        client.peer.request(client.seat, 3)
+      client.seat = 0
+      client.seatName = 0
+  elif sender == client.seat and opcode == 0:
+    client.updateDevices(bytes.readUint(pos))
+  elif sender == client.pointerId:
+    client.handlePointer(opcode, bytes)
+  elif sender == client.keyboardId:
+    client.handleKeyboard(opcode, bytes, packet)
   elif sender == client.sync and opcode == 0:
     client.sync = 0
   elif sender == client.shm and opcode == 0:
@@ -186,9 +356,20 @@ proc handleEvent(client: WaylandWindow, bytes: seq[byte]) {.lameRaises.} =
       discard
   elif sender == client.shell and opcode == 0:
     client.peer.request(client.shell, 4, [bytes.readUint(pos)])
+    let resized =
+      client.width != client.pendingWidth or client.height != client.pendingHeight
     client.width = client.pendingWidth
     client.height = client.pendingHeight
     client.configured = true
+    if resized and client.pointerInside:
+      client.emitInput(
+        InputEvent(
+          kind: pointerMotion,
+          x: client.pointerX,
+          y: client.pointerY,
+          motionTime: client.pointerTime,
+        )
+      )
   elif sender == client.callback and opcode == 0:
     client.time = bytes.readUint(pos)
     client.callback = 0
@@ -216,10 +397,24 @@ proc dispatch*(client: WaylandWindow, timeoutMs = 0'i32) {.lameRaises.} =
       failWire("Wayland socket error")
     if (watch.revents and (POLLIN or POLLHUP)) != 0:
       let connected = client.peer.readAvailable()
-      var message = client.peer.popMessage(0)
-      while message.isSome:
-        client.handleEvent(message.get.bytes)
-        message = client.peer.popMessage(0)
+      while true:
+        let header = client.peer.peekHeader()
+        if header.isNone:
+          break
+        let next = header.get
+        let isKeymap =
+          next.opcode == 0 and (
+            next.objectId == client.keyboardId or
+            next.objectId in client.retiredKeyboards
+          )
+        let message = client.peer.popMessage(if isKeymap: 1 else: 0)
+        if message.isNone:
+          break
+        let packet = message.get
+        try:
+          client.handleEvent(packet)
+        finally:
+          packet.closeFds()
       if not connected and not client.closed:
         failWire("Wayland compositor disconnected")
 
@@ -235,8 +430,10 @@ proc retire(peer: Transport, buffer: var Buffer) {.lameRaises.} =
     buffer.file.close()
     buffer = Buffer()
 
-proc createBuffer(client: WaylandWindow): Buffer {.lameRaises.} =
-  let size = client.width * client.height * 4
+proc createBuffer(
+    client: WaylandWindow, width, height: int, format: uint32
+): Buffer {.lameRaises.} =
+  let size = width * height * 4
   let temp =
     try:
       createTempFile("lame-window-", "", path(client.runtime))
@@ -257,20 +454,11 @@ proc createBuffer(client: WaylandWindow): Buffer {.lameRaises.} =
   let buffer = client.allocateId()
   client.peer.request(client.shm, 0, [pool, uint32(size)], [fd])
   client.peer.request(
-    pool,
-    0,
-    [
-      buffer,
-      0,
-      uint32(client.width),
-      uint32(client.height),
-      uint32(client.width * 4),
-      client.format,
-    ],
+    pool, 0, [buffer, 0, uint32(width), uint32(height), uint32(width * 4), format]
   )
   client.peer.request(pool, 1)
   complete = true
-  Buffer(id: buffer, file: temp.cfile, width: client.width, height: client.height)
+  Buffer(id: buffer, file: temp.cfile, width: width, height: height)
 
 proc writePixels(buffer: Buffer, pixels: seq[uint32]) {.lameRaises.} =
   let data = cast[ptr UncheckedArray[byte]](addr pixels[0])
@@ -288,10 +476,48 @@ proc writePixels(buffer: Buffer, pixels: seq[uint32]) {.lameRaises.} =
       if error != OSErrorCode(EINTR):
         failOs(error)
 
+proc showCursor(client: WaylandWindow, serial: uint32) {.lameRaises.} =
+  let first = client.cursorSurface == 0
+  if first:
+    const
+      width = 16
+      height = 20
+    client.cursorBuffer = client.createBuffer(width, height, ShmArgb8888)
+    var pixels = newSeq[uint32](width * height)
+    for y in 0 ..< 16:
+      let right = min(y div 2 + 1, 16 - y)
+      for x in 0 ..< right:
+        pixels[y * width + x] =
+          if x == 0 or x == right - 1: 0xff202020'u32 else: 0xffffffff'u32
+    for y in 12 ..< 19:
+      let left = 2 + (y - 12) div 2
+      pixels[y * width + left] = 0xff202020'u32
+      pixels[y * width + left + 1] = 0xffffffff'u32
+      pixels[y * width + left + 2] = 0xff202020'u32
+    when defined(bigEndian):
+      let frame = ShmFrame(width: width, height: height, pixels: pixels)
+      var encoded: seq[uint32]
+      if not scaleShmPixels(frame, width, height, encoded):
+        failWire("Unable to allocate the cursor image")
+      client.cursorBuffer.writePixels(encoded)
+    else:
+      client.cursorBuffer.writePixels(pixels)
+    client.cursorSurface = client.allocateId()
+    client.peer.request(client.compositor, 0, [client.cursorSurface])
+  client.peer.request(client.pointerId, 0, [serial, client.cursorSurface, 0, 0])
+  if first:
+    client.peer.request(client.cursorSurface, 1, [client.cursorBuffer.id, 0, 0])
+    client.peer.request(client.cursorSurface, 2, [0'u32, 0, 16, 20])
+    client.peer.request(client.cursorSurface, 6)
+
 proc openWaylandWindow*(
-    width, height: Positive, title, appId: string, format = ShmArgb8888
+    width, height: Positive,
+    title, appId: string,
+    format = ShmArgb8888,
+    onInput: InputHandler = nil,
 ): WaylandWindow {.lameRaises.} =
   ## Opens a toplevel on the Wayland display named in the environment.
+  ## With `onInput`, forwards events from the first host seat for this window.
   if width > MaxShmDimension or height > MaxShmDimension or
       int64(width) * int64(height) > MaxShmFrameBytes div sizeof(uint32):
     failWire("Requested window exceeds the frame size limit")
@@ -302,6 +528,7 @@ proc openWaylandWindow*(
     peer: connectDisplay(runtime),
     runtime: runtime,
     format: format,
+    onInput: onInput,
     nextId: 2,
     width: int(width),
     height: int(height),
@@ -369,7 +596,8 @@ proc present*(client: WaylandWindow, frame: ShmFrame): bool {.lameRaises.} =
   if client.buffers[index].width != client.width or
       client.buffers[index].height != client.height:
     client.peer.retire(client.buffers[index])
-    client.buffers[index] = client.createBuffer()
+    client.buffers[index] =
+      client.createBuffer(client.width, client.height, client.format)
   let buffer = client.buffers[index]
   if frame.width == client.width and frame.height == client.height and
       not defined(bigEndian):
@@ -395,6 +623,9 @@ proc close*(client: WaylandWindow) =
   if client == nil:
     return
   defer:
+    if client.cursorBuffer.id != 0:
+      client.cursorBuffer.file.close()
+      client.cursorBuffer = Buffer()
     for i in 0 ..< client.buffers.len:
       if client.buffers[i].id != 0:
         client.buffers[i].file.close()
@@ -407,6 +638,9 @@ proc close*(client: WaylandWindow) =
       client.peer.request(client.shell, 0)
       client.peer.request(client.surface, 0)
       let peer = client.peer
+      if client.cursorSurface != 0:
+        peer.request(client.cursorSurface, 0)
+        peer.retire(client.cursorBuffer)
       for i in 0 ..< client.buffers.len:
         peer.retire(client.buffers[i])
       client.peer.request(client.wmBase, 0)

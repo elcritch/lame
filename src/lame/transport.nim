@@ -32,8 +32,6 @@ const
 type ControlBuffer =
   array[MaxReceiveFds * sizeof(cint) div sizeof(csize_t) + 8, csize_t]
 
-# Some Nim POSIX platform modules bind F_DUPFD_CLOEXEC to F_DUPFD.
-let dupCloexec {.importc: "F_DUPFD_CLOEXEC", header: "<fcntl.h>".}: cint
 when defined(linux):
   let recvFlags {.importc: "MSG_CMSG_CLOEXEC", header: "<sys/socket.h>".}: cint
 else:
@@ -302,7 +300,7 @@ proc enqueue*(
   var chunk = OutgoingChunk(bytes: newSeq[byte](bytes.len))
   copyMem(addr chunk.bytes[0], addr bytes[0], bytes.len)
   for fd in fds:
-    let duplicate = retryEintr(fcntl(fd, dupCloexec, 0.cint))
+    let duplicate = duplicateFd(fd)
     if duplicate < 0:
       failOs(osLastError())
     chunk.descriptors.add(own(duplicate))

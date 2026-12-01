@@ -29,9 +29,6 @@ const
   MaxShmDimension* = 16_384 ## Maximum width or height accepted by the CPU reader.
   MaxShmFrameBytes* = 128 * 1024 * 1024 ## Maximum bytes copied for one frame.
 
-# Nim 2.2's POSIX bindings alias this command to F_DUPFD on some hosts.
-let dupFdCloExec {.importc: "F_DUPFD_CLOEXEC", header: "<fcntl.h>".}: cint
-
 when defined(nimony):
   type ShmError* = ref object of WireError
     code*: uint32 ## Wayland wl_shm error code.
@@ -119,7 +116,7 @@ proc initShmPool*(fd: cint, size: int32): ShmPool {.lameRaises.} =
   var firstByte = 0'u8
   readExactly(fd, addr firstByte, 1, 0)
   new(result)
-  result.fd = retryInterrupted(fcntl(fd, dupFdCloExec, 0.cint))
+  result.fd = duplicateFd(fd)
   if result.fd < 0:
     fail(
       ShmInvalidFd,

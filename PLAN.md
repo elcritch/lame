@@ -78,4 +78,6 @@ Clip and blend mapped surfaces into one CPU framebuffer. Drive repaint from a mo
 
 Run `nim test` for protocol and socket fixtures, `nim testAll` for memory-manager coverage, and `nim testLocal` to compare the Metal drawable with a Wayland client's committed pixels. Use `--xdg-shell` for the headless prototype or `examples/window.nim` for the Nimony AppKit demo. Next, run independent Linux clients and use their protocol traces to prioritize the remaining xdg-shell requests.
 
-The nested example presents Lame's framebuffer as a shared-memory surface to an existing Wayland compositor. It reuses the Nimony simple-shm window code and was tested with a live host-window resize under Sway on FreeBSD. Next, forward host input through `wl_seat` with pointer and keyboard focus. A standalone Linux backend can then reuse the same server and renderer with DRM/KMS for display, session-managed device access, and evdev for input.
+The nested example presents Lame's framebuffer as a shared-memory surface to an existing Wayland compositor. It reuses the Nimony simple-shm window code and forwards host pointer and keyboard events through `wl_seat`. The test under Sway on FreeBSD checked keymap descriptor transfer, focus, button and key events, scrolling, and pointer coordinates through a host-window resize.
+
+A standalone Linux backend can reuse the same server and renderer with DRM/KMS for display, session-managed device access, and evdev for input.

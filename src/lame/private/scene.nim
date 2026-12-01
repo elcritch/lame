@@ -5,15 +5,33 @@ when defined(nimony):
   import std/[assertions, sequtils]
 
 import ../shm
+import ../wire
+import ./xdgshell
 when not defined(nimony):
   import ./errors
 include ./errorpragmas
 
 type
+  InputRegionOp* = object
+    bounds*: Rect
+    add*: bool
+
+  InputRegion* = ref object
+    operations*: seq[InputRegionOp]
+
+  SurfaceIdentity* = ref object
+    clientId*: uint64
+    surfaceId*: uint32
+    alive*: bool
+
   Layer* = ref object
     group: uint64
     x*, y*: int64
     frame: ShmFrame
+    identity*: SurfaceIdentity
+    originX*, originY*: int64
+    inputRegion*: InputRegion
+    mapped*: bool
 
   Scene* = ref object
     width*, height*: int32
@@ -53,6 +71,7 @@ proc setFrame*(
       else:
         scene.layers.insert(current, index)
   current.frame = frame
+  current.mapped = true
   scene.bytes = retainedBytes + frameBytes
   true
 
@@ -63,7 +82,37 @@ proc remove*(scene: Scene, layer: var Layer) =
         scene.bytes -= layer.frame.pixels.len * sizeof(uint32)
         scene.layers.delete(i)
         break
+    layer.mapped = false
+    layer.frame = ShmFrame()
     layer = nil
+
+func accepts(region: InputRegion, x, y: int64): bool =
+  if region == nil:
+    return true
+  for i in countdown(region.operations.high, 0):
+    let bounds = region.operations[i].bounds
+    if x >= bounds.x and y >= bounds.y and x < bounds.x + bounds.width and
+        y < bounds.y + bounds.height:
+      return region.operations[i].add
+  false
+
+func hitTest*(scene: Scene, x, y: WireFixed): Layer =
+  let pixelX = int64(int32(x)) shr 8
+  let pixelY = int64(int32(y)) shr 8
+  if pixelX < 0 or pixelY < 0 or pixelX >= scene.width or pixelY >= scene.height:
+    return nil
+  for i in countdown(scene.layers.high, 0):
+    let layer = scene.layers[i]
+    if pixelX >= layer.x and pixelY >= layer.y and pixelX < layer.x + layer.frame.width and
+        pixelY < layer.y + layer.frame.height and
+        layer.inputRegion.accepts(pixelX - layer.originX, pixelY - layer.originY):
+      return layer
+  nil
+
+func topLayer*(scene: Scene): Layer =
+  if scene.layers.len > 0:
+    return scene.layers[scene.layers.high]
+  nil
 
 func over(source, destination: uint32): uint32 {.inline.} =
   let alpha = source shr 24
