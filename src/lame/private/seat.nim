@@ -73,7 +73,8 @@ type
     popupGrabs*: seq[PopupGrab]
     activationTokens*: ActivationTokens
     switchingWindow*: bool
-    selection*: DataSource
+    selection*, primarySelection*: DataSource
+    primarySelectionSerial*: uint32
     drag*: DragSession
     discardDragButtons*: bool ## Suppress releases for buttons consumed by the drag.
     keymap: Keymap

@@ -141,7 +141,7 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
         break
   let previous = seat.keyboardFocus
   for i in 0 ..< clients.len:
-    clients[i].syncClipboard(target)
+    clients[i].syncSelections(target)
   if target == previous:
     return
   seat.keyboardFocus = target

@@ -59,6 +59,10 @@ type
     activationGlobal = "xdg_activation_v1"
     activationToken = "xdg_activation_token_v1"
     singlePixelManager = "wp_single_pixel_buffer_manager_v1"
+    primaryManager = "zwp_primary_selection_device_manager_v1"
+    primaryDevice = "zwp_primary_selection_device_v1"
+    primarySource = "zwp_primary_selection_source_v1"
+    primaryOffer = "zwp_primary_selection_offer_v1"
 
   SurfaceRole = enum
     noRole
@@ -92,11 +96,11 @@ type
       params: DmaBufParams
     of inputPointer, inputKeyboard:
       listening: bool
-    of dataSource, dataOffer:
+    of dataSource, dataOffer, primarySource, primaryOffer:
       transferSource: DataSource
       dragOffer: DragOffer
-    of dataDevice:
-      clipboardOffer: Resource
+    of dataDevice, primaryDevice:
+      selectionOffer: Resource
     of region:
       inputBounds: InputRegion
       inputBoundsShared: bool
@@ -166,13 +170,13 @@ type
     mappedSurfaces, popupStack: seq[Resource]
     scene: Scene
     seat: Seat
-    outputs, seats, pointers, keyboards, dataDevices: seq[Resource]
-    clipboardFocused: bool
-    advertisedSelection: DataSource
-    clipboardSerials: array[64, uint32]
     activationTriggers: array[16, ActivationTrigger]
     nextActivationTrigger: int
-    nextClipboardSerial, pendingDmaBufPlanes: int
+    outputs, seats, pointers, keyboards, dataDevices, primaryDevices: seq[Resource]
+    selectionFocused: bool
+    advertisedSelection, advertisedPrimarySelection: DataSource
+    selectionSerials: array[64, uint32]
+    nextSelectionSerial, pendingDmaBufPlanes: int
 
 when defined(nimony):
   type ProtocolError = ref object of LameError
@@ -186,6 +190,7 @@ const
   globals = [
     compositor, shmGlobal, output, xdgWmBase, inputSeat, dataManager, subcompositor,
     dmaBufGlobal, activationGlobal, singlePixelManager, xdgDecorationManager,
+    primaryManager,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -361,7 +366,7 @@ func advertises(c: Client, kind: Kind): bool =
     c.experimentalXdgShell
   of activationGlobal:
     c.experimentalXdgShell and c.seat != nil and c.scene.manageWindows
-  of inputSeat, dataManager:
+  of inputSeat, dataManager, primaryManager:
     c.seat != nil
   of dmaBufGlobal:
     c.scene.renderer.dmaBuf.formats.len > 0
@@ -1571,7 +1576,7 @@ proc handlePopup(
       c.dismissPopup(resource)
       return
     let pointerSerial = req.serial == seat.buttonSerial and c.owns(seat.pointerFocus)
-    let keyboardSerial = req.serial in c.clipboardSerials and c.owns(seat.keyboardFocus)
+    let keyboardSerial = req.serial in c.selectionSerials and c.owns(seat.keyboardFocus)
     if req.serial == 0 or not (pointerSerial or keyboardSerial or nestedSerial) or
         seat.windowGrab.target != nil or seat.drag != nil:
       c.dismissPopup(resource)
@@ -1609,7 +1614,7 @@ proc clearOwnedResources(c: Client) =
       c.scene.remove(resource.layer)
       if resource.identity != nil:
         resource.identity.alive = false
-    of dataSource:
+    of dataSource, primarySource:
       resource.transferSource.transport = nil
     of dmaBufParams:
       c.clearDmaBufPlanes(resource.params)
@@ -1625,12 +1630,15 @@ proc clearOwnedResources(c: Client) =
   c.mappedSurfaces.setLen(0)
   c.popupStack.setLen(0)
 
-proc clearOwnedSelection(c: Client) =
-  if c.seat != nil and c.seat.selection != nil and c.seat.selection.clientId == c.id:
-    c.seat.selection = nil
+proc clearOwnedSelections(c: Client) =
+  if c.seat != nil:
+    if c.seat.selection != nil and c.seat.selection.clientId == c.id:
+      c.seat.selection = nil
+    if c.seat.primarySelection != nil and c.seat.primarySelection.clientId == c.id:
+      c.seat.primarySelection = nil
 
 proc close*(c: Client) =
-  c.clearOwnedSelection()
+  c.clearOwnedSelections()
   c.clearOwnedResources()
   c.transport.close()
 
@@ -1648,7 +1656,7 @@ func toplevelAt(c: Client, layer: Layer): Resource =
 
 proc dropClient(c: Client) =
   c.closing = true
-  c.clearOwnedSelection()
+  c.clearOwnedSelections()
   c.clearOwnedResources()
 
 proc dismissPopupGrab*(c: Client, grab: PopupGrab) =
@@ -1663,9 +1671,9 @@ proc dismissPopupGrab*(c: Client, grab: PopupGrab) =
     c.dropClient()
 
 proc invalidateOffer(device: Resource) =
-  if device.clipboardOffer != nil:
-    device.clipboardOffer.transferSource = nil
-    device.clipboardOffer = nil
+  if device.selectionOffer != nil:
+    device.selectionOffer.transferSource = nil
+    device.selectionOffer = nil
 
 proc advertiseOffer(
     c: Client, device, offer: Resource, source: DataSource
@@ -1681,31 +1689,55 @@ proc sendSelection(c: Client, device: Resource, source: DataSource) {.lameRaises
     let offer = c.registerOffer(device.version)
     offerId = offer.id
     offer.transferSource = source
-    device.clipboardOffer = offer
+    device.selectionOffer = offer
     c.advertiseOffer(device, offer, source)
   c.send encodeWlDataDeviceSelection(device.id, offerId)
 
-proc updateClipboard(c: Client, focused: bool) {.lameRaises.} =
+proc sendPrimarySelection(
+    c: Client, device: Resource, source: DataSource
+) {.lameRaises.} =
+  device.invalidateOffer()
+  var offerId = 0'u32
+  if source != nil:
+    let offer = c.registerServerResource(primaryOffer, device.version)
+    offerId = offer.id
+    offer.transferSource = source
+    device.selectionOffer = offer
+    c.send encodeZwpPrimarySelectionDeviceV1DataOffer(device.id, offerId)
+    for i in 0 ..< source.mimeTypes.len:
+      c.send encodeZwpPrimarySelectionOfferV1Offer(offerId, source.mimeTypes[i])
+  c.send encodeZwpPrimarySelectionDeviceV1Selection(device.id, offerId)
+
+proc updateSelections(c: Client, focused: bool) {.lameRaises.} =
   if focused:
     let source = c.seat.selection
-    if not c.clipboardFocused or c.advertisedSelection != source:
+    if not c.selectionFocused or c.advertisedSelection != source:
       for i in 0 ..< c.dataDevices.len:
         c.sendSelection(c.dataDevices[i], source)
       c.advertisedSelection = source
-      c.clipboardFocused = true
-  elif c.clipboardFocused:
+    let primary = c.seat.primarySelection
+    if not c.selectionFocused or c.advertisedPrimarySelection != primary:
+      for i in 0 ..< c.primaryDevices.len:
+        c.sendPrimarySelection(c.primaryDevices[i], primary)
+      c.advertisedPrimarySelection = primary
+    c.selectionFocused = true
+  elif c.selectionFocused:
     for i in 0 ..< c.dataDevices.len:
       c.dataDevices[i].invalidateOffer()
-    c.clipboardFocused = false
+    for i in 0 ..< c.primaryDevices.len:
+      c.sendPrimarySelection(c.primaryDevices[i], nil)
+    c.selectionFocused = false
     c.advertisedSelection = nil
-    c.clipboardSerials = default(typeof(c.clipboardSerials))
-    c.nextClipboardSerial = 0
+    c.advertisedPrimarySelection = nil
+    c.selectionSerials = default(typeof(c.selectionSerials))
+    c.nextSelectionSerial = 0
 
-proc syncClipboard*(c: Client, target: Layer) =
-  try:
-    c.updateClipboard(c.owns(target))
-  except LameError:
-    c.dropClient()
+proc syncSelections*(c: Client, target: Layer) =
+  if not c.closing:
+    try:
+      c.updateSelections(c.owns(target))
+    except LameError:
+      c.dropClient()
 
 proc outputModeChanged*(c: Client, resized: bool) =
   if not c.closing:
@@ -1847,13 +1879,13 @@ proc sendDevice(
       c.activationTriggers[c.nextActivationTrigger] = newTrigger(serial)
       c.nextActivationTrigger =
         (c.nextActivationTrigger + 1) mod c.activationTriggers.len
-  if c.clipboardFocused and
+  if c.selectionFocused and
       event.kind in {keyboardEnter, keyboardKey, keyboardModifiers, pointerButton} and
-      serial notin c.clipboardSerials:
-    # Clipboard workers can submit either the key serial or a nearby modifier or
-    # button serial by the time their request reaches the compositor.
-    c.clipboardSerials[c.nextClipboardSerial] = serial
-    c.nextClipboardSerial = (c.nextClipboardSerial + 1) mod c.clipboardSerials.len
+      serial notin c.selectionSerials:
+    # Selection clients can submit the key, modifier, or button serial that
+    # triggered the operation by the time their request reaches the compositor.
+    c.selectionSerials[c.nextSelectionSerial] = serial
+    c.nextSelectionSerial = (c.nextSelectionSerial + 1) mod c.selectionSerials.len
 
 proc deliverInput*(c: Client, event: InputEvent, target: Layer, serial: uint32) =
   if c.closing:
@@ -1986,6 +2018,21 @@ proc hideDragIcon*(c: Client, icon: SurfaceIdentity) =
 proc cancelDrag*(drag: DragSession) =
   drag.source.cancelDragSource()
 
+func hasSelectionFocus(c: Client): bool =
+  let focus = c.seat.keyboardFocus
+  c.owns(focus) and focus.mapped
+
+func validSelectionSerial(c: Client, serial: uint32): bool =
+  serial != 0 and serial in c.selectionSerials and c.hasSelectionFocus()
+
+proc addMimeType(source: DataSource, mime: string) {.lameRaises.} =
+  if not source.used and mime.len > 0 and mime notin source.mimeTypes:
+    if source.mimeTypes.len >= MaxDataMimeTypes or
+        mime.len > MaxDataMimeBytes - source.mimeBytes:
+      fail(1, 2, "data source MIME type limit reached")
+    source.mimeTypes.add(mime)
+    source.mimeBytes += mime.len
+
 proc handleDataManager(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
@@ -2005,8 +2052,8 @@ proc handleDataManager(
     if c.lookup(req.seat).kind != inputSeat:
       fail(1, 1, "data device requires a wl_seat")
     let device = c.register(req.id, dataDevice, resource.version)
-    if c.owns(c.seat.keyboardFocus) and c.seat.keyboardFocus.mapped:
-      c.updateClipboard(true)
+    if c.hasSelectionFocus():
+      c.updateSelections(true)
       c.sendSelection(device, c.seat.selection)
     c.dataDevices.add(device)
 
@@ -2016,22 +2063,15 @@ proc handleDataSource(
   let source = resource.transferSource
   case name
   of "offer":
-    let mime = packet.decode(decodeWlDataSourceOffer).mimeType
-    if not source.used and mime.len > 0 and mime notin source.mimeTypes:
-      if source.mimeTypes.len >= MaxDataMimeTypes or
-          mime.len > MaxDataMimeBytes - source.mimeBytes:
-        fail(1, 2, "data source MIME type limit reached")
-      source.mimeTypes.add(mime)
-      source.mimeBytes += mime.len
+    source.addMimeType(packet.decode(decodeWlDataSourceOffer).mimeType)
   of "destroy":
     discard packet.decode(decodeWlDataSourceDestroy)
     if c.seat.selection == source:
       c.seat.selection = nil
     source.transport = nil
     c.retire(resource.id)
-    let focus = c.seat.keyboardFocus
-    if c.owns(focus) and focus.mapped:
-      c.updateClipboard(true)
+    if c.hasSelectionFocus():
+      c.updateSelections(true)
   else:
     let req = packet.decode(decodeWlDataSourceSetActions)
     if (req.dndActions and not DragActions) != 0:
@@ -2055,16 +2095,14 @@ proc handleDataDevice(
       fail(
         source.id, DataSourceInvalid, "drag-and-drop source cannot set the selection"
       )
-    let focus = c.seat.keyboardFocus
-    if c.owns(focus) and focus.mapped and req.serial != 0 and
-        req.serial in c.clipboardSerials:
+    if c.validSelectionSerial(req.serial):
       let previous = c.seat.selection
       if source != nil:
         source.used = true
       c.seat.selection = source
       if previous != nil:
         previous.notifySource(encodeWlDataSourceCancelled(previous.id))
-      c.updateClipboard(true)
+      c.updateSelections(true)
   of "start_drag":
     let req = packet.decode(decodeWlDataDeviceStartDrag)
     let resource = c.nullable(req.source, dataSource)
@@ -2188,8 +2226,7 @@ proc handleDataOffer(
   of "receive":
     let req = packet.decode(decodeWlDataOfferReceive)
     let source = offer.transferSource
-    let focus = c.seat.keyboardFocus
-    if source != nil and source == c.seat.selection and c.owns(focus) and focus.mapped and
+    if source != nil and source == c.seat.selection and c.hasSelectionFocus() and
         req.mimeType in source.mimeTypes:
       # enqueue duplicates the borrowed FD. Dispatch closes the original after this request.
       source.notifySource(encodeWlDataSourceSend(source.id, req.mimeType, req.fd))
@@ -2203,6 +2240,88 @@ proc handleDataOffer(
   else:
     discard packet.decode(decodeWlDataOfferSetActions)
     fail(offer.id, DataOfferInvalid, "set_actions requires a drag-and-drop offer")
+
+proc handlePrimaryManager(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "create_source":
+    let req = packet.decode(decodeZwpPrimarySelectionDeviceManagerV1CreateSource)
+    let source = c.register(req.id, primarySource)
+    source.transferSource =
+      DataSource(id: req.id, version: 1, clientId: c.id, transport: c.transport)
+  of "get_device":
+    let req = packet.decode(decodeZwpPrimarySelectionDeviceManagerV1GetDevice)
+    if c.lookup(req.seat).kind != inputSeat:
+      fail(1, 1, "primary selection device requires a wl_seat")
+    let device = c.register(req.id, primaryDevice)
+    if c.hasSelectionFocus():
+      c.updateSelections(true)
+      c.sendPrimarySelection(device, c.seat.primarySelection)
+    c.primaryDevices.add(device)
+  else:
+    discard packet.decode(decodeZwpPrimarySelectionDeviceManagerV1Destroy)
+    c.retire(resource.id)
+
+proc handlePrimarySource(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let source = resource.transferSource
+  if name == "offer":
+    source.addMimeType(packet.decode(decodeZwpPrimarySelectionSourceV1Offer).mimeType)
+  else:
+    discard packet.decode(decodeZwpPrimarySelectionSourceV1Destroy)
+    if c.seat.primarySelection == source:
+      c.seat.primarySelection = nil
+    source.transport = nil
+    c.retire(resource.id)
+    if c.hasSelectionFocus():
+      c.updateSelections(true)
+
+proc handlePrimaryDevice(
+    c: Client, device: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "set_selection":
+    let req = packet.decode(decodeZwpPrimarySelectionDeviceV1SetSelection)
+    let resource = c.nullable(req.source, primarySource)
+    let source: DataSource = if resource == nil: nil else: resource.transferSource
+    if not c.validSelectionSerial(req.serial) or (source != nil and source.used):
+      return
+    let seat = c.seat
+    let previousSerial = seat.primarySelectionSerial
+    if previousSerial != 0 and previousSerial in c.selectionSerials and
+        req.serial - previousSerial >= 0x8000_0000'u32:
+      return
+    let previous = seat.primarySelection
+    if source != nil:
+      source.used = true
+    seat.primarySelection = source
+    seat.primarySelectionSerial = req.serial
+    if previous != nil:
+      previous.notifySource(encodeZwpPrimarySelectionSourceV1Cancelled(previous.id))
+    c.updateSelections(true)
+  else:
+    discard packet.decode(decodeZwpPrimarySelectionDeviceV1Destroy)
+    device.invalidateOffer()
+    c.primaryDevices.removeDevice(device.id)
+    c.retire(device.id)
+
+proc handlePrimaryOffer(
+    c: Client, offer: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "receive":
+    let req = packet.decode(decodeZwpPrimarySelectionOfferV1Receive)
+    let source = offer.transferSource
+    if source != nil and source == c.seat.primarySelection and c.hasSelectionFocus() and
+        req.mimeType in source.mimeTypes:
+      # Enqueue duplicates the borrowed FD before dispatch closes the original.
+      source.notifySource(
+        encodeZwpPrimarySelectionSourceV1Send(source.id, req.mimeType, req.fd)
+      )
+  else:
+    discard packet.decode(decodeZwpPrimarySelectionOfferV1Destroy)
+    offer.transferSource = nil
+    c.retire(offer.id)
 
 proc handleSeat(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
@@ -2830,6 +2949,14 @@ proc dispatch(
     c.handleActivationToken(resource, name, packet)
   of singlePixelManager:
     c.handleSinglePixel(resource, name, packet)
+  of primaryManager:
+    c.handlePrimaryManager(resource, name, packet)
+  of primaryDevice:
+    c.handlePrimaryDevice(resource, name, packet)
+  of primarySource:
+    c.handlePrimarySource(resource, name, packet)
+  of primaryOffer:
+    c.handlePrimaryOffer(resource, name, packet)
   of callback, output:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
 

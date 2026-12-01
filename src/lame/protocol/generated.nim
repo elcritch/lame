@@ -866,6 +866,62 @@ const interfaces* = [
         ArgumentInfo(name: "mode", kind: akUint, enumName: "mode"),
       ]),
     ]),
+  InterfaceInfo(name: "zwp_primary_selection_device_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "create_source", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_primary_selection_source_v1"),
+      ]),
+      MessageInfo(name: "get_device", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_primary_selection_device_v1"),
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "wl_seat"),
+      ]),
+      MessageInfo(name: "destroy", opcode: 2, since: 1, isDestructor: true),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zwp_primary_selection_device_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "set_selection", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "source", kind: akObject, nullable: true, interfaceName: "zwp_primary_selection_source_v1"),
+        ArgumentInfo(name: "serial", kind: akUint),
+      ]),
+      MessageInfo(name: "destroy", opcode: 1, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "data_offer", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "offer", kind: akNewId, interfaceName: "zwp_primary_selection_offer_v1"),
+      ]),
+      MessageInfo(name: "selection", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akObject, nullable: true, interfaceName: "zwp_primary_selection_offer_v1"),
+      ]),
+    ]),
+  InterfaceInfo(name: "zwp_primary_selection_offer_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "receive", opcode: 0, since: 1, fdCount: 1, args: @[
+        ArgumentInfo(name: "mime_type", kind: akString),
+        ArgumentInfo(name: "fd", kind: akFd),
+      ]),
+      MessageInfo(name: "destroy", opcode: 1, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "offer", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "mime_type", kind: akString),
+      ]),
+    ]),
+  InterfaceInfo(name: "zwp_primary_selection_source_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "offer", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "mime_type", kind: akString),
+      ]),
+      MessageInfo(name: "destroy", opcode: 1, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "send", opcode: 0, since: 1, fdCount: 1, args: @[
+        ArgumentInfo(name: "mime_type", kind: akString),
+        ArgumentInfo(name: "fd", kind: akFd),
+      ]),
+      MessageInfo(name: "cancelled", opcode: 1, since: 1),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -906,6 +962,10 @@ func interfaceIndex(name: string): int =
   of "wp_single_pixel_buffer_manager_v1": 33
   of "zxdg_decoration_manager_v1": 34
   of "zxdg_toplevel_decoration_v1": 35
+  of "zwp_primary_selection_device_manager_v1": 36
+  of "zwp_primary_selection_device_v1": 37
+  of "zwp_primary_selection_offer_v1": 38
+  of "zwp_primary_selection_source_v1": 39
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -2940,4 +3000,123 @@ proc encodeZxdgToplevelDecorationV1Configure*(
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(mode)
+  result.finishMessage()
+
+type ZwpPrimarySelectionDeviceManagerV1CreateSourceRequest* = object
+  id*: uint32
+
+proc decodeZwpPrimarySelectionDeviceManagerV1CreateSource*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPrimarySelectionDeviceManagerV1CreateSourceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpPrimarySelectionDeviceManagerV1CreateSourceRequest()
+  result.id = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpPrimarySelectionDeviceManagerV1GetDeviceRequest* = object
+  id*: uint32
+  seat*: uint32
+
+proc decodeZwpPrimarySelectionDeviceManagerV1GetDevice*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPrimarySelectionDeviceManagerV1GetDeviceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpPrimarySelectionDeviceManagerV1GetDeviceRequest()
+  result.id = readObjectId(bytes, pos)
+  result.seat = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpPrimarySelectionDeviceManagerV1DestroyRequest* = object
+
+proc decodeZwpPrimarySelectionDeviceManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPrimarySelectionDeviceManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = ZwpPrimarySelectionDeviceManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpPrimarySelectionDeviceV1SetSelectionRequest* = object
+  source*: uint32
+  serial*: uint32
+
+proc decodeZwpPrimarySelectionDeviceV1SetSelection*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPrimarySelectionDeviceV1SetSelectionRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpPrimarySelectionDeviceV1SetSelectionRequest()
+  result.source = readObjectId(bytes, pos, true)
+  result.serial = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpPrimarySelectionDeviceV1DestroyRequest* = object
+
+proc decodeZwpPrimarySelectionDeviceV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPrimarySelectionDeviceV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpPrimarySelectionDeviceV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpPrimarySelectionDeviceV1DataOffer*(
+  objectId: uint32,
+  offer: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addObjectId(offer)
+  result.finishMessage()
+
+proc encodeZwpPrimarySelectionDeviceV1Selection*(
+  objectId: uint32,
+  id: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addObjectId(id, true)
+  result.finishMessage()
+
+type ZwpPrimarySelectionOfferV1ReceiveRequest* = object
+  mimeType*: string
+  fd*: cint
+
+proc decodeZwpPrimarySelectionOfferV1Receive*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPrimarySelectionOfferV1ReceiveRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 1)
+  result = ZwpPrimarySelectionOfferV1ReceiveRequest()
+  result.mimeType = readString(bytes, pos)
+  result.fd = fds[0]
+  finishRequest(bytes, pos)
+
+type ZwpPrimarySelectionOfferV1DestroyRequest* = object
+
+proc decodeZwpPrimarySelectionOfferV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPrimarySelectionOfferV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpPrimarySelectionOfferV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpPrimarySelectionOfferV1Offer*(
+  objectId: uint32,
+  mimeType: string
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addString(mimeType)
+  result.finishMessage()
+
+type ZwpPrimarySelectionSourceV1OfferRequest* = object
+  mimeType*: string
+
+proc decodeZwpPrimarySelectionSourceV1Offer*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPrimarySelectionSourceV1OfferRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpPrimarySelectionSourceV1OfferRequest()
+  result.mimeType = readString(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpPrimarySelectionSourceV1DestroyRequest* = object
+
+proc decodeZwpPrimarySelectionSourceV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPrimarySelectionSourceV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpPrimarySelectionSourceV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpPrimarySelectionSourceV1Send*(
+  objectId: uint32,
+  mimeType: string,
+  fd: cint
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addString(mimeType)
+  result.addFd(fd)
+  result.finishMessage()
+
+proc encodeZwpPrimarySelectionSourceV1Cancelled*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
   result.finishMessage()

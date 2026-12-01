@@ -28,6 +28,9 @@ const
   managerId = 15'u32
   dataDeviceId = 16'u32
   sourceId = 17'u32
+  primaryManagerId = 17'u32
+  primaryDeviceId = 18'u32
+  primarySourceId = 19'u32
 
 template withSeatOutput(
     display, path, width, height, manage, body: untyped
@@ -65,6 +68,7 @@ proc mapWindow(
     bindSubcompositor = false,
     bindActivation = false,
     xdgVersion = 1'u32,
+    bindPrimarySelection = false,
 ) {.lameRaises.} =
   let globals = peer.discover(display)
   if bindSubcompositor:
@@ -131,6 +135,11 @@ proc mapWindow(
       version = clipboardVersion,
     )
     peer.request(managerId, 1, [dataDeviceId, seatId])
+    peer.exchange(display)
+  if bindPrimarySelection:
+    const iface = "zwp_primary_selection_device_manager_v1"
+    peer.bindGlobal(globalId(globals, iface), iface, primaryManagerId)
+    peer.request(primaryManagerId, 1, [primaryDeviceId, seatId])
     peer.exchange(display)
 
 proc receive(peer: Transport, display: DisplayServer) {.lameRaises.} =
@@ -924,7 +933,11 @@ proc makeSource(peer: Transport, types: openArray[string]) {.lameRaises.} =
     peer.mimeRequest(sourceId, 0, mime)
 
 proc requestPaste(
-    peer: Transport, display: DisplayServer, offer: uint32, mime: string
+    peer: Transport,
+    display: DisplayServer,
+    offer: uint32,
+    mime: string,
+    receiveOpcode = 1'u16,
 ): cint {.lameRaises.} =
   var pipe = default(array[2, cint])
   check posix.pipe(pipe) == 0
@@ -934,7 +947,7 @@ proc requestPaste(
     if result < 0:
       discard posix.close(pipe[0])
     discard posix.close(pipe[1])
-  peer.mimeRequest(offer, 1, mime, [pipe[1]])
+  peer.mimeRequest(offer, receiveOpcode, mime, [pipe[1]])
   peer.exchange(display)
   result = pipe[0]
 
@@ -943,8 +956,11 @@ proc expectPaste(
     display: DisplayServer,
     offer: uint32,
     mime, payload: string,
+    sourceObject = sourceId,
+    receiveOpcode = 1'u16,
+    sendOpcode = 1'u16,
 ) {.lameRaises.} =
-  let reader = target.requestPaste(display, offer, mime)
+  let reader = target.requestPaste(display, offer, mime, receiveOpcode)
   defer:
     discard posix.close(reader)
   source.receive(display)
@@ -952,7 +968,7 @@ proc expectPaste(
   defer:
     packet.closeFds()
   let h = packet.bytes.peekHeader().get()
-  check h.objectId == sourceId and h.opcode == 1
+  check h.objectId == sourceObject and h.opcode == sendOpcode
   var pos = HeaderSize
   check packet.bytes.readString(pos) == mime
   var outgoing = default(array[64, char])
@@ -967,9 +983,13 @@ proc expectPaste(
   check posix.read(reader, addr received[0], 1) == 0
 
 proc expectRejectedPaste(
-    source, target: Transport, display: DisplayServer, offer: uint32, mime: string
+    source, target: Transport,
+    display: DisplayServer,
+    offer: uint32,
+    mime: string,
+    receiveOpcode = 1'u16,
 ) {.lameRaises.} =
-  let reader = target.requestPaste(display, offer, mime)
+  let reader = target.requestPaste(display, offer, mime, receiveOpcode)
   defer:
     discard posix.close(reader)
   source.receive(display)
@@ -1153,6 +1173,233 @@ suite "Wayland clipboard":
       lower.receive(display)
       lower.receive(display)
       check lower.expectWord(dataDeviceId, 5) == 0
+
+proc expectPrimarySelection(
+    peer: Transport, types: openArray[string], device = primaryDeviceId
+): uint32 {.lameRaises.} =
+  result = peer.expectWord(device, 0)
+  check result >= 0xff00_0000'u32
+  for mime in types:
+    let event = peer.event(result, 0)
+    var pos = HeaderSize
+    check event.readString(pos) == mime
+  check peer.expectWord(device, 1) == result
+
+proc makePrimarySource(peer: Transport, types: openArray[string]) {.lameRaises.} =
+  peer.request(primaryManagerId, 0, [primarySourceId])
+  for mime in types:
+    peer.mimeRequest(primarySourceId, 0, mime)
+
+suite "Wayland primary selection":
+  test "offer selected text on focus and transfer it independently of the clipboard":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(
+        display, 6, clipboardCaps, clipboardVersion = 3, bindPrimarySelection = true
+      )
+      upper.mapWindow(
+        display, 2, clipboardCaps, clipboardVersion = 3, bindPrimarySelection = true
+      )
+      display.installKeymap()
+      display.sendInput(location(pointerEnter, 1))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      display.click(1)
+      display.click(0)
+      lower.receive(display)
+      lower.readKeymap()
+      upper.receive(display)
+      upper.readKeymap()
+      upper.expectEnter(1)
+      check upper.expectWord(dataDeviceId, 5) == 0
+      check upper.expectWord(primaryDeviceId, 1) == 0
+      discard upper.event(keyboardId, 1)
+      discard upper.event(keyboardId, 4)
+      discard upper.event(pointerId, 3)
+      let selected = upper.expectWord(pointerId, 3)
+
+      lower.makePrimarySource([utf8Text])
+      lower.request(primaryDeviceId, 0, [primarySourceId, selected])
+      lower.exchange(display)
+      check lower.peekHeader().isNone
+
+      upper.makePrimarySource([plainText, utf8Text, plainText])
+      upper.request(primaryDeviceId, 0, [primarySourceId, selected + 100])
+      upper.exchange(display)
+      check upper.peekHeader().isNone
+      upper.request(primaryDeviceId, 0, [primarySourceId, selected])
+      upper.exchange(display)
+      let original = upper.expectPrimarySelection([plainText, utf8Text])
+
+      let clipboardSource = primarySourceId + 1
+      upper.request(managerId, 0, [clipboardSource])
+      upper.mimeRequest(clipboardSource, 0, utf8Text)
+      upper.request(dataDeviceId, 1, [clipboardSource, selected])
+      upper.exchange(display)
+      discard upper.expectSelection([utf8Text])
+
+      display.sendInput(location(pointerMotion, 4))
+      display.click(1)
+      display.click(0)
+      upper.receive(display)
+      discard upper.event(pointerId, 1)
+      check upper.expectWord(primaryDeviceId, 1) == 0
+      discard upper.event(keyboardId, 2)
+      lower.receive(display)
+      lower.expectEnter(4)
+      let clipboard = lower.expectSelection([utf8Text])
+      let primary = lower.expectPrimarySelection([plainText, utf8Text])
+      discard lower.event(keyboardId, 1)
+      discard lower.event(keyboardId, 4)
+      let pressed = lower.expectWord(pointerId, 3)
+      let released = lower.expectWord(pointerId, 3)
+      expectRejectedPaste(upper, upper, display, original, utf8Text, receiveOpcode = 0)
+      expectRejectedPaste(
+        upper, lower, display, primary, "image/png", receiveOpcode = 0
+      )
+      expectPaste(
+        upper,
+        lower,
+        display,
+        primary,
+        utf8Text,
+        "selected text",
+        sourceObject = primarySourceId,
+        receiveOpcode = 0,
+        sendOpcode = 0,
+      )
+      expectPaste(
+        upper,
+        lower,
+        display,
+        clipboard,
+        utf8Text,
+        "explicitly copied",
+        sourceObject = clipboardSource,
+      )
+
+      lower.request(primaryDeviceId, 0, [primarySourceId, released])
+      lower.exchange(display)
+      let replaced = lower.expectPrimarySelection([utf8Text])
+      upper.receive(display)
+      discard upper.event(primarySourceId, 1)
+      lower.request(primaryDeviceId, 0, [0'u32, pressed])
+      lower.exchange(display)
+      check lower.peekHeader().isNone
+      expectRejectedPaste(upper, lower, display, primary, utf8Text, receiveOpcode = 0)
+      expectPaste(
+        lower,
+        lower,
+        display,
+        replaced,
+        utf8Text,
+        "new selection",
+        sourceObject = primarySourceId,
+        receiveOpcode = 0,
+        sendOpcode = 0,
+      )
+
+      lower.request(primaryDeviceId, 0, [0'u32, released])
+      lower.exchange(display)
+      discard lower.event(primarySourceId, 1)
+      check lower.expectWord(primaryDeviceId, 1) == 0
+      expectPaste(
+        upper,
+        lower,
+        display,
+        clipboard,
+        utf8Text,
+        "clipboard kept",
+        sourceObject = clipboardSource,
+      )
+      lower.request(primarySourceId, 1)
+      lower.request(primaryManagerId, 0, [primarySourceId])
+      lower.mimeRequest(primarySourceId, 0, plainText)
+      lower.request(primaryDeviceId, 0, [primarySourceId, released])
+      lower.exchange(display)
+      check lower.expectWord(1, 1) == primarySourceId
+      let destroyed = lower.expectPrimarySelection([plainText])
+      lower.request(primarySourceId, 1)
+      lower.exchange(display)
+      check lower.expectWord(1, 1) == primarySourceId
+      check lower.expectWord(primaryDeviceId, 1) == 0
+      expectRejectedPaste(
+        lower, lower, display, destroyed, plainText, receiveOpcode = 0
+      )
+
+  test "renew primary offers after focus loss and clear a disconnected source":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(
+        display, 6, clipboardCaps, clipboardVersion = 3, bindPrimarySelection = true
+      )
+      upper.mapWindow(
+        display, 2, clipboardCaps, clipboardVersion = 3, bindPrimarySelection = true
+      )
+      display.installKeymap()
+      display.sendInput(location(pointerEnter, 1))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      lower.receive(display)
+      lower.readKeymap()
+      upper.receive(display)
+      upper.readKeymap()
+      upper.expectEnter(1)
+      check upper.expectWord(dataDeviceId, 5) == 0
+      check upper.expectWord(primaryDeviceId, 1) == 0
+      let serial = upper.expectWord(keyboardId, 1)
+      discard upper.event(keyboardId, 4)
+      upper.makePrimarySource([utf8Text])
+      upper.request(primaryManagerId, 2)
+      upper.request(primaryDeviceId, 0, [primarySourceId, serial])
+      upper.exchange(display)
+      check upper.expectWord(1, 1) == primaryManagerId
+      discard upper.expectPrimarySelection([utf8Text])
+
+      display.sendInput(location(pointerMotion, 4))
+      display.click(1)
+      display.click(0)
+      upper.receive(display)
+      discard upper.event(pointerId, 1)
+      check upper.expectWord(primaryDeviceId, 1) == 0
+      discard upper.event(keyboardId, 2)
+      lower.receive(display)
+      lower.expectEnter(4)
+      check lower.expectWord(dataDeviceId, 5) == 0
+      let original = lower.expectPrimarySelection([utf8Text])
+      discard lower.event(keyboardId, 1)
+      discard lower.event(keyboardId, 4)
+      discard lower.event(pointerId, 3)
+      discard lower.event(pointerId, 3)
+
+      lower.request(primaryDeviceId, 1)
+      lower.exchange(display)
+      check lower.expectWord(1, 1) == primaryDeviceId
+      expectRejectedPaste(upper, lower, display, original, utf8Text, receiveOpcode = 0)
+      lower.request(original, 1)
+      lower.request(primaryManagerId, 1, [primaryDeviceId, seatId])
+      lower.exchange(display)
+      let renewed = lower.expectPrimarySelection([utf8Text])
+      check renewed == original
+      upper.close()
+      lower.receive(display)
+      lower.receive(display)
+      check lower.expectWord(primaryDeviceId, 1) == 0
+      let reader = lower.requestPaste(display, renewed, utf8Text, receiveOpcode = 0)
+      defer:
+        discard posix.close(reader)
+      var received = '\0'
+      check posix.read(reader, addr received, 1) == 0
 
 proc expectDragEnter(
     peer: Transport, offer, x: uint32, surfaceId = core
