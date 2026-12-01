@@ -12,7 +12,7 @@ when not defined(nimony):
   import ./private/errors
 include ./private/errorpragmas
 import ./private/oscompat
-import ./private/[client, displaysocket, scene, seat, seatrouter]
+import ./private/[client, displaysocket, rendering, scene, seat, seatrouter]
 import ./[input, shm, transport]
 
 export SurfaceCommit, CommitHandler
@@ -231,3 +231,15 @@ func hasPendingFrames*(server: DisplayServer): bool =
     if server.clients[i].hasPendingFrames():
       return true
   false
+
+proc setRenderer*(server: DisplayServer, renderer: Renderer) {.lameRaises.} =
+  ## Installs the host's texture backend before the first client connects.
+  if server.endpoint.fd < 0 or server.stepping or server.nextClient != 0:
+    failWire("set the renderer before accepting clients")
+  server.scene.renderer = renderer
+
+proc drawTextures*(server: DisplayServer) {.lameRaises.} =
+  ## Draws the mapped scene into the host's current render target.
+  if server.endpoint.fd < 0 or server.stepping or not server.scene.renderer.enabled:
+    failWire("display renderer is unavailable")
+  server.scene.drawTextures()

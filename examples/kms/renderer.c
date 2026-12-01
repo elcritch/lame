@@ -21,7 +21,7 @@ enum { max_planes = 4 };
 struct lame_image {
   GLuint texture;
   int channels;
-  bool inverted;
+  bool inverted, holds_renderer;
 };
 
 struct lame_renderer {
@@ -35,6 +35,7 @@ struct lame_renderer {
   GLuint read_fbo;
   struct lame_image *cursor;
   int width, height;
+  unsigned references;
 };
 
 struct lame_gpu_target {
@@ -157,25 +158,40 @@ static struct lame_image *allocate_image(const uint32_t *pixels, int32_t width, 
   return image;
 }
 
+static void host_channels(struct lame_image *image) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  image->channels = 1;
+#else
+  image->channels = 2;
+#endif
+}
+
+static struct lame_image *retain_image(struct lame_renderer *renderer, struct lame_image *image) {
+  if (image) {
+    image->holds_renderer = true;
+    renderer->references++;
+  }
+  return image;
+}
+
 struct lame_image *lame_renderer_upload(struct lame_renderer *renderer, const uint32_t *pixels,
                                         int32_t width, int32_t height) {
   if (!make_current(renderer))
     return NULL;
   struct lame_image *image = allocate_image(pixels, width, height);
   if (image)
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    image->channels = 1;
-#else
-    image->channels = 2;
-#endif
-  return image;
+    host_channels(image);
+  return retain_image(renderer, image);
 }
 
 void lame_renderer_delete(struct lame_renderer *renderer, struct lame_image *image) {
   if (image) {
+    bool release = image->holds_renderer;
     if (make_current(renderer))
       glDeleteTextures(1, &image->texture);
     free(image);
+    if (release)
+      lame_renderer_destroy(renderer);
   }
 }
 
@@ -199,6 +215,7 @@ struct lame_renderer *lame_renderer_create(int card) {
     return NULL;
   }
   renderer->fd = fd;
+  renderer->references = 1;
   renderer->gbm = gbm_create_device(fd);
   if (!renderer->gbm)
     goto failed;
@@ -237,9 +254,10 @@ struct lame_renderer *lame_renderer_create(int card) {
     for (int x = 0; x < width; x++)
       cursor[y * 8 + x] = x == 0 || x == width - 1 || y == 15 ? 0xff202020 : 0xffffffff;
   }
-  renderer->cursor = lame_renderer_upload(renderer, cursor, 8, 16);
+  renderer->cursor = allocate_image(cursor, 8, 16);
   if (!renderer->cursor)
     goto failed;
+  host_channels(renderer->cursor);
   fprintf(stderr, "KMS GLES renderer %s\n", glGetString(GL_RENDERER));
   return renderer;
 
@@ -251,7 +269,7 @@ failed:
 }
 
 void lame_renderer_destroy(struct lame_renderer *renderer) {
-  if (!renderer)
+  if (!renderer || --renderer->references != 0)
     return;
   if (renderer->context != EGL_NO_CONTEXT && make_current(renderer)) {
     lame_renderer_delete(renderer, renderer->cursor);

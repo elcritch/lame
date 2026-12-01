@@ -1,0 +1,85 @@
+## Backend operations for compositor-owned textures.
+
+when defined(nimony):
+  {.feature: "lenientnils".}
+
+import ../shm
+when not defined(nimony):
+  import ./errors
+include ./errorpragmas
+
+type
+  UploadImage* = proc(
+    context: pointer, pixels: ptr uint32, width, height: int32
+  ): pointer {.nimcall, raises: [].}
+  DeleteImage* = proc(context, image: pointer) {.nimcall, raises: [].}
+  ReadImage* = proc(
+    context, image: pointer, pixels: ptr uint32, width, height: int32
+  ): cint {.nimcall, raises: [].}
+  DrawImage* = proc(
+    context, image: pointer, x, y: int64, width, height, scale, transform: int32
+  ) {.nimcall, raises: [].}
+
+  Renderer* = object
+    context*: pointer
+    upload*: UploadImage
+    delete*: DeleteImage
+    read*: ReadImage
+    draw*: DrawImage
+
+  ImageState = object
+    context, image: pointer
+    delete: DeleteImage
+    width, height: int32
+
+  RenderImage* = ref ImageState
+
+proc `=destroy`(state: ImageState) =
+  if state.image != nil:
+    state.delete(state.context, state.image)
+
+proc `=wasMoved`(state: var ImageState) =
+  state.image = nil
+
+proc `=copy`(dest: var ImageState, src: ImageState) {.error.}
+proc `=dup`(src: ImageState): ImageState {.error.}
+
+func enabled*(renderer: Renderer): bool =
+  renderer.context != nil
+
+proc ownImage(renderer: Renderer, image: pointer, width, height: int32): RenderImage =
+  if image == nil:
+    return nil
+  RenderImage(
+    context: renderer.context,
+    image: image,
+    delete: renderer.delete,
+    width: width,
+    height: height,
+  )
+
+proc uploadFrame*(renderer: Renderer, frame: ShmFrame): RenderImage =
+  let width = int32(frame.width)
+  let height = int32(frame.height)
+  let image = renderer.upload(renderer.context, addr frame.pixels[0], width, height)
+  renderer.ownImage(image, width, height)
+
+func dimensions*(image: RenderImage): tuple[width, height: int] =
+  (int(image.width), int(image.height))
+
+proc drawImage*(
+    renderer: Renderer,
+    image: RenderImage,
+    x, y: int64,
+    width, height, scale, transform: int32,
+) =
+  renderer.draw(renderer.context, image.image, x, y, width, height, scale, transform)
+
+proc readFrame*(renderer: Renderer, image: RenderImage): ShmFrame {.lameRaises.} =
+  let (width, height) = image.dimensions()
+  var pixels = newSeq[uint32](width * height)
+  if renderer.read(
+    renderer.context, image.image, addr pixels[0], image.width, image.height
+  ) < 0:
+    failWire("unable to copy the GPU surface")
+  ShmFrame(width: width, height: height, pixels: move(pixels))

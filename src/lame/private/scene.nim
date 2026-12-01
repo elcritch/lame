@@ -6,7 +6,7 @@ when defined(nimony):
 
 import ../shm
 import ../wire
-import ./xdgshell
+import ./[rendering, xdgshell]
 include ./errorpragmas
 
 type
@@ -26,6 +26,7 @@ type
     toplevel, subsurfaceRoot, transientFor: Layer
     x*, y*: int64
     frame: ShmFrame
+    image: RenderImage
     scale*: int32 = 1
     transform*: int32
     identity*: SurfaceIdentity
@@ -43,6 +44,7 @@ type
     revision*: uint64
     refreshMilliHz*: int32 = 60_000
     manageWindows*: bool
+    renderer*: Renderer
     nextWindow: int
     bytes: int
     layers, dragLayers: seq[Layer]
@@ -75,23 +77,36 @@ func surfaceDimensions*(layer: Layer): tuple[width, height: int] =
   else:
     (width div scale, height div scale)
 
+func frameBytes(width, height: int): int =
+  width * height * sizeof(uint32)
+
+func frameBytes(frame: ShmFrame): int =
+  frameBytes(frame.width, frame.height)
+
 proc storeFrame*(scene: Scene, current: var Layer, frame: sink ShmFrame): bool =
   let previousBytes =
     if current == nil:
       0
     else:
-      current.frame.pixels.len * sizeof(uint32)
-  let frameBytes = frame.pixels.len * sizeof(uint32)
+      current.frame.frameBytes()
+  let bytes = frame.frameBytes()
   let retainedBytes = scene.bytes - previousBytes
-  if frameBytes > maxSceneBytes - retainedBytes:
+  if bytes > maxSceneBytes - retainedBytes:
     return false
 
+  var image: RenderImage = nil
+  if scene.renderer.enabled:
+    image = scene.renderer.uploadFrame(frame)
+    if image == nil:
+      return false
+    frame.pixels = @[]
   if current == nil:
     current = Layer()
   elif current.visible():
     scene.markChanged()
   current.frame = frame
-  scene.bytes = retainedBytes + frameBytes
+  current.image = image
+  scene.bytes = retainedBytes + bytes
   true
 
 proc addChildLayer(layers: var seq[Layer], layer: Layer) =
@@ -287,8 +302,9 @@ proc remove*(scene: Scene, layer: var Layer) =
         if scene.layers[i].transientFor == layer:
           scene.layers[i].transientFor = layer.transientFor
     scene.hide(layer)
-    scene.bytes -= layer.frame.pixels.len * sizeof(uint32)
+    scene.bytes -= layer.frame.frameBytes()
     layer.frame = ShmFrame()
+    layer.image = nil
     layer = nil
 
 func accepts(region: InputRegion, x, y: int64): bool =
@@ -348,7 +364,7 @@ func over(source, destination: uint32): uint32 {.inline.} =
     let value = foreground + (background * inverse + 127) div 255
     result = result or (min(value, 255'u32) shl shift)
 
-proc draw(destination: var ShmFrame, layer: Layer) =
+proc draw(destination: var ShmFrame, layer: Layer, frame: ShmFrame) =
   let (width, height) = layer.surfaceDimensions()
   let left = max(0'i64, layer.x)
   let top = max(0'i64, layer.y)
@@ -359,8 +375,8 @@ proc draw(destination: var ShmFrame, layer: Layer) =
 
   # Apply the client's transform to look up the buffer pixel for each screen
   # position. Keeping the original snapshot also allows transform-only commits.
-  let stride = layer.frame.width
-  let lastRow = (layer.frame.height - 1) * stride
+  let stride = frame.width
+  let lastRow = (frame.height - 1) * stride
   let (start, columnStep, rowStep) =
     case layer.transform
     of 1:
@@ -387,7 +403,7 @@ proc draw(destination: var ShmFrame, layer: Layer) =
     var inputIndex = start + startColumn + int(int64(y) - layer.y) * dy
     for x in int(left) ..< int(right):
       destination.pixels[outputIndex] =
-        over(layer.frame.pixels[inputIndex], destination.pixels[outputIndex])
+        over(frame.pixels[inputIndex], destination.pixels[outputIndex])
       inc outputIndex
       inputIndex += dx
 
@@ -401,7 +417,31 @@ proc compose*(scene: Scene): ShmFrame {.lameRaises.} =
     for i in 0 ..< result.pixels.len:
       result.pixels[i] = 0xff00_0000'u32
   for i in first ..< scene.layers.len:
-    if scene.layers[i].visible():
-      result.draw(scene.layers[i])
+    let layer = scene.layers[i]
+    if layer.visible():
+      if layer.image == nil:
+        result.draw(layer, layer.frame)
+      else:
+        result.draw(layer, scene.renderer.readFrame(layer.image))
   for i in 0 ..< scene.dragLayers.len:
-    result.draw(scene.dragLayers[i])
+    let layer = scene.dragLayers[i]
+    if layer.image == nil:
+      result.draw(layer, layer.frame)
+    else:
+      result.draw(layer, scene.renderer.readFrame(layer.image))
+
+proc drawTexture(renderer: Renderer, layer: Layer) =
+  if layer.image != nil:
+    let (width, height) = layer.surfaceDimensions()
+    renderer.drawImage(
+      layer.image, layer.x, layer.y, int32(width), int32(height), layer.scale, layer.transform
+    )
+
+proc drawTextures*(scene: Scene) =
+  let (first, _) = scene.compositionStart()
+  for i in first ..< scene.layers.len:
+    let layer = scene.layers[i]
+    if layer.visible():
+      scene.renderer.drawTexture(layer)
+  for i in 0 ..< scene.dragLayers.len:
+    scene.renderer.drawTexture(scene.dragLayers[i])
