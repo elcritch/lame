@@ -21,6 +21,7 @@ Lame builds its server bindings from these unmodified protocol descriptions. Eac
 | `relative-pointer-unstable-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/unstable/relative-pointer/relative-pointer-unstable-v1.xml) | `ab4930dd3084f732b6fdd12ee6dbd0a112a758ed8a57b170366391dbeb1a22ff` |
 | `alpha-modifier-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/staging/alpha-modifier/alpha-modifier-v1.xml) | `f0b4a43b9e48783fafdb46319fa72b34a41afd932f8613d7cadaf7203f2ffa35` |
 | `cursor-shape-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/staging/cursor-shape/cursor-shape-v1.xml) | `bb57d91e53a79dadab7c612dab87c233393cee73673feefa7442cfbfdd9aed2f` |
+| `ext-idle-notify-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/staging/ext-idle-notify/ext-idle-notify-v1.xml) | `e56a9c22684e6b46655f7221b798328e304c1efc8f63f01241a1cf8c070f4c30` |
 
 Run `nim r --outdir:build tools/waylandscan.nim` from the repository root to regenerate the checked-in Nim source. Add `--check` after the scanner filename to compare it with a fresh generation. The scanner uses the Nim standard library and runs offline.
 

@@ -1149,6 +1149,30 @@ const interfaces* = [
     ],
     events: @[
     ]),
+  InterfaceInfo(name: "ext_idle_notifier_v1", version: 2,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_idle_notification", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "ext_idle_notification_v1"),
+        ArgumentInfo(name: "timeout", kind: akUint),
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "wl_seat"),
+      ]),
+      MessageInfo(name: "get_input_idle_notification", opcode: 2, since: 2, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "ext_idle_notification_v1"),
+        ArgumentInfo(name: "timeout", kind: akUint),
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "wl_seat"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "ext_idle_notification_v1", version: 2,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "idled", opcode: 0, since: 1),
+      MessageInfo(name: "resumed", opcode: 1, since: 1),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1213,6 +1237,8 @@ func interfaceIndex(name: string): int =
   of "wp_alpha_modifier_surface_v1": 57
   of "wp_cursor_shape_manager_v1": 58
   of "wp_cursor_shape_device_v1": 59
+  of "ext_idle_notifier_v1": 60
+  of "ext_idle_notification_v1": 61
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -3805,3 +3831,55 @@ proc decodeWpCursorShapeDeviceV1SetShape*(bytes: openArray[byte], fds: openArray
   result.serial = readUint(bytes, pos)
   result.shape = readUint(bytes, pos)
   finishRequest(bytes, pos)
+
+type ExtIdleNotifierV1DestroyRequest* = object
+
+proc decodeExtIdleNotifierV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtIdleNotifierV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ExtIdleNotifierV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtIdleNotifierV1GetIdleNotificationRequest* = object
+  id*: uint32
+  timeout*: uint32
+  seat*: uint32
+
+proc decodeExtIdleNotifierV1GetIdleNotification*(bytes: openArray[byte], fds: openArray[cint] = []): ExtIdleNotifierV1GetIdleNotificationRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ExtIdleNotifierV1GetIdleNotificationRequest()
+  result.id = readObjectId(bytes, pos)
+  result.timeout = readUint(bytes, pos)
+  result.seat = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtIdleNotifierV1GetInputIdleNotificationRequest* = object
+  id*: uint32
+  timeout*: uint32
+  seat*: uint32
+
+proc decodeExtIdleNotifierV1GetInputIdleNotification*(bytes: openArray[byte], fds: openArray[cint] = []): ExtIdleNotifierV1GetInputIdleNotificationRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = ExtIdleNotifierV1GetInputIdleNotificationRequest()
+  result.id = readObjectId(bytes, pos)
+  result.timeout = readUint(bytes, pos)
+  result.seat = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtIdleNotificationV1DestroyRequest* = object
+
+proc decodeExtIdleNotificationV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtIdleNotificationV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ExtIdleNotificationV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeExtIdleNotificationV1Idled*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeExtIdleNotificationV1Resumed*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.finishMessage()
