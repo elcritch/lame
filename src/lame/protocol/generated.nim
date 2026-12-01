@@ -1219,6 +1219,45 @@ const interfaces* = [
       MessageInfo(name: "confined", opcode: 0, since: 1),
       MessageInfo(name: "unconfined", opcode: 1, since: 1),
     ]),
+  InterfaceInfo(name: "zxdg_exporter_v2", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "export_toplevel", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zxdg_exported_v2"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zxdg_importer_v2", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "import_toplevel", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zxdg_imported_v2"),
+        ArgumentInfo(name: "handle", kind: akString),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zxdg_exported_v2", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "handle", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "handle", kind: akString),
+      ]),
+    ]),
+  InterfaceInfo(name: "zxdg_imported_v2", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_parent_of", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "destroyed", opcode: 0, since: 1),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1288,6 +1327,10 @@ func interfaceIndex(name: string): int =
   of "zwp_pointer_constraints_v1": 62
   of "zwp_locked_pointer_v1": 63
   of "zwp_confined_pointer_v1": 64
+  of "zxdg_exporter_v2": 65
+  of "zxdg_importer_v2": 66
+  of "zxdg_exported_v2": 67
+  of "zxdg_imported_v2": 68
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -4039,4 +4082,77 @@ proc encodeZwpConfinedPointerV1Unconfined*(
   objectId: uint32
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+type ZxdgExporterV2DestroyRequest* = object
+
+proc decodeZxdgExporterV2Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgExporterV2DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZxdgExporterV2DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZxdgExporterV2ExportToplevelRequest* = object
+  id*: uint32
+  surface*: uint32
+
+proc decodeZxdgExporterV2ExportToplevel*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgExporterV2ExportToplevelRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZxdgExporterV2ExportToplevelRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZxdgImporterV2DestroyRequest* = object
+
+proc decodeZxdgImporterV2Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgImporterV2DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZxdgImporterV2DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZxdgImporterV2ImportToplevelRequest* = object
+  id*: uint32
+  handle*: string
+
+proc decodeZxdgImporterV2ImportToplevel*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgImporterV2ImportToplevelRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZxdgImporterV2ImportToplevelRequest()
+  result.id = readObjectId(bytes, pos)
+  result.handle = readString(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZxdgExportedV2DestroyRequest* = object
+
+proc decodeZxdgExportedV2Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgExportedV2DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZxdgExportedV2DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZxdgExportedV2Handle*(
+  objectId: uint32,
+  handle: string
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addString(handle)
+  result.finishMessage()
+
+type ZxdgImportedV2DestroyRequest* = object
+
+proc decodeZxdgImportedV2Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgImportedV2DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZxdgImportedV2DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZxdgImportedV2SetParentOfRequest* = object
+  surface*: uint32
+
+proc decodeZxdgImportedV2SetParentOf*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgImportedV2SetParentOfRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZxdgImportedV2SetParentOfRequest()
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+proc encodeZxdgImportedV2Destroyed*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
   result.finishMessage()

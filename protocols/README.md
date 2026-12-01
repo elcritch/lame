@@ -23,6 +23,7 @@ Lame builds its server bindings from these unmodified protocol descriptions. Eac
 | `cursor-shape-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/staging/cursor-shape/cursor-shape-v1.xml) | `bb57d91e53a79dadab7c612dab87c233393cee73673feefa7442cfbfdd9aed2f` |
 | `ext-idle-notify-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/staging/ext-idle-notify/ext-idle-notify-v1.xml) | `e56a9c22684e6b46655f7221b798328e304c1efc8f63f01241a1cf8c070f4c30` |
 | `pointer-constraints-unstable-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml) | `f980fac900ba1dcfbbe97f588fc17b893926bd2b57624563653a1bfe4d035948` |
+| `xdg-foreign-unstable-v2.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml) | `625d83fbb068f48e69e739eafde507f10cdfe7480146f3ac10af9a2ddf551c80` |
 
 Run `nim r --outdir:build tools/waylandscan.nim` from the repository root to regenerate the checked-in Nim source. Add `--check` after the scanner filename to compare it with a fresh generation. The scanner uses the Nim standard library and runs offline.
 
