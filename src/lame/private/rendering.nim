@@ -26,6 +26,7 @@ type
     x, y: int64,
     width, height, scale, transform: int32,
     source: TextureRegion,
+    opacity: uint32,
   ) {.nimcall, raises: [].}
 
   DmaBufPlane* = object
@@ -112,9 +113,11 @@ proc drawImage*(
     x, y: int64,
     width, height, scale, transform: int32,
     source: TextureRegion,
+    opacity: uint32,
 ) =
   renderer.draw(
-    renderer.context, image.image, x, y, width, height, scale, transform, source
+    renderer.context, image.image, x, y, width, height, scale, transform, source,
+    opacity,
   )
 
 proc readFrame*(renderer: Renderer, image: RenderImage): ShmFrame {.lameRaises.} =

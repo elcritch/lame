@@ -37,6 +37,7 @@ type
     scale*: int32 = 1
     transform*: int32
     viewport*: BufferViewport
+    opacity*: uint32 = high(uint32)
     identity*: SurfaceIdentity
     presentationFeedback*: seq[uint32]
     originX*, originY*: int64
@@ -500,6 +501,17 @@ func over(source, destination: uint32): uint32 {.inline.} =
     let value = foreground + (background * inverse + 127) div 255
     result = result or (min(value, 255'u32) shl shift)
 
+func applyOpacity(pixel, opacity: uint32): uint32 {.inline.} =
+  if opacity == high(uint32):
+    return pixel
+  const full = uint64(high(uint32))
+  result = 0
+  # The snapshot already has premultiplied colors, so all four channels scale together.
+  for shift in [0, 8, 16, 24]:
+    let channel = uint64((pixel shr shift) and 255)
+    let scaled = (channel * uint64(opacity) + full div 2) div full
+    result = result or (uint32(scaled) shl shift)
+
 proc draw(destination: var ShmFrame, layer: Layer, frame: ShmFrame) =
   let (width, height) = layer.surfaceDimensions()
   let left = max(0'i64, layer.x)
@@ -552,8 +564,10 @@ proc draw(destination: var ShmFrame, layer: Layer, frame: ShmFrame) =
       var xSample = xFirst
       for x in int(left) ..< int(right):
         let inputIndex = inputRow + int(xSample div xDivisor) * columnStep
-        destination.pixels[outputIndex] =
-          over(frame.pixels[inputIndex], destination.pixels[outputIndex])
+        destination.pixels[outputIndex] = over(
+          applyOpacity(frame.pixels[inputIndex], layer.opacity),
+          destination.pixels[outputIndex],
+        )
         inc outputIndex
         xSample += 2 * source.width
       ySample += 2 * source.height
@@ -566,8 +580,10 @@ proc draw(destination: var ShmFrame, layer: Layer, frame: ShmFrame) =
     var outputIndex = y * destination.width + int(left)
     var inputIndex = start + startColumn + int(int64(y) - layer.y) * dy
     for x in int(left) ..< int(right):
-      destination.pixels[outputIndex] =
-        over(frame.pixels[inputIndex], destination.pixels[outputIndex])
+      destination.pixels[outputIndex] = over(
+        applyOpacity(frame.pixels[inputIndex], layer.opacity),
+        destination.pixels[outputIndex],
+      )
       inc outputIndex
       inputIndex += dx
 
@@ -582,20 +598,21 @@ proc compose*(scene: Scene): ShmFrame {.lameRaises.} =
       result.pixels[i] = 0xff00_0000'u32
   for i in first ..< scene.layers.len:
     let layer = scene.layers[i]
-    if layer.visible():
+    if layer.visible() and layer.opacity != 0:
       if layer.image == nil:
         result.draw(layer, layer.frame)
       else:
         result.draw(layer, scene.renderer.readFrame(layer.image))
   for i in 0 ..< scene.dragLayers.len:
     let layer = scene.dragLayers[i]
-    if layer.image == nil:
-      result.draw(layer, layer.frame)
-    else:
-      result.draw(layer, scene.renderer.readFrame(layer.image))
+    if layer.opacity != 0:
+      if layer.image == nil:
+        result.draw(layer, layer.frame)
+      else:
+        result.draw(layer, scene.renderer.readFrame(layer.image))
 
 proc drawTexture(renderer: Renderer, layer: Layer) =
-  if layer.image != nil:
+  if layer.image != nil and layer.opacity != 0:
     let (width, height) = layer.surfaceDimensions()
     var source = TextureRegion()
     if layer.viewport.width > 0 or layer.viewport.source.width > 0:
@@ -620,6 +637,7 @@ proc drawTexture(renderer: Renderer, layer: Layer) =
       layer.scale,
       layer.transform,
       source,
+      layer.opacity,
     )
 
 proc drawTextures*(scene: Scene) =

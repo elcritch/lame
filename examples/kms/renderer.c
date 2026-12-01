@@ -40,7 +40,7 @@ struct lame_renderer {
   EGLContext context;
   PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target;
   GLuint program;
-  GLint channels;
+  GLint channels, opacity;
   GLuint read_fbo;
   struct lame_image *cursor;
   int width, height;
@@ -71,13 +71,14 @@ static const char fragment_shader[] =
   "precision highp float;\n"
   "uniform sampler2D image;\n"
   "uniform int channels;\n"
+  "uniform float opacity;\n"
   "varying vec2 texcoord;\n"
   "void main() {\n"
   "  vec4 color = texture2D(image, texcoord);\n"
   "  if (channels == 1) color = color.bgra;\n"
   "  if (channels == 2) color = color.gbar;\n"
   "  if (channels == 3) color.a = 1.0;\n"
-  "  gl_FragColor = color;\n"
+  "  gl_FragColor = color * opacity;\n"
   "}\n";
 
 static bool has_extension(const char *list, const char *name) {
@@ -368,6 +369,7 @@ struct lame_renderer *lame_renderer_create(int card) {
   glUseProgram(renderer->program);
   glUniform1i(glGetUniformLocation(renderer->program, "image"), 0);
   renderer->channels = glGetUniformLocation(renderer->program, "channels");
+  renderer->opacity = glGetUniformLocation(renderer->program, "opacity");
   glEnableVertexAttribArray(0);
   glEnableVertexAttribArray(1);
   glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -668,15 +670,23 @@ static void transform_uv(int32_t transform, double x, double y, double *u, doubl
   }
 }
 
-static void draw_region(struct lame_renderer *renderer, const struct lame_image *image,
-                        int64_t x, int64_t y, int32_t width, int32_t height,
-                        int32_t transform, double adjust,
-                        double source_x, double source_y, double source_width, double source_height) {
-  if (width <= 0 || height <= 0)
+void lame_renderer_draw_surface(struct lame_renderer *renderer, const struct lame_image *image,
+                                int64_t x, int64_t y, int32_t width, int32_t height,
+                                int32_t scale, int32_t transform, uint32_t opacity,
+                                double source_x, double source_y,
+                                double source_width, double source_height) {
+  if (width <= 0 || height <= 0 || opacity == 0)
     return;
   int64_t right = x + width, bottom = y + height;
   if (right <= 0 || bottom <= 0 || x >= renderer->width || y >= renderer->height)
     return;
+  double adjust = 0;
+  if (source_width <= 0) {
+    // Match the CPU renderer's first source pixel in each scale-by-scale block.
+    adjust = 0.5 / scale - 0.5;
+    source_x = source_y = 0;
+    source_width = source_height = 1;
+  }
   double left = x < 0 ? 0 : x, top = y < 0 ? 0 : y;
   double clip_right = right > renderer->width ? renderer->width : right;
   double clip_bottom = bottom > renderer->height ? renderer->height : bottom;
@@ -695,6 +705,7 @@ static void draw_region(struct lame_renderer *renderer, const struct lame_image 
     vertices[i][3] = image->inverted ? 1 - v : v;
   }
   glUniform1i(renderer->channels, image->channels);
+  glUniform1f(renderer->opacity, (GLfloat)((double)opacity / UINT32_MAX));
   glBindTexture(GL_TEXTURE_2D, image->texture);
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(vertices[0]), &vertices[0][0]);
   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(vertices[0]), &vertices[0][2]);
@@ -704,17 +715,8 @@ static void draw_region(struct lame_renderer *renderer, const struct lame_image 
 void lame_renderer_draw(struct lame_renderer *renderer, const struct lame_image *image,
                         int64_t x, int64_t y, int32_t width, int32_t height,
                         int32_t scale, int32_t transform) {
-  // Match the CPU renderer's first source pixel in each scale-by-scale block.
-  double adjust = 0.5 / scale - 0.5;
-  draw_region(renderer, image, x, y, width, height, transform, adjust, 0, 0, 1, 1);
-}
-
-void lame_renderer_draw_viewport(struct lame_renderer *renderer, const struct lame_image *image,
-                                int64_t x, int64_t y, int32_t width, int32_t height,
-                                int32_t transform, double source_x, double source_y,
-                                double source_width, double source_height) {
-  draw_region(renderer, image, x, y, width, height, transform, 0,
-              source_x, source_y, source_width, source_height);
+  lame_renderer_draw_surface(renderer, image, x, y, width, height, scale, transform,
+                             UINT32_MAX, 0, 0, 0, 0);
 }
 
 int lame_gpu_target_end(struct lame_gpu_target *target, int cursor_x, int cursor_y) {

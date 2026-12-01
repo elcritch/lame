@@ -79,6 +79,8 @@ type
     presentationFeedback = "wp_presentation_feedback"
     idleInhibitManager = "zwp_idle_inhibit_manager_v1"
     idleInhibitor = "zwp_idle_inhibitor_v1"
+    alphaModifier = "wp_alpha_modifier_v1"
+    alphaModifierSurface = "wp_alpha_modifier_surface_v1"
 
   SurfaceRole = enum
     noRole
@@ -97,6 +99,7 @@ type
     inputRegion: InputRegion
     x, y, scale, transform: int32
     viewportState: BufferViewport
+    opacity: uint32
     dx, dy: int64
     frames, feedback: seq[uint32]
 
@@ -147,7 +150,7 @@ type
       pendingInputRegion, activeInputRegion: InputRegion
       inputRegionChanged: bool
       pendingScale, pendingTransform: int32
-      viewportId, fractionalScaleId: uint32
+      viewportId, fractionalScaleId, alphaModifierId, pendingOpacity: uint32
       pendingViewport: BufferViewport
       subsurfaceId, parentId: uint32
       synchronized, cachedCommit: bool
@@ -156,7 +159,7 @@ type
       childX, childY, pendingChildX, pendingChildY: int32
     of subsurface:
       subsurfaceCore: Resource
-    of viewport, fractionalScale:
+    of viewport, fractionalScale, alphaModifierSurface:
       extensionCore: Resource
     of xdgWmBase:
       shellSurfaces: int
@@ -232,7 +235,7 @@ const
     dmaBufGlobal, activationGlobal, singlePixelManager, xdgDecorationManager,
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
     shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
-    relativePointerManager,
+    relativePointerManager, alphaModifier,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -255,6 +258,8 @@ const
   ViewportOutOfBuffer = 2'u32
   ViewportNoSurface = 3'u32
   FractionalScaleExists = 0'u32
+  AlphaModifierExists = 0'u32
+  AlphaModifierNoSurface = 0'u32
   OutputScale = 1'i32
   FractionalScaleUnit = 120'u32
   DataDeviceRole = 0'u32
@@ -754,6 +759,7 @@ proc takePending(core: Resource): SurfaceState =
     scale: core.pendingScale,
     transform: core.pendingTransform,
     viewportState: core.pendingViewport,
+    opacity: core.pendingOpacity,
     inputRegionChanged: core.inputRegionChanged,
     inputRegion: core.pendingInputRegion,
     frames: move(core.pendingFrames),
@@ -794,6 +800,7 @@ proc cacheSurface(c: Client, core: Resource) {.lameRaises.} =
   core.cachedState.scale = pending.scale
   core.cachedState.transform = pending.transform
   core.cachedState.viewportState = pending.viewportState
+  core.cachedState.opacity = pending.opacity
   for i in 0 ..< pending.frames.len:
     core.cachedState.frames.add(pending.frames[i])
   core.cachedCommit = true
@@ -858,12 +865,13 @@ proc applySurfaceState(
   if core.layer != nil:
     if core.layer.visible() and (
       core.layer.scale != state.scale or core.layer.transform != state.transform or
-      core.layer.viewport != state.viewportState
+      core.layer.viewport != state.viewportState or core.layer.opacity != state.opacity
     ):
       c.scene.markChanged()
     core.layer.scale = state.scale
     core.layer.transform = state.transform
     core.layer.viewport = state.viewportState
+    core.layer.opacity = state.opacity
     let (width, height) = core.layer.surfaceDimensions()
     core.content.width = width
     core.content.height = height
@@ -2869,6 +2877,36 @@ proc handleFractionalScaleManager(
       bound.id, uint32(OutputScale) * FractionalScaleUnit
     )
 
+proc handleAlphaModifier(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeWpAlphaModifierV1Destroy)
+    c.retire(resource.id)
+  else:
+    let req = packet.decode(decodeWpAlphaModifierV1GetSurface)
+    let core = c.nullable(req.surface, surface)
+    if core.alphaModifierId != 0:
+      fail(resource.id, AlphaModifierExists, "surface already has an alpha modifier")
+    let modifier = c.register(req.id, alphaModifierSurface)
+    modifier.extensionCore = core
+    core.alphaModifierId = modifier.id
+
+proc handleAlphaModifierSurface(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let core = resource.extensionCore
+  if core == nil:
+    fail(resource.id, AlphaModifierNoSurface, "alpha modifier surface was destroyed")
+  if name == "destroy":
+    discard packet.decode(decodeWpAlphaModifierSurfaceV1Destroy)
+    core.pendingOpacity = high(uint32)
+    core.alphaModifierId = 0
+    c.retire(resource.id)
+  else:
+    core.pendingOpacity =
+      packet.decode(decodeWpAlphaModifierSurfaceV1SetMultiplier).factor
+
 proc handleSurface(
     c: Client,
     resource: Resource,
@@ -2959,6 +2997,8 @@ proc handleSurface(
       c.objects.getOrDefault(resource.fractionalScaleId).extensionCore = nil
     c.discardFeedback(resource.pendingFeedback)
     c.discardFeedback(resource.cachedState.feedback)
+    if resource.alphaModifierId != 0:
+      c.objects.getOrDefault(resource.alphaModifierId).extensionCore = nil
     if resource.identity != nil:
       resource.identity.alive = false
     c.retire(resource.id)
@@ -3252,6 +3292,7 @@ proc dispatch(
       let id = packet.decode(decodeWlCompositorCreateSurface).id
       let core = c.register(id, surface, resource.version)
       core.pendingScale = 1
+      core.pendingOpacity = high(uint32)
       if core.version >= 6:
         c.send encodeWlSurfacePreferredBufferScale(id, OutputScale)
         c.send encodeWlSurfacePreferredBufferTransform(id, 0)
@@ -3275,6 +3316,10 @@ proc dispatch(
     if core != nil:
       core.fractionalScaleId = 0
     c.retire(resource.id)
+  of alphaModifier:
+    c.handleAlphaModifier(resource, name, packet)
+  of alphaModifierSurface:
+    c.handleAlphaModifierSurface(resource, name, packet)
   of subcompositor:
     c.handleSubcompositor(resource, name, packet)
   of subsurface:

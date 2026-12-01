@@ -34,20 +34,14 @@ proc read(
   width, height: int32,
 ): cint {.importc: "lame_renderer_read".}
 
-proc draw(
+proc drawSurface(
   renderer: ptr NativeRenderer,
   image: ptr NativeImage,
   x, y: int64,
   width, height, scale, transform: int32,
-) {.importc: "lame_renderer_draw".}
-
-proc drawViewport(
-  renderer: ptr NativeRenderer,
-  image: ptr NativeImage,
-  x, y: int64,
-  width, height, transform: int32,
+  opacity: uint32,
   sourceX, sourceY, sourceWidth, sourceHeight: cdouble,
-) {.importc: "lame_renderer_draw_viewport".}
+) {.importc: "lame_renderer_draw_surface".}
 
 proc formatAt(
   renderer: ptr NativeRenderer, index: cint, format: var NativeDmaBufFormat
@@ -99,16 +93,23 @@ proc drawImage(
     x, y: int64,
     width, height, scale, transform: int32,
     source: TextureRegion,
+    opacity: uint32,
 ) =
-  let renderer = cast[ptr NativeRenderer](context)
-  let texture = cast[ptr NativeImage](image)
-  if source.width > 0:
-    drawViewport(
-      renderer, texture, x, y, width, height, transform, source.x, source.y,
-      source.width, source.height,
-    )
-  else:
-    draw(renderer, texture, x, y, width, height, scale, transform)
+  drawSurface(
+    cast[ptr NativeRenderer](context),
+    cast[ptr NativeImage](image),
+    x,
+    y,
+    width,
+    height,
+    scale,
+    transform,
+    opacity,
+    source.x,
+    source.y,
+    source.width,
+    source.height,
+  )
 
 proc importImage(
     context: pointer,
