@@ -10,13 +10,16 @@ Embedders can observe attachments through `newDisplayServer(socketPath, onCommit
 | --- | --- |
 | xdg-shell v6 | Nested popup grabs, repositioning after acknowledgment and commit, and reactive placement as the parent or output changes. |
 | xdg-decoration v1, xdg-dialog v1, and xdg-foreign v2 | Client-side decoration negotiation, modal transient windows, and parenting across client connections. |
+| wlr-layer-shell v5 | Panels, launchers, and wallpapers with anchors, reserved work area, keyboard focus policy, and xdg popups. |
 | xdg-activation v1 | Short-lived, one-use focus transfer tokens authorized by recent seat input. |
 | Primary selection v1 | Selection and middle-click paste on input displays, with its own source and offers. |
 | Keyboard shortcuts inhibition v1 | A focused window can receive Alt+Tab. Alt+Shift+Tab remains available to switch windows. |
 | xdg-output v3 | Logical geometry, output name, and mode updates. |
 | Viewporter, fractional scale, single-pixel buffer, and alpha modifier v1 | Committed crops, scaling, and opacity on CPU and GPU. The current output prefers 1× scale. |
 | Relative pointer v1 and pointer constraints v1 | Accelerated and unaccelerated deltas on standalone and compatible nested hosts. Standalone also supports pointer lock and confinement. |
-| Cursor shape v2 | Standalone loads libXcursor themes. Nested LAME forwards named shapes to hosts that support the protocol. Both draw client cursor surfaces. |
+| Pointer gestures v3 | Swipe, pinch, and hold events from libinput on standalone. Nested LAME forwards the gestures supported by the host. |
+| Cursor shape v2 | Standalone loads the first frame of each libXcursor theme image. Nested LAME forwards named shapes to compatible hosts. Both draw client cursor surfaces. |
+| Text input v3 | Nested LAME forwards field state, cursor geometry, and input method edits while the host grants text input focus. |
 | Presentation time v2 | Completed DRM page-flip timestamps on standalone with a supported presentation clock. |
 | Idle notify v2 and idle inhibition v1 | Input and idle timers with resumptions. Standalone honors visible surface inhibitors, and nested LAME also forwards them to compatible hosts. |
 
@@ -110,6 +113,8 @@ Escape and outside-click dismissal, focus restoration, maximize, and restore
 on the same host. An independent libwayland client verified reposition event
 ordering and the geometry change on acknowledgment and commit. GTK and Qt
 also exchanged exact binary MIME payloads in both drag-and-drop directions.
+Waybar, swaybg, and Fuzzel mapped layer surfaces on FreeBSD, and Fuzzel
+received exclusive keyboard focus to select an item in a nested Sway session.
 
 ## Run on a DRM/KMS output
 
