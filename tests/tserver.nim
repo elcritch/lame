@@ -41,7 +41,8 @@ suite "Wayland display over a Unix socket":
         check iface in globals
       for iface in [
         "xdg_wm_base", "wl_seat", "zwp_linux_dmabuf_v1", "xdg_activation_v1",
-        "zwp_primary_selection_device_manager_v1",
+        "zwp_primary_selection_device_manager_v1", "zwp_idle_inhibit_manager_v1",
+        "wp_presentation", "zwp_keyboard_shortcuts_inhibit_manager_v1",
       ]:
         check iface notin globals
       peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", 3)

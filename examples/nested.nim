@@ -47,6 +47,7 @@ proc run() {.lameRaises.} =
     experimentalXdgShell = true,
     enableInput = true,
     manageWindows = true,
+    enableIdleInhibit = true,
   )
   defer:
     display.close()
@@ -81,6 +82,7 @@ proc run() {.lameRaises.} =
   while volatileLoad(addr stopping) == Sig_atomic(0) and not window.closed:
     window.dispatch(16)
     display.step(0)
+    window.setIdleInhibited(display.idleInhibited())
     if window.canPresent() and window.present(display.compose()):
       let time = (getMonoTime() - start).inMilliseconds and int64(high(uint32))
       display.repaint(uint32(time))

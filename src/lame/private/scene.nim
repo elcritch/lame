@@ -26,6 +26,9 @@ type
     source*: Rect # In 24.8 fixed-point units after buffer transform and scale.
     width*, height*: int32
 
+  IdleInhibition* = ref object
+    count*: int
+
   Layer* = ref object
     toplevel, subsurfaceRoot, transientFor: Layer
     x*, y*: int64
@@ -43,6 +46,7 @@ type
     minimized*: bool
     shortcutsInhibited*: bool
     inputRegion*: InputRegion
+    idleInhibition*: IdleInhibition
     mapped*: bool
     dragIcon: bool
 
@@ -50,7 +54,7 @@ type
     width*, height*: int32
     revision*: uint64
     refreshMilliHz*: int32 = 60_000
-    manageWindows*: bool
+    manageWindows*, enableIdleInhibit*: bool
     presentationEnabled*: bool
     presentationClock*: uint32
     renderer*: Renderer
@@ -422,6 +426,21 @@ iterator presentationLayers*(scene: Scene): Layer =
     let layer = scene.dragLayers[i]
     if layer.presentationFeedback.len > 0 and scene.intersectsOutput(layer):
       yield layer
+
+func inhibitsIdle(scene: Scene, layer: Layer): bool =
+  layer.idleInhibition != nil and layer.idleInhibition.count > 0 and layer.visible() and
+    scene.intersectsOutput(layer)
+
+func idleInhibited*(scene: Scene): bool =
+  if scene.enableIdleInhibit:
+    let (first, _) = scene.compositionStart()
+    for i in first ..< scene.layers.len:
+      if scene.inhibitsIdle(scene.layers[i]):
+        return true
+    for i in 0 ..< scene.dragLayers.len:
+      if scene.inhibitsIdle(scene.dragLayers[i]):
+        return true
+  false
 
 func hitTest*(scene: Scene, x, y: WireFixed): Layer =
   let pixelX = int64(int32(x)) shr 8

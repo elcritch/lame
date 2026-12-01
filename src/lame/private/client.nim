@@ -73,6 +73,8 @@ type
     shortcutInhibitor = "zwp_keyboard_shortcuts_inhibitor_v1"
     presentationManager = "wp_presentation"
     presentationFeedback = "wp_presentation_feedback"
+    idleInhibitManager = "zwp_idle_inhibit_manager_v1"
+    idleInhibitor = "zwp_idle_inhibitor_v1"
 
   SurfaceRole = enum
     noRole
@@ -114,6 +116,8 @@ type
       selectionOffer: Resource
     of xdgOutput:
       outputBase: Resource
+    of idleInhibitor:
+      inhibition: IdleInhibition
     of region:
       inputBounds: InputRegion
       inputBoundsShared: bool
@@ -131,6 +135,7 @@ type
       popupX, popupY: int64
       layer: Layer
       identity: SurfaceIdentity
+      idleInhibition: IdleInhibition
       pendingInputRegion, activeInputRegion: InputRegion
       inputRegionChanged: bool
       pendingScale, pendingTransform: int32
@@ -214,7 +219,7 @@ const
     compositor, shmGlobal, output, xdgWmBase, inputSeat, dataManager, subcompositor,
     dmaBufGlobal, activationGlobal, singlePixelManager, xdgDecorationManager,
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
-    shortcutManager, presentationManager,
+    shortcutManager, presentationManager, idleInhibitManager,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -406,6 +411,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.scene.renderer.dmaBuf.formats.len > 0
   of presentationManager:
     c.scene.presentationEnabled
+  of idleInhibitManager:
+    c.scene.enableIdleInhibit
   else:
     true
 
@@ -801,6 +808,7 @@ proc applySurfaceState(
       if not c.scene.storeFrame(core.layer, frame):
         fail(1, 2, "display surface memory limit reached")
     core.layer.identity = core.identity
+    core.layer.idleInhibition = core.idleInhibition
     if state.resetOffset:
       core.content = Rect()
     core.content.x += state.dx
@@ -3256,6 +3264,26 @@ proc dispatch(
   of xdgOutput:
     discard packet.decode(decodeZxdgOutputV1Destroy)
     c.xdgOutputs.removeDevice(resource.id)
+    c.retire(resource.id)
+  of idleInhibitManager:
+    if name == "create_inhibitor":
+      let req = packet.decode(decodeZwpIdleInhibitManagerV1CreateInhibitor)
+      let core = c.lookup(req.surface)
+      if core.kind != surface:
+        fail(1, 1, "idle inhibitor requires a wl_surface")
+      let inhibitor = c.register(req.id, idleInhibitor)
+      if core.idleInhibition == nil:
+        core.idleInhibition = IdleInhibition()
+        if core.layer != nil:
+          core.layer.idleInhibition = core.idleInhibition
+      inhibitor.inhibition = core.idleInhibition
+      inc inhibitor.inhibition.count
+    else:
+      discard packet.decode(decodeZwpIdleInhibitManagerV1Destroy)
+      c.retire(resource.id)
+  of idleInhibitor:
+    discard packet.decode(decodeZwpIdleInhibitorV1Destroy)
+    dec resource.inhibition.count
     c.retire(resource.id)
   of callback, output, presentationFeedback:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)

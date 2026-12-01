@@ -32,7 +32,9 @@ import ./[input, shm, transport, wire]
 import ./private/[oscompat, posixcompat, shmpixels]
 include ./private/errorpragmas
 
-const Display = 1'u32
+const
+  Display = 1'u32
+  IdleInhibitInterface = "zwp_idle_inhibit_manager_v1"
 
 type
   Buffer = object
@@ -49,6 +51,7 @@ type
     recycled: seq[uint32]
     registry, sync, compositor, shm, wmBase, surface, shell, toplevel, callback: uint32
     seat, seatName, seatVersion, pointerId, keyboardId, capabilities: uint32
+    idleInhibitName, idleInhibitManager, idleInhibitor: uint32
     retiredKeyboards: seq[uint32]
     cursorSurface: uint32
     cursorBuffer: Buffer
@@ -134,6 +137,31 @@ proc bindGlobal(
   msg.addObjectId(id)
   client.peer.send(msg)
   id
+
+proc setIdleInhibited*(client: WaylandWindow, inhibited: bool) {.lameRaises.} =
+  ## Requests upstream idle inhibition while this window is visible.
+  if client.closed:
+    return
+  if inhibited:
+    if client.idleInhibitName != 0 and client.idleInhibitor == 0:
+      if client.idleInhibitManager == 0:
+        client.idleInhibitManager =
+          client.bindGlobal(client.idleInhibitName, IdleInhibitInterface)
+      let id = client.allocateId()
+      client.peer.request(client.idleInhibitManager, 1, [id, client.surface])
+      client.idleInhibitor = id
+  elif client.idleInhibitor != 0:
+    client.peer.request(client.idleInhibitor, 0)
+    client.idleInhibitor = 0
+
+proc releaseIdleInhibit(client: WaylandWindow) {.lameRaises.} =
+  if client.idleInhibitor != 0:
+    client.peer.request(client.idleInhibitor, 0)
+    client.idleInhibitor = 0
+  if client.idleInhibitManager != 0:
+    client.peer.request(client.idleInhibitManager, 0)
+    client.idleInhibitManager = 0
+  client.idleInhibitName = 0
 
 proc showCursor(client: WaylandWindow, serial: uint32) {.lameRaises.}
 
@@ -315,15 +343,21 @@ proc handleEvent(client: WaylandWindow, packet: IncomingMessage) {.lameRaises.} 
           client.seatName = global
           client.seatVersion = min(version, 5'u32)
           client.seat = client.bindGlobal(global, name, client.seatVersion)
+      of IdleInhibitInterface:
+        if client.idleInhibitName == 0:
+          client.idleInhibitName = global
       else:
         discard
   elif sender == client.registry and opcode == 1:
-    if bytes.readUint(pos) == client.seatName:
+    let global = bytes.readUint(pos)
+    if global == client.seatName:
       client.updateDevices(0)
       if client.seatVersion >= 5:
         client.peer.request(client.seat, 3)
       client.seat = 0
       client.seatName = 0
+    elif global == client.idleInhibitName:
+      client.releaseIdleInhibit()
   elif sender == client.seat and opcode == 0:
     client.updateDevices(bytes.readUint(pos))
   elif sender == client.pointerId:
@@ -634,6 +668,7 @@ proc close*(client: WaylandWindow) =
     client.closed = true
   if client.peer.socketFd >= 0:
     try:
+      client.releaseIdleInhibit()
       client.peer.request(client.toplevel, 0)
       client.peer.request(client.shell, 0)
       client.peer.request(client.surface, 0)

@@ -37,6 +37,7 @@ proc newDisplayServer*(
     experimentalXdgShell = false,
     enableInput = false,
     manageWindows = false,
+    enableIdleInhibit = false,
 ): DisplayServer {.lameRaises.} =
   ## Listens at an absolute socket path in an existing private runtime directory.
   ## `onCommit` runs inside `step` and observes copied attachments, including
@@ -47,12 +48,18 @@ proc newDisplayServer*(
   ## so applications can map surfaces that receive focus.
   ## `manageWindows` cascades new toplevels and enables click-to-raise and
   ## pointer-driven move and resize when a seat is available.
+  ## Enable `enableIdleInhibit` when the host uses `idleInhibited` to suspend
+  ## its idle policy for visible client surfaces.
   if int64(width) > high(int32) or int64(height) > high(int32):
     failWire("output dimensions exceed the Wayland integer range")
   let server = DisplayServer(
     endpoint: openDisplaySocket(socketPath),
-    scene:
-      Scene(width: int32(width), height: int32(height), manageWindows: manageWindows),
+    scene: Scene(
+      width: int32(width),
+      height: int32(height),
+      manageWindows: manageWindows,
+      enableIdleInhibit: enableIdleInhibit,
+    ),
     onCommit: onCommit,
     experimentalXdgShell: experimentalXdgShell,
   )
@@ -63,6 +70,10 @@ proc newDisplayServer*(
 proc clientCount*(server: DisplayServer): int =
   ## The number of connected clients.
   server.clients.len
+
+func idleInhibited*(server: DisplayServer): bool =
+  ## Whether a visible client surface is requesting that the output remain usable.
+  server.scene.idleInhibited()
 
 proc close*(server: DisplayServer) =
   ## Disconnects clients and removes the listening socket. Safe to call again.

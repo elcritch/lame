@@ -31,6 +31,7 @@ const
   primaryManagerId = 17'u32
   primaryDeviceId = 18'u32
   primarySourceId = 19'u32
+  idleManagerId = 14'u32
 
 template withSeatOutput(
     display, path, width, height, manage, body: untyped
@@ -70,6 +71,7 @@ proc mapWindow(
     bindShortcutInhibit = false,
     xdgVersion = 1'u32,
     bindPrimarySelection = false,
+    bindIdleInhibit = false,
 ) {.lameRaises.} =
   let globals = peer.discover(display)
   if bindSubcompositor:
@@ -149,6 +151,10 @@ proc mapWindow(
     const iface = "zwp_primary_selection_device_manager_v1"
     peer.bindGlobal(globalId(globals, iface), iface, primaryManagerId)
     peer.request(primaryManagerId, 1, [primaryDeviceId, seatId])
+    peer.exchange(display)
+  if bindIdleInhibit:
+    const iface = "zwp_idle_inhibit_manager_v1"
+    peer.bindGlobal(globalId(globals, iface), iface, idleManagerId)
     peer.exchange(display)
 
 proc receive(peer: Transport, display: DisplayServer) {.lameRaises.} =
@@ -1455,6 +1461,96 @@ suite "Wayland primary selection":
         discard posix.close(reader)
       var received = '\0'
       check posix.read(reader, addr received, 1) == 0
+
+suite "Wayland idle inhibition":
+  test "inhibit for visible surfaces and retire on destruction or disconnect":
+    let dir = createTempDir("lame-idle-", "")
+    defer:
+      removeDir(dir)
+    let path = dir / "display"
+    let display = newDisplayServer(
+      path,
+      96,
+      96,
+      experimentalXdgShell = true,
+      enableInput = true,
+      manageWindows = true,
+      enableIdleInhibit = true,
+    )
+    defer:
+      display.close()
+    display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+    let lower = connectClient(path)
+    defer:
+      lower.close()
+    lower.mapWindow(display, 80, SeatPointer, 75, bindIdleInhibit = true)
+    check not display.idleInhibited()
+
+    const
+      firstInhibitor = 15'u32
+      secondInhibitor = 16'u32
+    lower.request(idleManagerId, 1, [firstInhibitor, core])
+    lower.request(idleManagerId, 1, [secondInhibitor, core])
+    lower.request(idleManagerId, 0)
+    lower.exchange(display)
+    check lower.expectWord(1, 1) == idleManagerId
+    check display.idleInhibited()
+    lower.request(firstInhibitor, 0)
+    lower.exchange(display)
+    check lower.expectWord(1, 1) == firstInhibitor
+    check display.idleInhibited()
+
+    lower.request(core, 1, [0'u32, 0, 0])
+    lower.request(core, 6)
+    lower.exchange(display)
+    check not display.idleInhibited()
+    lower.request(core, 6)
+    lower.exchange(display)
+    let restored = lower.expectConfigure(0, 0, [])
+    lower.request(shell, 4, [restored])
+    lower.request(core, 1, [buffer, 0, 0])
+    lower.request(core, 6)
+    lower.exchange(display)
+    discard lower.event(buffer, 0)
+    check display.idleInhibited()
+
+    let upper = connectClient(path)
+    defer:
+      upper.close()
+    upper.mapWindow(display, 40, SeatPointer, 40, bindIdleInhibit = true)
+    upper.request(toplevel, 11, [0'u32]) # set_fullscreen
+    upper.exchange(display)
+    let fullscreen = upper.expectConfigure(96, 96, [2'u32])
+    upper.request(shell, 4, [fullscreen])
+    upper.request(core, 6)
+    upper.exchange(display)
+    check not display.idleInhibited()
+    upper.request(toplevel, 12) # unset_fullscreen
+    upper.exchange(display)
+    let windowed = upper.expectConfigure(40, 40, [])
+    upper.request(shell, 4, [windowed])
+    upper.request(core, 6)
+    upper.exchange(display)
+    check display.idleInhibited()
+
+    lower.request(toplevel, 0)
+    lower.request(shell, 0)
+    lower.request(core, 0)
+    lower.exchange(display)
+    check not display.idleInhibited()
+    lower.request(secondInhibitor, 0)
+    lower.exchange(display)
+    check lower.expectWord(1, 1) == toplevel
+    check lower.expectWord(1, 1) == shell
+    check lower.expectWord(1, 1) == core
+    check lower.expectWord(1, 1) == secondInhibitor
+
+    upper.request(idleManagerId, 1, [firstInhibitor, core])
+    upper.exchange(display)
+    check display.idleInhibited()
+    upper.close()
+    display.step(0)
+    check not display.idleInhibited()
 
 proc expectDragEnter(
     peer: Transport, offer, x: uint32, surfaceId = core

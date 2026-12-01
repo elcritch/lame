@@ -1048,6 +1048,22 @@ const interfaces* = [
       ]),
       MessageInfo(name: "discarded", opcode: 2, since: 1, isDestructor: true),
     ]),
+  InterfaceInfo(name: "zwp_idle_inhibit_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "create_inhibitor", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_idle_inhibitor_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zwp_idle_inhibitor_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1102,6 +1118,8 @@ func interfaceIndex(name: string): int =
   of "zwp_keyboard_shortcuts_inhibitor_v1": 47
   of "wp_presentation": 48
   of "wp_presentation_feedback": 49
+  of "zwp_idle_inhibit_manager_v1": 50
+  of "zwp_idle_inhibitor_v1": 51
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -3506,3 +3524,28 @@ proc encodeWpPresentationFeedbackDiscarded*(
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.finishMessage()
+
+type ZwpIdleInhibitManagerV1DestroyRequest* = object
+
+proc decodeZwpIdleInhibitManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpIdleInhibitManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpIdleInhibitManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpIdleInhibitManagerV1CreateInhibitorRequest* = object
+  id*: uint32
+  surface*: uint32
+
+proc decodeZwpIdleInhibitManagerV1CreateInhibitor*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpIdleInhibitManagerV1CreateInhibitorRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpIdleInhibitManagerV1CreateInhibitorRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpIdleInhibitorV1DestroyRequest* = object
+
+proc decodeZwpIdleInhibitorV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpIdleInhibitorV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpIdleInhibitorV1DestroyRequest()
+  finishRequest(bytes, pos)
