@@ -10,6 +10,7 @@ else:
 
 import std/[endians, options, os, tables]
 import lame/[server, shm, transport, wire]
+import lame/private/textinput
 import fixtures/localclient
 
 const
@@ -79,6 +80,7 @@ proc mapWindow(
     bindDialogManager = false,
     bindPrimarySelection = false,
     bindIdleInhibit = false,
+    bindTextInput = false,
     bindForeign = false,
     gesturesVersion = 0'u32,
 ) {.lameRaises.} =
@@ -132,6 +134,13 @@ proc mapWindow(
   peer.request(seatId, 0, [pointerId])
   peer.exchange(display)
   discard peer.event(buffer, 0)
+  if bindTextInput:
+    peer.request(seatId, 1, [keyboardId])
+    peer.bindGlobal(
+      globalId(globals, "zwp_text_input_manager_v3"), "zwp_text_input_manager_v3", 15
+    )
+    peer.request(15, 1, [16'u32, seatId])
+    peer.exchange(display)
   if bindActivation:
     peer.bindGlobal(globalId(globals, "xdg_activation_v1"), "xdg_activation_v1", 14)
     peer.exchange(display)
@@ -1354,6 +1363,188 @@ suite "Wayland pointer constraints":
       var pos = HeaderSize
       check error.readUint(pos) == 16
       check error.readUint(pos) == 1
+
+proc takeTextEvent(peer: Transport, opcode: uint16): seq[byte] {.lameRaises.} =
+  while peer.peekHeader().isSome:
+    let header = peer.peekHeader().get()
+    let bytes = peer.event(header.objectId, header.opcode)
+    if header.objectId == 16 and header.opcode == opcode:
+      return bytes
+  failWire("expected text-input event " & $opcode)
+
+proc setSurrounding(
+    peer: Transport, text: string, cursor, anchor: uint32
+) {.lameRaises.} =
+  var msg = initWireMessage(16, 3)
+  msg.addString(text)
+  msg.addUint(cursor)
+  msg.addUint(anchor)
+  msg.finishMessage()
+  peer.enqueue(msg.bytes)
+
+suite "Wayland text input forwarding":
+  test "atomically tracks field state and isolates upstream edits across downstream focus":
+    withSeatOutput(display, path, 240, 180, true):
+      display.setTextInputAvailable(true)
+      let caps = SeatPointer or SeatKeyboard
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 120, caps, 100, bindTextInput = true)
+      upper.mapWindow(display, 120, caps, 100, bindTextInput = true)
+      upper.request(16, 1)
+      upper.setSurrounding("unfocused", 9, 9)
+      upper.request(16, 7)
+      upper.exchange(display)
+      check display.textInputUpdate().generation == 0
+      display.installKeymap()
+      lower.receive(display)
+      lower.readKeymap()
+      upper.receive(display)
+      upper.readKeymap()
+      display.sendInput(point(pointerEnter, 10, 10))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      lower.receive(display)
+      var pos = HeaderSize
+      check lower.takeTextEvent(0).readUint(pos) == core
+      lower.request(16, 1)
+      lower.setSurrounding("éx", 2, 3)
+      lower.request(16, 4, [1'u32])
+      lower.request(16, 5, [3'u32, 1])
+      lower.request(16, 6, [4'u32, 6, 2, 14])
+      lower.exchange(display)
+      check display.textInputUpdate().generation == 0
+      lower.request(16, 7)
+      lower.exchange(display)
+      let prior = display.textInputUpdate()
+      check prior.generation != 0
+      check prior.serial == 1
+      check prior.fields.surrounding.get().text == "éx"
+      check prior.fields.surrounding.get().cursor == 2
+      check prior.fields.surrounding.get().anchor == 3
+      check prior.fields.content.get().hint == 3
+      check prior.fields.changeCause == 1
+      check prior.fields.rectangle.get().x == 4
+      check prior.fields.rectangle.get().y == 6
+      lower.setSurrounding("éx", 1, 3) # byte offset inside a codepoint
+      lower.request(16, 7)
+      lower.exchange(display)
+      check display.textInputUpdate().fields.surrounding.get().cursor == 2
+      check display.textInputUpdate().fields.changeCause == 0
+
+      display.sendTextInput(
+        TextInputBatch(
+          generation: prior.generation,
+          serial: prior.serial,
+          hasDelete: true,
+          beforeLength: 2,
+          hasCommit: true,
+          committed: some("猫"),
+          hasPreedit: true,
+          preedit: some("é"),
+          cursorBegin: 2,
+          cursorEnd: 2,
+        )
+      )
+      lower.receive(display)
+      pos = HeaderSize
+      check lower.takeTextEvent(4).readUint(pos) == 2
+      pos = HeaderSize
+      check lower.takeTextEvent(3).readNullableString(pos).get() == "猫"
+      pos = HeaderSize
+      check lower.takeTextEvent(2).readNullableString(pos).get() == "é"
+      pos = HeaderSize
+      check lower.takeTextEvent(5).readUint(pos) == 1
+
+      display.sendInput(point(pointerMotion, 145, 80))
+      display.click(1)
+      display.click(0)
+      lower.receive(display)
+      pos = HeaderSize
+      check lower.takeTextEvent(1).readUint(pos) == core
+      upper.receive(display)
+      pos = HeaderSize
+      check upper.takeTextEvent(0).readUint(pos) == core
+      check display.textInputUpdate().generation == 0
+      upper.request(16, 1)
+      upper.request(16, 6, [4'u32, 6, 2, 14])
+      upper.request(16, 7)
+      upper.exchange(display)
+      let current = display.textInputUpdate()
+      check current.serial == 2
+      check current.generation != prior.generation
+      check current.fields.surrounding.isNone
+      check current.fields.rectangle.get().x == 52
+      check current.fields.rectangle.get().y == 38
+      let scaled = current.fields.rectangle.get().scaleRectangle(240, 180, 480, 360)
+      check scaled.x == 104 and scaled.y == 76 and scaled.width == 4 and
+        scaled.height == 28
+      discard upper.seatEvents()
+      discard lower.seatEvents()
+      display.sendTextInput(
+        TextInputBatch(
+          generation: prior.generation,
+          serial: 2,
+          hasCommit: true,
+          committed: some("stale"),
+        )
+      )
+      lower.receive(display)
+      upper.receive(display)
+      check lower.peekHeader().isNone
+      check upper.peekHeader().isNone
+      display.sendTextInput(
+        TextInputBatch(
+          generation: current.generation,
+          serial: 2,
+          hasCommit: true,
+          committed: some("fresh"),
+        )
+      )
+      upper.receive(display)
+      pos = HeaderSize
+      check upper.takeTextEvent(3).readNullableString(pos).get() == "fresh"
+      pos = HeaderSize
+      check upper.takeTextEvent(5).readUint(pos) == 2
+
+      upper.request(16, 2)
+      upper.exchange(display)
+      check display.textInputUpdate().generation == current.generation
+      upper.request(16, 7)
+      upper.exchange(display)
+      check display.textInputUpdate().generation == 0
+      display.setTextInputAvailable(false)
+      upper.receive(display)
+      pos = HeaderSize
+      check upper.takeTextEvent(1).readUint(pos) == core
+      display.setTextInputAvailable(true)
+      upper.receive(display)
+      pos = HeaderSize
+      check upper.takeTextEvent(0).readUint(pos) == core
+
+  test "removed host focus invalidates pending serials without renumbering later commits":
+    var serials = TextInputSerials()
+    var batch = TextInputBatch()
+    serials.record(TextInputUpdate(generation: 44, serial: 7))
+    serials.record(TextInputUpdate(generation: 44, serial: 9))
+    check serials.resolve(1, batch)
+    check batch.generation == 44 and batch.serial == 7
+    check serials.resolve(2, batch)
+    check batch.serial == 9
+    serials.forgetPending()
+    check not serials.resolve(2, batch)
+    serials.record(TextInputUpdate(generation: 45, serial: 8))
+    check serials.resolve(3, batch)
+    check batch.generation == 45 and batch.serial == 8
+    for i in 0 ..< 64:
+      serials.record(TextInputUpdate(generation: 45, serial: uint32(i)))
+    check not serials.resolve(3, batch)
+    check serials.resolve(67, batch)
+    check batch.serial == 63
 
 suite "live output mode":
   test "update a bound output in place and keep mapped buffers and frame callbacks":

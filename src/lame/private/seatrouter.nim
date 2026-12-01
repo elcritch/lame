@@ -254,6 +254,11 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
     seat.keyboardSerial = serial
     clients.deliver(target, InputEvent(kind: keyboardEnter, keys: seat.keys), serial)
     clients.deliver(target, seat.modifiers, serial)
+  for i in 0 ..< clients.len:
+    if clients[i].owns(previous) and not clients[i].owns(target):
+      clients[i].syncTextInputFocus(nil)
+  for i in 0 ..< clients.len:
+    clients[i].syncTextInputFocus(target)
 
 proc trackKey(seat: Seat, code, state: uint32): bool =
   for i in 0 ..< seat.keys.len div 4:

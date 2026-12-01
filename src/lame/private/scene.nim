@@ -97,6 +97,7 @@ type
     manageWindows*, enableIdleInhibit*, idleNotificationsEnabled*: bool
     presentationEnabled*: bool
     relativePointerEnabled*, pointerConstraintsEnabled*, pointerGesturesEnabled*: bool
+    textInputEnabled*: bool
     presentationClock*: uint32
     renderer*: Renderer
     pendingDmaBufPlanes*: int

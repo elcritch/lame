@@ -9,6 +9,7 @@ else:
 import std/oserrors
 import ../[input, transport, wire]
 import ./[activation, oscompat, pointerconstraint, scene, xdgshell]
+import ./textinput
 include ./errorpragmas
 
 type
@@ -79,6 +80,8 @@ type
     windowGrab*: WindowGrab
     popupGrabs*: seq[PopupGrab]
     activationTokens*: ActivationTokens
+    textInputActive*: TextInputObject
+    textInputGeneration*: uint64
     switchingWindow*: bool
     selection*, primarySelection*: DataSource
     primarySelectionSerial*: uint32

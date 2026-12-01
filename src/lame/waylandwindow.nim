@@ -29,7 +29,8 @@ DEALINGS IN THE SOFTWARE.
 
 import std/[envvars, files, options, oserrors, paths, syncio, tempfiles]
 import ./[input, shm, transport, wire]
-import ./private/[oscompat, posixcompat, shmpixels]
+import ./private/[oscompat, posixcompat, shmpixels, textinput]
+export TextInputHandler
 include ./private/errorpragmas
 
 const
@@ -37,6 +38,7 @@ const
   IdleInhibitInterface = "zwp_idle_inhibit_manager_v1"
   RelativePointerInterface = "zwp_relative_pointer_manager_v1"
   CursorShapeInterface = "wp_cursor_shape_manager_v1"
+  TextInputInterface = "zwp_text_input_manager_v3"
 
 type
   Buffer = object
@@ -58,6 +60,13 @@ type
     cursorShapeManager, cursorShapeDevice, cursorShapeVersion: uint32
     cursorShape: uint32 = 1
     pointerSerial: uint32
+    textInputName, textInputManager, textInputId: uint32
+    textInputGeneration: uint64
+    textInputFocus, textInputSent: bool
+    textInputSerial: uint32
+    textInputRectangle: Option[TextRectangle]
+    textInputSerials: TextInputSerials
+    textInputBatch: TextInputBatch
     retiredKeyboards: seq[uint32]
     cursorSurface: uint32
     cursorBuffer: Buffer
@@ -65,6 +74,7 @@ type
     pointerX, pointerY: WireFixed
     pointerTime: uint32
     onInput: InputHandler
+    onTextInput: TextInputHandler
     buffers: array[2, Buffer]
     scaled: seq[uint32]
     width, height, pendingWidth, pendingHeight: int
@@ -215,6 +225,136 @@ proc updateRelativePointer(client: WaylandWindow) {.lameRaises.} =
     client.peer.request(client.relativePointerId, 0)
     client.relativePointerId = 0
 
+func supportsTextInput*(client: WaylandWindow): bool =
+  ## The host provides text input and a keyboard seat for this window.
+  client.textInputId != 0 and not client.closed
+
+proc retireTextInput(client: WaylandWindow) {.lameRaises.} =
+  if client.textInputId != 0:
+    if client.textInputSent and client.textInputFocus:
+      client.peer.request(client.textInputId, 2)
+      client.peer.request(client.textInputId, 7)
+    client.peer.request(client.textInputId, 0)
+    client.textInputId = 0
+  client.textInputGeneration = 0
+  client.textInputFocus = false
+  client.textInputSent = false
+  client.textInputBatch = TextInputBatch()
+  client.textInputSerials = TextInputSerials()
+
+proc updateTextInput(client: WaylandWindow) {.lameRaises.} =
+  if client.textInputName != 0 and client.seat != 0 and client.keyboardId != 0:
+    if client.textInputManager == 0:
+      client.textInputManager =
+        client.bindGlobal(client.textInputName, TextInputInterface)
+    if client.textInputId == 0:
+      client.textInputId = client.allocateId()
+      client.peer.request(client.textInputManager, 1, [client.textInputId, client.seat])
+  else:
+    client.retireTextInput()
+
+proc releaseTextInput(client: WaylandWindow) {.lameRaises.} =
+  client.retireTextInput()
+  if client.textInputManager != 0:
+    client.peer.request(client.textInputManager, 0)
+    client.textInputManager = 0
+  client.textInputName = 0
+
+proc setTextInput*(
+    client: WaylandWindow, update: TextInputUpdate, width, height: Positive
+) {.lameRaises.} =
+  ## Applies the nested seat's field state to the host text-input object.
+  if not client.supportsTextInput():
+    return
+  if client.textInputGeneration != 0 and client.textInputGeneration != update.generation:
+    # Keep events already queued for the prior field on its own wire object.
+    client.retireTextInput()
+    client.updateTextInput()
+  client.textInputGeneration = update.generation
+  if update.generation == 0 or not client.textInputFocus:
+    return
+  let id = client.textInputId
+  let fresh = not client.textInputSent
+  let changed = fresh or update.serial != client.textInputSerial
+  var rectangle = default(Option[TextRectangle])
+  if update.fields.rectangle.isSome:
+    rectangle = some(
+      update.fields.rectangle.get().scaleRectangle(
+        width, height, client.width, client.height
+      )
+    )
+  let moved = rectangle != client.textInputRectangle
+  if not changed and not moved:
+    return
+  if fresh:
+    client.peer.request(id, 1)
+  let fields = update.fields
+  if changed:
+    if fields.surrounding.isSome:
+      let surrounding = fields.surrounding.get()
+      var msg = initWireMessage(id, 3)
+      msg.addString(surrounding.text)
+      msg.addUint(cast[uint32](surrounding.cursor))
+      msg.addUint(cast[uint32](surrounding.anchor))
+      client.peer.send(msg)
+    if fields.changeCause != 0:
+      client.peer.request(id, 4, [fields.changeCause])
+    if fields.content.isSome:
+      let content = fields.content.get()
+      client.peer.request(id, 5, [content.hint, content.purpose])
+  if (changed or moved) and rectangle.isSome:
+    let rect = rectangle.get()
+    client.peer.request(
+      id,
+      6,
+      [
+        cast[uint32](rect.x),
+        cast[uint32](rect.y),
+        uint32(rect.width),
+        uint32(rect.height),
+      ],
+    )
+  client.peer.request(id, 7)
+  client.textInputSerials.record(update)
+  client.textInputSent = true
+  client.textInputSerial = update.serial
+  client.textInputRectangle = rectangle
+
+proc handleTextInput(
+    client: WaylandWindow, opcode: uint16, bytes: seq[byte]
+) {.lameRaises.} =
+  var pos = HeaderSize
+  case opcode
+  of 0, 1:
+    let surface = bytes.readUint(pos)
+    client.textInputFocus = opcode == 0 and surface == client.surface
+    client.textInputSent = false
+    client.textInputSerials.forgetPending()
+    client.textInputBatch = TextInputBatch()
+  of 2:
+    let text = bytes.readNullableString(pos)
+    let first = cast[int32](bytes.readUint(pos))
+    let last = cast[int32](bytes.readUint(pos))
+    client.textInputBatch.hasPreedit = true
+    client.textInputBatch.preedit = text
+    client.textInputBatch.cursorBegin = first
+    client.textInputBatch.cursorEnd = last
+  of 3:
+    client.textInputBatch.hasCommit = true
+    client.textInputBatch.committed = bytes.readNullableString(pos)
+  of 4:
+    client.textInputBatch.hasDelete = true
+    client.textInputBatch.beforeLength = bytes.readUint(pos)
+    client.textInputBatch.afterLength = bytes.readUint(pos)
+  of 5:
+    let serial = bytes.readUint(pos)
+    var batch = move(client.textInputBatch)
+    client.textInputBatch = TextInputBatch()
+    if client.textInputFocus and client.textInputSerials.resolve(serial, batch):
+      client.onTextInput(batch)
+  else:
+    discard
+
 proc emitInput(client: WaylandWindow, event: InputEvent) {.lameRaises.} =
   client.onInput(event, client.width, client.height)
 
@@ -245,6 +385,7 @@ proc updateDevices(client: WaylandWindow, capabilities: uint32) {.lameRaises.} =
     client.keyboardId = 0
     client.keyboardInside = false
   client.capabilities = retained
+  client.updateTextInput()
   client.emitInput(InputEvent(kind: seatCapabilities, capabilities: retained))
 
 proc handlePointer(
@@ -399,6 +540,10 @@ proc handleEvent(client: WaylandWindow, packet: IncomingMessage) {.lameRaises.} 
       of IdleInhibitInterface:
         if client.idleInhibitName == 0:
           client.idleInhibitName = global
+      of TextInputInterface:
+        if client.onTextInput != nil and client.textInputName == 0:
+          client.textInputName = global
+          client.updateTextInput()
       of RelativePointerInterface:
         if client.onInput != nil and client.relativePointerName == 0:
           client.relativePointerName = global
@@ -421,6 +566,8 @@ proc handleEvent(client: WaylandWindow, packet: IncomingMessage) {.lameRaises.} 
       client.seatName = 0
     elif global == client.idleInhibitName:
       client.releaseIdleInhibit()
+    elif global == client.textInputName:
+      client.releaseTextInput()
     elif global == client.relativePointerName:
       client.relativePointerName = 0
       client.updateRelativePointer()
@@ -446,6 +593,8 @@ proc handleEvent(client: WaylandWindow, packet: IncomingMessage) {.lameRaises.} 
       dxUnaccel: dxUnaccel,
       dyUnaccel: dyUnaccel,
     )
+  elif sender == client.textInputId:
+    client.handleTextInput(opcode, bytes)
   elif sender == client.keyboardId:
     client.handleKeyboard(opcode, bytes, packet)
   elif sender == client.sync and opcode == 0:
@@ -641,6 +790,7 @@ proc openWaylandWindow*(
     title, appId: string,
     format = ShmArgb8888,
     onInput: InputHandler = nil,
+    onTextInput: TextInputHandler = nil,
 ): WaylandWindow {.lameRaises.} =
   ## Opens a toplevel on the Wayland display named in the environment.
   ## With `onInput`, forwards events from the first host seat for this window.
@@ -655,6 +805,7 @@ proc openWaylandWindow*(
     runtime: runtime,
     format: format,
     onInput: onInput,
+    onTextInput: onTextInput,
     nextId: 2,
     width: int(width),
     height: int(height),
@@ -765,6 +916,7 @@ proc close*(client: WaylandWindow) =
         client.peer.request(client.cursorShapeDevice, 0)
       if client.cursorShapeManager != 0:
         client.peer.request(client.cursorShapeManager, 0)
+      client.releaseTextInput()
       client.peer.request(client.toplevel, 0)
       client.peer.request(client.shell, 0)
       client.peer.request(client.surface, 0)

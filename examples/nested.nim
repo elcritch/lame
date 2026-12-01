@@ -76,6 +76,8 @@ proc run() {.lameRaises.} =
       else:
         discard
       display.sendInput(routed),
+    onTextInput = proc(batch: TextInputBatch) {.lameRaises.} =
+      display.sendTextInput(batch),
   )
   defer:
     window.close()
@@ -90,8 +92,10 @@ proc run() {.lameRaises.} =
   while volatileLoad(addr stopping) == Sig_atomic(0) and not window.closed:
     window.dispatch(16)
     display.setIdleInhibitAvailable(window.supportsIdleInhibit())
+    display.setTextInputAvailable(window.supportsTextInput())
     display.step(0)
     window.setIdleInhibited(display.idleInhibited())
+    window.setTextInput(display.textInputUpdate(), width, height)
     window.setCursorShape(display.cursorShape())
     if window.canPresent() and window.present(display.compose(includeCursor = true)):
       let time = (getMonoTime() - start).inMilliseconds and int64(high(uint32))

@@ -16,11 +16,13 @@ import
   ./private/[client, displaysocket, presentation, rendering, scene, seat, seatrouter]
 import ./[input, shm, transport]
 from ./wire import WireFixed
+import ./private/textinput
 
 export
   SurfaceCommit, CommitHandler, PresentationSample, CursorImage, CursorTheme,
   CursorOverlay, CursorShapeCount
 export input
+export TextInputUpdate, TextInputBatch
 
 type DisplayServer* = ref object
   endpoint: DisplaySocket
@@ -82,6 +84,44 @@ proc setIdleInhibitAvailable*(server: DisplayServer, available: bool) {.lameRais
     server.scene.enableIdleInhibit = available
     for i in 0 ..< server.clients.len:
       server.clients[i].idleInhibitAvailabilityChanged()
+
+proc setTextInputAvailable*(server: DisplayServer, available: bool) {.lameRaises.} =
+  ## Publishes text-input v3 while an upstream text-input bridge is available.
+  if server.endpoint.fd < 0 or server.seat == nil or server.stepping:
+    failWire("change text-input availability on an open input display outside step")
+  if server.scene.textInputEnabled != available:
+    server.scene.textInputEnabled = available
+    for i in 0 ..< server.clients.len:
+      server.clients[i].textInputAvailabilityChanged()
+
+func textInputUpdate*(server: DisplayServer): TextInputUpdate =
+  ## Reports the active field and its cursor rectangle in output coordinates.
+  if not server.scene.textInputEnabled or server.seat == nil:
+    return TextInputUpdate()
+  let input = server.seat.textInputActive
+  let layer = server.seat.keyboardFocus
+  if input == nil or not layer.visible():
+    return TextInputUpdate()
+  result = input.update
+  if result.fields.rectangle.isSome:
+    var rectangle = result.fields.rectangle.get()
+    let x = int64(rectangle.x) + layer.originX
+    let y = int64(rectangle.y) + layer.originY
+    rectangle.x = int32(clamp(x, int64(low(int32)), int64(high(int32))))
+    rectangle.y = int32(clamp(y, int64(low(int32)), int64(high(int32))))
+    result.fields.rectangle = some(rectangle)
+
+proc sendTextInput*(server: DisplayServer, batch: TextInputBatch) {.lameRaises.} =
+  ## Delivers one upstream edit transaction to the active downstream field.
+  if server.endpoint.fd < 0 or server.seat == nil or server.stepping:
+    failWire("deliver text input on an open input display outside step")
+  let input = server.seat.textInputActive
+  if server.scene.textInputEnabled and input != nil and
+      batch.generation == input.update.generation:
+    for i in 0 ..< server.clients.len:
+      if server.clients[i].connected(input.clientId):
+        server.clients[i].deliverTextInput(batch)
+        break
 
 proc close*(server: DisplayServer) =
   ## Disconnects clients and removes the listening socket. Safe to call again.

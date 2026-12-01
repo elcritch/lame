@@ -4,7 +4,7 @@ when defined(nimony):
   {.feature: "lenientnils".}
   import std/[assertions, sequtils]
 
-import std/[monotimes, options, tables, times]
+import std/[monotimes, options, tables, times, unicode]
 import ../[input, protocol, shm, transport, wire]
 import
   ./[
@@ -13,6 +13,7 @@ import
   ]
 when not defined(nimony):
   import ./errors
+import ./textinput
 include ./errorpragmas
 
 type
@@ -57,6 +58,8 @@ type
     xdgDecoration = "zxdg_toplevel_decoration_v1"
     xdgDialogManager = "xdg_wm_dialog_v1"
     xdgDialog = "xdg_dialog_v1"
+    textInputManager = "zwp_text_input_manager_v3"
+    textInput = "zwp_text_input_v3"
     relativePointerManager = "zwp_relative_pointer_manager_v1"
     relativePointer = "zwp_relative_pointer_v1"
     pointerGestures = "zwp_pointer_gestures_v1"
@@ -140,6 +143,8 @@ type
       params: DmaBufParams
     of inputPointer, inputKeyboard:
       listening: bool
+    of textInput:
+      textInputObject: TextInputObject
     of relativePointer:
       relativePointerBase: Resource
     of swipeGesture, pinchGesture, holdGesture:
@@ -279,6 +284,9 @@ type
     shortcutInhibitors: seq[Resource]
     relativePointers: seq[Resource]
     gestures: seq[Resource]
+    textInputs: seq[TextInputObject]
+    textInputFocus: Layer
+    textInputAdvertised: bool
     idleNotifications: seq[Resource]
     nextSelectionSerial, pendingDmaBufPlanes: int
 
@@ -298,6 +306,7 @@ const
     shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
     relativePointerManager, alphaModifier, cursorShapeManager, idleNotifier,
     pointerConstraints, xdgExporter, xdgImporter, layerShell, pointerGestures,
+    textInputManager,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -493,6 +502,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.scene.relativePointerEnabled
   of pointerGestures:
     c.scene.pointerGesturesEnabled
+  of textInputManager:
+    c.scene.textInputEnabled
   of pointerConstraints:
     c.scene.pointerConstraintsEnabled
   of inputSeat, dataManager, primaryManager:
@@ -592,7 +603,8 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
     fail(resource.id, 0, "unknown registry global " & $request.name)
   let kind = globals[int(request.name) - 1]
   if not c.advertises(kind) and
-      not (kind == idleInhibitManager and c.idleInhibitAdvertised):
+      not (kind == idleInhibitManager and c.idleInhibitAdvertised) and
+      not (kind == textInputManager and c.textInputAdvertised):
     fail(resource.id, 0, "unknown registry global " & $request.name)
   if request.id.interfaceName != $kind or request.id.version == 0 or
       request.id.version > c.globalVersion(kind):
@@ -2216,6 +2228,73 @@ proc announceGlobal(c: Client, registryId: uint32, index: int) {.lameRaises.} =
   )
   if kind == idleInhibitManager:
     c.idleInhibitAdvertised = true
+  elif kind == textInputManager:
+    c.textInputAdvertised = true
+
+proc updateTextInputFocus(c: Client, target: Layer) {.lameRaises.} =
+  let focus =
+    if c.scene.textInputEnabled and c.owns(target) and target.visible(): target else: nil
+  let previous = c.textInputFocus
+  if focus == previous:
+    return
+  c.textInputFocus = focus
+  if c.seat.textInputActive != nil and c.seat.textInputActive.clientId == c.id:
+    c.seat.textInputActive = nil
+  for i in 0 ..< c.textInputs.len:
+    let input = c.textInputs[i]
+    input.pending = TextInputFields()
+    input.action = textInputUnchanged
+    input.update.generation = 0
+    input.update.fields = TextInputFields()
+    if previous != nil and previous.identity.alive:
+      c.send encodeZwpTextInputV3Leave(input.id, previous.identity.surfaceId)
+    if focus != nil:
+      c.send encodeZwpTextInputV3Enter(input.id, focus.identity.surfaceId)
+
+proc syncTextInputFocus*(c: Client, target: Layer) =
+  if not c.closing and c.scene.textInputEnabled:
+    try:
+      c.updateTextInputFocus(target)
+    except LameError:
+      c.dropClient()
+
+proc textInputAvailabilityChanged*(c: Client) =
+  if c.closing:
+    return
+  let index = globals.find(textInputManager)
+  let available = c.scene.textInputEnabled
+  let objects = c.objects
+  try:
+    for _, resource in objects:
+      if resource.kind == registry:
+        if available:
+          c.announceGlobal(resource.id, index)
+        else:
+          c.send encodeWlRegistryGlobalRemove(resource.id, uint32(index + 1))
+    c.updateTextInputFocus(c.seat.keyboardFocus)
+  except LameError:
+    c.dropClient()
+
+proc deliverTextInput*(c: Client, batch: TextInputBatch) =
+  let input = c.seat.textInputActive
+  if c.closing or input == nil or input.clientId != c.id or
+      input.update.generation != batch.generation or
+      not input.containsSerial(batch.serial) or c.textInputFocus == nil:
+    return
+  try:
+    if batch.hasDelete:
+      c.send encodeZwpTextInputV3DeleteSurroundingText(
+        input.id, batch.beforeLength, batch.afterLength
+      )
+    if batch.hasCommit:
+      c.send encodeZwpTextInputV3CommitString(input.id, batch.committed)
+    if batch.hasPreedit:
+      c.send encodeZwpTextInputV3PreeditString(
+        input.id, batch.preedit, batch.cursorBegin, batch.cursorEnd
+      )
+    c.send encodeZwpTextInputV3Done(input.id, batch.serial)
+  except LameError:
+    c.dropClient()
 
 proc idleInhibitAvailabilityChanged*(c: Client) =
   if c.closing:
@@ -3482,6 +3561,95 @@ proc handlePointerConstraint(
       constraint.pending.hasHint = true
       constraint.pending.hint = (req.surfaceX, req.surfaceY)
 
+proc handleTextInputManager(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeZwpTextInputManagerV3Destroy)
+    c.retire(resource.id)
+  else:
+    let req = packet.decode(decodeZwpTextInputManagerV3GetTextInput)
+    discard c.nullable(req.seat, inputSeat)
+    let bound = c.register(req.id, textInput)
+    let input = TextInputObject(clientId: c.id, id: bound.id)
+    bound.textInputObject = input
+    c.textInputs.add(input)
+    if c.textInputFocus != nil:
+      c.send encodeZwpTextInputV3Enter(input.id, c.textInputFocus.identity.surfaceId)
+
+func validTextIndex(text: string, index: int32): bool =
+  index >= 0 and index <= text.len and
+    (index == text.len or (ord(text[int(index)]) and 0xc0) != 0x80)
+
+proc commitTextInput(c: Client, input: TextInputObject) =
+  input.update.serial = nextTextInputSerial(input.update.serial)
+  if c.textInputFocus != nil:
+    case input.action
+    of textInputEnable:
+      if c.seat.textInputActive == nil or c.seat.textInputActive == input:
+        inc c.seat.textInputGeneration
+        c.seat.textInputActive = input
+        input.update.generation = c.seat.textInputGeneration
+        input.firstSerial = input.update.serial
+    of textInputDisable:
+      if c.seat.textInputActive == input:
+        c.seat.textInputActive = nil
+      input.update.generation = 0
+    of textInputUnchanged:
+      discard
+    if c.seat.textInputActive == input:
+      input.update.fields = input.pending
+  input.pending.changeCause = 0
+  input.action = textInputUnchanged
+
+proc handleTextInput(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let input = resource.textInputObject
+  let focused = c.textInputFocus != nil
+  case name
+  of "destroy":
+    discard packet.decode(decodeZwpTextInputV3Destroy)
+    if c.seat.textInputActive == input:
+      c.seat.textInputActive = nil
+    for i in 0 ..< c.textInputs.len:
+      if c.textInputs[i] == input:
+        c.textInputs.delete(i)
+        break
+    c.retire(resource.id)
+  of "enable":
+    discard packet.decode(decodeZwpTextInputV3Enable)
+    if focused:
+      input.action = textInputEnable
+      input.pending = TextInputFields()
+  of "disable":
+    discard packet.decode(decodeZwpTextInputV3Disable)
+    if focused:
+      input.action = textInputDisable
+      input.pending = TextInputFields()
+  of "set_surrounding_text":
+    let req = packet.decode(decodeZwpTextInputV3SetSurroundingText)
+    if focused and req.text.len <= 4000 and req.text.validateUtf8() == -1 and
+        req.text.validTextIndex(req.cursor) and req.text.validTextIndex(req.anchor):
+      input.pending.surrounding =
+        some(TextSurrounding(text: req.text, cursor: req.cursor, anchor: req.anchor))
+  of "set_text_change_cause":
+    let req = packet.decode(decodeZwpTextInputV3SetTextChangeCause)
+    if focused and req.cause <= 1:
+      input.pending.changeCause = req.cause
+  of "set_content_type":
+    let req = packet.decode(decodeZwpTextInputV3SetContentType)
+    if focused and req.hint <= 1023 and req.purpose <= 13:
+      input.pending.content = some(TextContent(hint: req.hint, purpose: req.purpose))
+  of "set_cursor_rectangle":
+    let req = packet.decode(decodeZwpTextInputV3SetCursorRectangle)
+    if focused and req.width >= 0 and req.height >= 0:
+      input.pending.rectangle =
+        some(TextRectangle(x: req.x, y: req.y, width: req.width, height: req.height))
+  else:
+    discard packet.decode(decodeZwpTextInputV3Commit)
+    c.commitTextInput(input)
+
 proc handleSurface(
     c: Client,
     resource: Resource,
@@ -3590,6 +3758,8 @@ proc handleSurface(
     c.discardFeedback(resource.cachedState.feedback)
     if resource.alphaModifierId != 0:
       c.objects.getOrDefault(resource.alphaModifierId).extensionCore = nil
+    if c.textInputFocus != nil and c.textInputFocus.identity == resource.identity:
+      c.updateTextInputFocus(nil)
     if resource.identity != nil:
       resource.identity.alive = false
     c.retire(resource.id)
@@ -4239,6 +4409,10 @@ proc dispatch(
     c.handlePointerConstraints(resource, name, packet)
   of lockedPointer, confinedPointer:
     c.handlePointerConstraint(resource, name, packet)
+  of textInputManager:
+    c.handleTextInputManager(resource, name, packet)
+  of textInput:
+    c.handleTextInput(resource, name, packet)
   of relativePointerManager:
     if name == "destroy":
       discard packet.decode(decodeZwpRelativePointerManagerV1Destroy)
