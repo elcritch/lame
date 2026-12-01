@@ -7,7 +7,7 @@ else:
   import std/posix as systemPosix
 
 import std/oserrors
-import ../[input, wire]
+import ../[input, transport, wire]
 import ./[oscompat, scene, xdgshell]
 include ./errorpragmas
 
@@ -17,6 +17,14 @@ type
     format, size: uint32
 
   Keymap = ref KeymapStorage
+
+  ClipboardSource* = ref object
+    clientId*: uint64
+    id*: uint32
+    transport*: Transport
+    mimeTypes*: seq[string]
+    mimeBytes*: int
+    used*, actionsSet*: bool
 
   WindowGrab* = object
     target*: Layer
@@ -36,6 +44,7 @@ type
     buttonSerial*, serialButton*: uint32
     buttonX*, buttonY*: WireFixed
     windowGrab*: WindowGrab
+    selection*: ClipboardSource
     keymap: Keymap
 
 proc `=destroy`(map: KeymapStorage) =

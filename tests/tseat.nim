@@ -13,6 +13,7 @@ import lame/[server, shm, transport, wire]
 import fixtures/localclient
 
 const
+  subcompositorId = 3'u32
   compositor = 4'u32
   shmId = 5'u32
   wmBase = 6'u32
@@ -24,6 +25,9 @@ const
   buffer = 12'u32
   pointerId = 13'u32
   keyboardId = 14'u32
+  managerId = 15'u32
+  dataDeviceId = 16'u32
+  sourceId = 17'u32
 
 template withSeatOutput(
     display, path, width, height, manage, body: untyped
@@ -57,8 +61,14 @@ proc mapWindow(
     color = 0'u32,
     outputId = 0'u32,
     seatVersion = 1'u32,
+    clipboardVersion = 0'u32,
+    bindSubcompositor = false,
 ) {.lameRaises.} =
   let globals = peer.discover(display)
+  if bindSubcompositor:
+    peer.bindGlobal(
+      globalId(globals, "wl_subcompositor"), "wl_subcompositor", subcompositorId
+    )
   peer.bindGlobal(globalId(globals, "wl_compositor"), "wl_compositor", compositor)
   peer.bindGlobal(globalId(globals, "wl_shm"), "wl_shm", shmId)
   peer.bindGlobal(globalId(globals, "xdg_wm_base"), "xdg_wm_base", wmBase)
@@ -102,6 +112,16 @@ proc mapWindow(
   discard peer.event(buffer, 0)
   if outputId != 0:
     peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", outputId, version = 2)
+    peer.exchange(display)
+  if clipboardVersion != 0:
+    peer.request(seatId, 1, [keyboardId])
+    peer.bindGlobal(
+      globalId(globals, "wl_data_device_manager"),
+      "wl_data_device_manager",
+      managerId,
+      version = clipboardVersion,
+    )
+    peer.request(managerId, 1, [dataDeviceId, seatId])
     peer.exchange(display)
 
 proc receive(peer: Transport, display: DisplayServer) {.lameRaises.} =
@@ -307,6 +327,39 @@ suite "virtual Wayland seat":
       lower.receive(display)
       discard lower.event(keyboardId, 2)
       check lower.peekHeader().isNone
+
+  test "pointer focus enters a subsurface while keyboard focus enters its main surface":
+    withSeat(display, path):
+      let caps = SeatPointer or SeatKeyboard
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      peer.mapWindow(display, 4, caps, bindSubcompositor = true)
+      display.installKeymap()
+      peer.request(seatId, 1, [keyboardId])
+      peer.request(compositor, 0, [15'u32])
+      peer.request(subcompositorId, 1, [16'u32, 15, core])
+      peer.request(16, 1, [2'u32, 0])
+      peer.request(15, 1, [buffer, 0, 0])
+      peer.request(15, 6)
+      peer.request(core, 6)
+      peer.exchange(display)
+      peer.readKeymap()
+      discard peer.event(buffer, 0)
+
+      display.sendInput(location(pointerEnter, 3))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      peer.receive(display)
+      let enter = peer.event(pointerId, 0)
+      var pos = HeaderSize + 4
+      check enter.readUint(pos) == 15
+      check enter.readUint(pos) == 256
+      let focus = peer.event(keyboardId, 1)
+      pos = HeaderSize + 4
+      check focus.readUint(pos) == core
+      discard peer.event(keyboardId, 4)
+      check peer.peekHeader().isNone
 
 proc point(kind: InputKind, x, y: int32): InputEvent =
   if kind == pointerEnter:
@@ -573,3 +626,259 @@ suite "seat capability recovery":
       peer.receive(display)
       discard peer.event(keyboardId, 2)
       discard peer.event(keyboardId, 5)
+
+const
+  plainText = "text/plain"
+  utf8Text = "text/plain;charset=utf-8"
+  clipboardCaps = SeatPointer or SeatKeyboard
+
+proc mimeRequest(
+    peer: Transport, id: uint32, opcode: uint16, mime: string, fds: openArray[cint] = []
+) {.lameRaises.} =
+  var msg = initWireMessage(id, opcode)
+  msg.addString(mime)
+  msg.finishMessage()
+  peer.enqueue(msg.bytes, fds)
+
+proc expectWord(peer: Transport, id: uint32, opcode: uint16): uint32 {.lameRaises.} =
+  let event = peer.event(id, opcode)
+  var pos = HeaderSize
+  event.readUint(pos)
+
+proc expectSelection(peer: Transport, types: openArray[string]): uint32 {.lameRaises.} =
+  result = peer.expectWord(dataDeviceId, 0)
+  check result >= 0xff00_0000'u32
+  for mime in types:
+    let event = peer.event(result, 0)
+    var pos = HeaderSize
+    check event.readString(pos) == mime
+  check peer.expectWord(dataDeviceId, 5) == result
+
+proc makeSource(peer: Transport, types: openArray[string]) {.lameRaises.} =
+  peer.request(managerId, 0, [sourceId])
+  for mime in types:
+    peer.mimeRequest(sourceId, 0, mime)
+
+proc requestPaste(
+    peer: Transport, display: DisplayServer, offer: uint32, mime: string
+): cint {.lameRaises.} =
+  var pipe = default(array[2, cint])
+  check posix.pipe(pipe) == 0
+  check fcntl(pipe[0], F_SETFL, fcntl(pipe[0], F_GETFL) or O_NONBLOCK) == 0
+  result = -1
+  defer:
+    if result < 0:
+      discard posix.close(pipe[0])
+    discard posix.close(pipe[1])
+  peer.mimeRequest(offer, 1, mime, [pipe[1]])
+  peer.exchange(display)
+  result = pipe[0]
+
+proc expectPaste(
+    source, target: Transport,
+    display: DisplayServer,
+    offer: uint32,
+    mime, payload: string,
+) {.lameRaises.} =
+  let reader = target.requestPaste(display, offer, mime)
+  defer:
+    discard posix.close(reader)
+  source.receive(display)
+  let packet = source.popMessage(1).get()
+  defer:
+    packet.closeFds()
+  let h = packet.bytes.peekHeader().get()
+  check h.objectId == sourceId and h.opcode == 1
+  var pos = HeaderSize
+  check packet.bytes.readString(pos) == mime
+  var outgoing = default(array[64, char])
+  require payload.len <= outgoing.len
+  for i in 0 ..< payload.len:
+    outgoing[i] = payload[i]
+  check posix.write(packet.fds()[0], addr outgoing[0], payload.len) == payload.len
+  packet.closeFds()
+  var received = default(array[64, char])
+  check posix.read(reader, addr received[0], received.len) == payload.len
+  check received == outgoing
+  check posix.read(reader, addr received[0], 1) == 0
+
+proc expectRejectedPaste(
+    source, target: Transport, display: DisplayServer, offer: uint32, mime: string
+) {.lameRaises.} =
+  let reader = target.requestPaste(display, offer, mime)
+  defer:
+    discard posix.close(reader)
+  source.receive(display)
+  check source.peekHeader().isNone
+  var received = '\0'
+  check posix.read(reader, addr received, 1) == 0
+
+proc focusClipboard(
+    previous, current: Transport, display: DisplayServer, x: int32, mime: string
+): uint32 {.lameRaises.} =
+  display.sendInput(location(pointerMotion, x))
+  display.click(1)
+  display.click(0)
+  previous.receive(display)
+  discard previous.event(pointerId, 1)
+  discard previous.event(keyboardId, 2)
+  check previous.peekHeader().isNone
+  current.receive(display)
+  current.expectEnter(uint32(x))
+  if mime == plainText:
+    result = current.expectSelection([plainText, utf8Text])
+  else:
+    result = current.expectSelection([mime])
+  discard current.event(keyboardId, 1)
+  discard current.event(keyboardId, 4)
+  discard current.event(pointerId, 3)
+  discard current.event(pointerId, 3)
+  check current.peekHeader().isNone
+
+suite "Wayland clipboard":
+  test "transfer MIME data both ways and reject serials and offers from outside focus":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 6, clipboardCaps, clipboardVersion = 1)
+      upper.mapWindow(display, 2, clipboardCaps, clipboardVersion = 3)
+      display.installKeymap()
+      display.sendInput(location(pointerEnter, 1))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 46, state: 1))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 46, state: 0))
+      lower.receive(display)
+      lower.readKeymap()
+      check lower.peekHeader().isNone
+      upper.receive(display)
+      upper.readKeymap()
+      upper.expectEnter(1)
+      check upper.expectWord(dataDeviceId, 5) == 0
+      discard upper.event(keyboardId, 1)
+      discard upper.event(keyboardId, 4)
+      discard upper.event(keyboardId, 3)
+      let release = upper.expectWord(keyboardId, 3)
+
+      lower.makeSource([utf8Text])
+      lower.request(dataDeviceId, 1, [sourceId, release])
+      lower.exchange(display)
+      check lower.peekHeader().isNone
+      check upper.peekHeader().isNone
+
+      upper.makeSource([plainText, utf8Text, plainText])
+      upper.request(dataDeviceId, 1, [sourceId, release + 100])
+      upper.exchange(display)
+      check upper.peekHeader().isNone
+      upper.request(dataDeviceId, 1, [sourceId, release])
+      upper.exchange(display)
+      let firstOffer = upper.expectSelection([plainText, utf8Text])
+      let lowerOffer = focusClipboard(upper, lower, display, 4, plainText)
+      expectRejectedPaste(upper, upper, display, firstOffer, utf8Text)
+      expectRejectedPaste(upper, lower, display, lowerOffer, "image/png")
+      expectPaste(upper, lower, display, lowerOffer, utf8Text, "from upper")
+
+      upper.request(firstOffer, 2) # server-created IDs do not emit delete_id
+      upper.exchange(display)
+      check upper.peekHeader().isNone
+      display.sendInput(InputEvent(kind: keyboardModifiers, depressed: 1))
+      lower.receive(display)
+      let modifiers = lower.expectWord(keyboardId, 4)
+      lower.request(dataDeviceId, 1, [sourceId, modifiers])
+      lower.exchange(display)
+      discard lower.expectSelection([utf8Text])
+      upper.receive(display)
+      discard upper.event(sourceId, 2)
+      let reverse = focusClipboard(lower, upper, display, 1, utf8Text)
+      check reverse == firstOffer # the name can be reused after destruction
+      expectPaste(lower, upper, display, reverse, utf8Text, "from lower")
+
+      lower.request(sourceId, 1)
+      lower.exchange(display)
+      check lower.expectWord(1, 1) == sourceId
+      upper.receive(display)
+      check upper.expectWord(dataDeviceId, 5) == 0
+      expectRejectedPaste(lower, upper, display, reverse, utf8Text)
+
+  test "renew clipboard offers after a capability loss and clear a disconnected source":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 6, clipboardCaps, clipboardVersion = 3)
+      upper.mapWindow(display, 2, clipboardCaps, clipboardVersion = 3)
+      display.installKeymap()
+      display.sendInput(location(pointerEnter, 1))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      lower.receive(display)
+      lower.readKeymap()
+      upper.receive(display)
+      upper.readKeymap()
+      upper.expectEnter(1)
+      check upper.expectWord(dataDeviceId, 5) == 0
+      let serial = upper.expectWord(keyboardId, 1)
+      discard upper.event(keyboardId, 4)
+      upper.makeSource([utf8Text])
+      upper.request(dataDeviceId, 1, [sourceId, serial])
+      upper.exchange(display)
+      discard upper.expectSelection([utf8Text])
+
+      let dragSource = sourceId + 1
+      display.click(1)
+      upper.receive(display)
+      let dragSerial = upper.expectWord(pointerId, 3)
+      upper.request(managerId, 0, [dragSource])
+      upper.request(dragSource, 2, [1'u32])
+      upper.request(dataDeviceId, 0, [dragSource, core, 0'u32, dragSerial])
+      upper.exchange(display)
+      discard upper.event(dragSource, 2)
+      check upper.peekHeader().isNone
+      display.click(0)
+      upper.receive(display)
+      discard upper.event(pointerId, 3)
+      let original = focusClipboard(upper, lower, display, 4, utf8Text)
+
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      lower.receive(display)
+      discard lower.event(keyboardId, 2)
+      check lower.expectWord(seatId, 0) == SeatPointer
+      upper.receive(display)
+      check upper.expectWord(seatId, 0) == SeatPointer
+      expectRejectedPaste(upper, lower, display, original, utf8Text)
+      lower.request(dataDeviceId, 2)
+      lower.exchange(display)
+      check lower.expectWord(1, 1) == dataDeviceId
+
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      lower.receive(display)
+      check lower.expectWord(seatId, 0) == clipboardCaps
+      upper.receive(display)
+      check upper.expectWord(seatId, 0) == clipboardCaps
+      lower.request(seatId, 1, [sourceId]) # the application recreates its keyboard
+      lower.request(managerId, 1, [dataDeviceId, seatId])
+      lower.exchange(display)
+      check lower.peekHeader().isNone
+      display.installKeymap()
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      lower.receive(display)
+      let keymap = lower.popMessage(1).get()
+      check keymap.bytes.peekHeader().get().objectId == sourceId
+      keymap.closeFds()
+      let renewed = lower.expectSelection([utf8Text])
+      check renewed != original
+      discard lower.event(sourceId, 1)
+      discard lower.event(sourceId, 4)
+      expectPaste(upper, lower, display, renewed, utf8Text, "kept across seat loss")
+
+      upper.close()
+      lower.receive(display)
+      lower.receive(display)
+      check lower.expectWord(dataDeviceId, 5) == 0

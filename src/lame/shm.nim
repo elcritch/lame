@@ -158,6 +158,10 @@ proc createBuffer*(
     format: format,
   )
 
+func bufferDimensions*(buffer: ShmBuffer): tuple[width, height: int] =
+  ## Reports the pixel dimensions of an existing shared-memory buffer.
+  (int(buffer.width), int(buffer.height))
+
 proc readFrame*(buffer: ShmBuffer): ShmFrame {.lameRaises.} =
   ## Copies the current pixel contents without changing the descriptor's seek
   ## offset. A truncated file raises ShmError. Reuse of the client buffer

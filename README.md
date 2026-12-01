@@ -1,8 +1,8 @@
 # Lame
 
-LAME is a Wayland compositor written in Nim with nested Wayland and standalone DRM/KMS examples built with Nimony. It handles shared-memory windows, xdg-shell toplevels, pointer and keyboard focus, and live output changes. The headless example advertises `wl_compositor` v1, `wl_shm` v1, and `wl_output` v2.
+LAME is a Wayland compositor written in Nim with nested Wayland and standalone DRM/KMS examples built with Nimony. It handles shared-memory windows, xdg-shell toplevels, pointer and keyboard focus, clipboard selections, and live output changes. The headless example advertises `wl_compositor` v4, `wl_subcompositor` v1, `wl_shm` v1, and `wl_output` v2.
 
-Embedders can observe attachments through `newDisplayServer(socketPath, onCommit = ...)` and drive the display with `step(timeoutMs)`. Each callback receives the client ID, surface ID, attach offset, and a packed CPU frame, or `none` on detach. Set `enableInput = true` to expose a virtual `wl_seat` v5 fed by the backend. [Implementation plan](PLAN.md)
+Embedders can observe attachments through `newDisplayServer(socketPath, onCommit = ...)` and drive the display with `step(timeoutMs)`. Each callback receives the client ID, surface ID, attach offset, and a packed CPU frame, or `none` on detach. Set `enableInput = true` to expose a virtual `wl_seat` v5 and the clipboard from `wl_data_device_manager` v3. [Implementation plan](PLAN.md)
 
 ## Run the window demo on macOS
 
@@ -72,9 +72,16 @@ From another terminal, point the demo client at the nested socket.
 ```sh
 WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-nested" build/simple-shm
 WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-nested" LIBGL_ALWAYS_SOFTWARE=1 alacritty
+WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-nested" foot
 ```
 
 LAME cascades new windows and raises the window you click. The active window receives keyboard input. Clients can request interactive moves and edge resizes from a pointer press. LAME scales the composed output and pointer coordinates to the host window and uses host frame callbacks to pace its clients.
+
+Use each terminal's copy and paste shortcuts to transfer text between windows. LAME
+offers the active clipboard selection to the focused client and passes the transfer
+descriptor to the source process so it can write the requested MIME type. Clipboard
+contents remain available while their source stays connected. Drag and drop is
+currently unsupported.
 
 Alacritty and `simple-shm` were tested together under Sway 1.12 on FreeBSD. Their test checked stacking, typing, scrolling, and focus changes. A separate Wayland client verified move and resize with Sway pointer input.
 
@@ -130,9 +137,11 @@ restores it at the selected mode.
 
 In a Linux guest with a VirtIO GPU, the standalone compositor presented changing
 frames at 1280×800 and delivered evdev pointer motion and key events to a client.
-On FreeBSD, a stock Alacritty session and `simple-shm` survived 1080p and 4K mode changes,
-DRM output off/on, a simulated DisplayPort disconnect, and a VT switch on a physical
-AMD Radeon 780M.
+On FreeBSD with a physical AMD Radeon 780M, Foot and Alacritty kept their original
+processes and PTYs through 1080p and 4K mode changes, DRM output off/on, a simulated
+DisplayPort disconnect, and a VT switch. Both clipboard directions delivered exact
+UTF-8 text. Selections copied before output power cycling, connector loss, and VT
+deactivation could still be pasted after recovery.
 
 The KMS lifecycle test uses mock DRM and seat interfaces. It covers rejected modes,
 pending page flips, power, connector loss, and VT reactivation without a physical display.

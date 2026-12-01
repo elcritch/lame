@@ -7,8 +7,6 @@ when defined(nimony):
 import ../shm
 import ../wire
 import ./xdgshell
-when not defined(nimony):
-  import ./errors
 include ./errorpragmas
 
 type
@@ -25,9 +23,11 @@ type
     alive*: bool
 
   Layer* = ref object
-    toplevel: Layer
+    toplevel, subsurfaceRoot: Layer
     x*, y*: int64
     frame: ShmFrame
+    scale*: int32 = 1
+    transform*: int32
     identity*: SurfaceIdentity
     originX*, originY*: int64
     bounds*: Rect
@@ -48,14 +48,24 @@ const maxSceneBytes = 2 * MaxShmFrameBytes
 func rootLayer*(layer: Layer): Layer =
   if layer != nil and layer.toplevel != nil: layer.toplevel else: layer
 
-proc setFrame*(
-    scene: Scene,
-    current: var Layer,
-    parent: Layer,
-    frame: sink ShmFrame,
-    popupX = 0'i64,
-    popupY = 0'i64,
-): bool =
+func keyboardLayer*(layer: Layer): Layer =
+  if layer != nil and layer.subsurfaceRoot != nil: layer.subsurfaceRoot else: layer
+
+func bufferDimensions*(layer: Layer): tuple[width, height: int] =
+  if layer == nil:
+    (0, 0)
+  else:
+    (layer.frame.width, layer.frame.height)
+
+func surfaceDimensions*(layer: Layer): tuple[width, height: int] =
+  let (width, height) = layer.bufferDimensions()
+  let scale = int(layer.scale)
+  if (layer.transform and 1) != 0:
+    (height div scale, width div scale)
+  else:
+    (width div scale, height div scale)
+
+proc storeFrame*(scene: Scene, current: var Layer, frame: sink ShmFrame): bool =
   let previousBytes =
     if current == nil:
       0
@@ -67,33 +77,47 @@ proc setFrame*(
     return false
 
   if current == nil:
-    if parent == nil:
-      current = Layer()
-      if scene.manageWindows:
-        current.bounds.x =
-          min(int64(scene.nextWindow * 48), max(0'i64, int64(scene.width) - 48))
-        current.bounds.y =
-          min(int64(scene.nextWindow * 32), max(0'i64, int64(scene.height) - 32))
-        scene.nextWindow = (scene.nextWindow + 1) mod 8
-      scene.layers.add(current)
-    else:
-      current = Layer(
-        toplevel: parent.rootLayer(),
-        bounds: Rect(x: parent.bounds.x + popupX, y: parent.bounds.y + popupY),
-      )
-      # A popup belongs above its parent group and below later toplevels.
-      var index = scene.layers.len
-      while index > 0 and scene.layers[index - 1].rootLayer() != current.toplevel:
-        dec index
-      when defined(nimony):
-        assert index >= 0
-        scene.layers.insert([current], index)
-      else:
-        scene.layers.insert(current, index)
+    current = Layer()
   current.frame = frame
-  current.mapped = true
   scene.bytes = retainedBytes + frameBytes
   true
+
+proc show*(
+    scene: Scene, layer, parent, subsurfaceRoot: Layer, popupX = 0'i64, popupY = 0'i64
+) =
+  if parent == nil:
+    layer.bounds = Rect()
+    if scene.manageWindows:
+      layer.bounds.x =
+        min(int64(scene.nextWindow * 48), max(0'i64, int64(scene.width) - 48))
+      layer.bounds.y =
+        min(int64(scene.nextWindow * 32), max(0'i64, int64(scene.height) - 32))
+      scene.nextWindow = (scene.nextWindow + 1) mod 8
+    scene.layers.add(layer)
+  else:
+    layer.toplevel = parent.rootLayer()
+    layer.subsurfaceRoot = subsurfaceRoot
+    layer.bounds = Rect(x: parent.bounds.x + popupX, y: parent.bounds.y + popupY)
+    var index = scene.layers.len
+    while index > 0 and scene.layers[index - 1].rootLayer() != layer.toplevel:
+      dec index
+    when defined(nimony):
+      assert index >= 0
+      scene.layers.insert([layer], index)
+    else:
+      scene.layers.insert(layer, index)
+  layer.mapped = true
+
+proc restackSubsurfaces*(scene: Scene, root: Layer, stack: openArray[Layer]) =
+  var ordered: seq[Layer] = @[]
+  for i in 0 ..< scene.layers.len:
+    let layer = scene.layers[i]
+    if layer == root:
+      for j in 0 ..< stack.len:
+        ordered.add(stack[j])
+    elif layer.subsurfaceRoot != root:
+      ordered.add(layer)
+  scene.layers = ordered
 
 proc raiseWindow*(scene: Scene, layer: Layer) =
   let root = layer.rootLayer()
@@ -140,14 +164,20 @@ proc setMode*(scene: Scene, width, height, refreshMilliHz: int32) =
       if layer.toplevel == nil:
         scene.positionWindow(layer, layer.bounds.x, layer.bounds.y)
 
-proc remove*(scene: Scene, layer: var Layer) =
-  if layer != nil:
+proc hide*(scene: Scene, layer: Layer) =
+  if layer != nil and layer.mapped:
     for i in 0 ..< scene.layers.len:
       if scene.layers[i] == layer:
-        scene.bytes -= layer.frame.pixels.len * sizeof(uint32)
         scene.layers.delete(i)
         break
     layer.mapped = false
+    layer.toplevel = nil
+    layer.subsurfaceRoot = nil
+
+proc remove*(scene: Scene, layer: var Layer) =
+  if layer != nil:
+    scene.hide(layer)
+    scene.bytes -= layer.frame.pixels.len * sizeof(uint32)
     layer.frame = ShmFrame()
     layer = nil
 
@@ -168,8 +198,9 @@ func hitTest*(scene: Scene, x, y: WireFixed): Layer =
     return nil
   for i in countdown(scene.layers.high, 0):
     let layer = scene.layers[i]
-    if pixelX >= layer.x and pixelY >= layer.y and pixelX < layer.x + layer.frame.width and
-        pixelY < layer.y + layer.frame.height and
+    let (width, height) = layer.surfaceDimensions()
+    if pixelX >= layer.x and pixelY >= layer.y and pixelX < layer.x + width and
+        pixelY < layer.y + height and
         layer.inputRegion.accepts(pixelX - layer.originX, pixelY - layer.originY):
       return layer
   nil
@@ -194,21 +225,47 @@ func over(source, destination: uint32): uint32 {.inline.} =
     result = result or (min(value, 255'u32) shl shift)
 
 proc draw(destination: var ShmFrame, layer: Layer) =
+  let (width, height) = layer.surfaceDimensions()
   let left = max(0'i64, layer.x)
   let top = max(0'i64, layer.y)
-  let right = min(int64(destination.width), layer.x + int64(layer.frame.width))
-  let bottom = min(int64(destination.height), layer.y + int64(layer.frame.height))
+  let right = min(int64(destination.width), layer.x + int64(width))
+  let bottom = min(int64(destination.height), layer.y + int64(height))
   if left >= right or top >= bottom:
     return
 
+  # Apply the client's transform to look up the buffer pixel for each screen
+  # position. Keeping the original snapshot also allows transform-only commits.
+  let stride = layer.frame.width
+  let lastRow = (layer.frame.height - 1) * stride
+  let (start, columnStep, rowStep) =
+    case layer.transform
+    of 1:
+      (lastRow, -stride, 1)
+    of 2:
+      (lastRow + stride - 1, -1, -stride)
+    of 3:
+      (stride - 1, stride, -1)
+    of 4:
+      (stride - 1, -1, stride)
+    of 5:
+      (0, stride, 1)
+    of 6:
+      (lastRow, 1, -stride)
+    of 7:
+      (lastRow + stride - 1, -stride, -1)
+    else:
+      (0, 1, stride)
+  let dx = columnStep * int(layer.scale)
+  let dy = rowStep * int(layer.scale)
+  let startColumn = int(left - layer.x) * dx
   for y in int(top) ..< int(bottom):
     var outputIndex = y * destination.width + int(left)
-    var inputIndex = int(int64(y) - layer.y) * layer.frame.width + int(left - layer.x)
+    var inputIndex = start + startColumn + int(int64(y) - layer.y) * dy
     for x in int(left) ..< int(right):
       destination.pixels[outputIndex] =
         over(layer.frame.pixels[inputIndex], destination.pixels[outputIndex])
       inc outputIndex
-      inc inputIndex
+      inputIndex += dx
 
 proc compose*(scene: Scene): ShmFrame {.lameRaises.} =
   let width = int(scene.width)

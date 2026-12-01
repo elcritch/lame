@@ -3,8 +3,10 @@
 when defined(nimony):
   {.feature: "lenientnils".}
 
-import ../[input, wire]
+import ../input
 import ./[client, scene, seat]
+when not defined(nimony):
+  from ./errors import failWire
 include ./errorpragmas
 
 proc deliver(
@@ -66,11 +68,13 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
 proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let active = seat.keyboardInside and seat.keymap().fd >= 0
   if active and (seat.selected == nil or not seat.selected.mapped):
-    seat.selected = seat.pointerFocus
+    seat.selected = seat.pointerFocus.keyboardLayer()
     if seat.selected == nil or not seat.selected.mapped:
-      seat.selected = scene.topLayer()
+      seat.selected = scene.topLayer().keyboardLayer()
   let target = if active: seat.selected else: nil
   let previous = seat.keyboardFocus
+  for i in 0 ..< clients.len:
+    clients[i].syncClipboard(target)
   if target == previous:
     return
   seat.keyboardFocus = target
@@ -127,7 +131,7 @@ proc pointerButton(
     if not changingWindow:
       if scene.manageWindows:
         scene.raiseWindow(target)
-      seat.selected = target
+      seat.selected = target.keyboardLayer()
       refreshKeyboard(scene, seat, clients)
   elif event.state == 0 and index >= 0:
     seat.buttons.delete(index)

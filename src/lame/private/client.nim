@@ -2,6 +2,7 @@
 
 when defined(nimony):
   {.feature: "lenientnils".}
+  import std/[assertions, sequtils]
 
 import std/[options, tables]
 import ../[input, protocol, shm, transport, wire]
@@ -21,6 +22,10 @@ type
 
   CommitHandler* = proc(commit: SurfaceCommit) {.closure, raises: [].}
 
+  CommitBatch = object
+    observer: CommitHandler
+    attachments: seq[SurfaceCommit]
+
   Kind = enum
     display = "wl_display"
     registry = "wl_registry"
@@ -35,20 +40,36 @@ type
     inputSeat = "wl_seat"
     inputPointer = "wl_pointer"
     inputKeyboard = "wl_keyboard"
+    dataManager = "wl_data_device_manager"
+    dataSource = "wl_data_source"
+    dataDevice = "wl_data_device"
+    dataOffer = "wl_data_offer"
     xdgWmBase = "xdg_wm_base"
     xdgSurface = "xdg_surface"
     xdgToplevel = "xdg_toplevel"
     xdgPositioner = "xdg_positioner"
     xdgPopup = "xdg_popup"
+    subcompositor = "wl_subcompositor"
+    subsurface = "wl_subsurface"
 
   SurfaceRole = enum
     noRole
     toplevelRole
     popupRole
     cursorRole
+    dragIconRole
+    subsurfaceRole
 
   SizeLimits = object
     minWidth, minHeight, maxWidth, maxHeight: int32
+
+  SurfaceState = object
+    attaching, resetOffset, inputRegionChanged: bool
+    buffer: Resource
+    inputRegion: InputRegion
+    x, y, scale, transform: int32
+    dx, dy: int64
+    frames: seq[uint32]
 
   Resource = ref object
     id, version: uint32
@@ -59,6 +80,10 @@ type
       storage: ShmBuffer
     of inputPointer, inputKeyboard:
       listening: bool
+    of dataSource, dataOffer:
+      clipboardSource: ClipboardSource
+    of dataDevice:
+      clipboardOffer: Resource
     of region:
       inputBounds: InputRegion
       inputBoundsShared: bool
@@ -77,6 +102,14 @@ type
       identity: SurfaceIdentity
       pendingInputRegion, activeInputRegion: InputRegion
       inputRegionChanged: bool
+      pendingScale, pendingTransform: int32
+      subsurfaceId, parentId: uint32
+      synchronized, cachedCommit: bool
+      cachedState: SurfaceState
+      pendingChildren, activeChildren: seq[uint32] # Zero marks the parent in the stack.
+      childX, childY, pendingChildX, pendingChildY: int32
+    of subsurface:
+      subsurfaceCore: Resource
     of xdgWmBase:
       shellSurfaces: int
     of xdgSurface:
@@ -95,15 +128,20 @@ type
 
   Client* = ref object
     id: uint64
-    nextObject, configureSerial: uint32
+    nextObject, nextServerObject, configureSerial: uint32
     transport*: Transport
     objects: Table[uint32, Resource]
+    freeServerIds: seq[uint32]
     bufferedWork*, closing*: bool
     eof, experimentalXdgShell: bool
     mappedSurfaces, popupStack: seq[Resource]
     scene: Scene
     seat: Seat
-    outputs, seats, pointers, keyboards: seq[Resource]
+    outputs, seats, pointers, keyboards, dataDevices: seq[Resource]
+    clipboardFocused: bool
+    advertisedSelection: ClipboardSource
+    clipboardSerials: array[64, uint32]
+    nextClipboardSerial: int
 
 when defined(nimony):
   type ProtocolError = ref object of LameError
@@ -114,8 +152,21 @@ else:
     objectId, code: uint32
 
 const
-  globals = [compositor, shmGlobal, output, xdgWmBase, inputSeat]
+  globals =
+    [compositor, shmGlobal, output, xdgWmBase, inputSeat, dataManager, subcompositor]
+  FirstServerId = 0xff00_0000'u32
+  WlInvalidScale = 0'u32
+  WlInvalidTransform = 1'u32
+  WlInvalidSize = 2'u32
   WlDefunctRole = 4'u32
+  DataDeviceRole = 0'u32
+  DataDeviceUsedSource = 1'u32
+  DataSourceInvalidMask = 0'u32
+  DataSourceInvalid = 1'u32
+  DataOfferInvalidFinish = 0'u32
+  DataOfferInvalid = 3'u32
+  MaxClipboardMimeTypes = 64
+  MaxClipboardMimeBytes = 16 * 1024
   maxObjects = 4096
   requestsPerStep = 32
 
@@ -128,17 +179,32 @@ proc fail(objectId, code: uint32, message: string) {.lameRaises, noreturn.} =
     error.code = code
     raise error
 
-proc register(
-    c: Client, id: uint32, kind: Kind, version = 1'u32
+proc addResource(
+    c: Client, id: uint32, kind: Kind, version: uint32
 ): Resource {.lameRaises.} =
-  if id == 0 or id > c.nextObject or id >= 0xff00_0000'u32 or id in c.objects:
-    fail(1, 0, "invalid new object ID " & $id)
   if c.objects.len >= maxObjects:
     fail(1, 2, "client object limit reached")
   result = Resource(id: id, kind: kind, version: version)
   c.objects[id] = result
+
+proc register(
+    c: Client, id: uint32, kind: Kind, version = 1'u32
+): Resource {.lameRaises.} =
+  if id == 0 or id > c.nextObject or id >= FirstServerId or id in c.objects:
+    fail(1, 0, "invalid new object ID " & $id)
+  result = c.addResource(id, kind, version)
   if id == c.nextObject:
     inc c.nextObject
+
+proc registerOffer(c: Client, version: uint32): Resource {.lameRaises.} =
+  if c.freeServerIds.len > 0:
+    result = c.addResource(c.freeServerIds[^1], dataOffer, version)
+    c.freeServerIds.setLen(c.freeServerIds.len - 1)
+  else:
+    if c.nextServerObject == high(uint32):
+      fail(1, 2, "client server object ID limit reached")
+    result = c.addResource(c.nextServerObject, dataOffer, version)
+    inc c.nextServerObject
 
 proc newClient*(
     id: uint64,
@@ -150,6 +216,7 @@ proc newClient*(
   result = Client(
     id: id,
     nextObject: 1,
+    nextServerObject: FirstServerId,
     transport: transport,
     scene: scene,
     experimentalXdgShell: experimentalXdgShell,
@@ -184,21 +251,26 @@ template decode(
 
 proc retire(c: Client, id: uint32) {.lameRaises.} =
   c.objects.del(id)
-  c.send encodeWlDisplayDeleteId(1, id)
+  if id >= FirstServerId:
+    c.freeServerIds.add(id)
+  else:
+    c.send encodeWlDisplayDeleteId(1, id)
 
 func advertises(c: Client, kind: Kind): bool =
   case kind
   of xdgWmBase:
     c.experimentalXdgShell
-  of inputSeat:
+  of inputSeat, dataManager:
     c.seat != nil
   else:
     true
 
 func globalVersion(kind: Kind): uint32 =
   case kind
+  of compositor: 4'u32
   of output: 2'u32
   of inputSeat: 5'u32
+  of dataManager: 3'u32
   else: 1'u32
 
 proc sendOutputMode(c: Client, bound: Resource) {.lameRaises.} =
@@ -241,21 +313,44 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
   else:
     discard
 
-func windowGeometry(core: Resource): Rect =
-  intersect(core.content, core.geometry.get(core.content))
+func surfaceBounds(c: Client, core: Resource): Rect =
+  result = core.content
+  for i in 0 ..< core.activeChildren.len:
+    let id = core.activeChildren[i]
+    if id != 0:
+      let child = c.objects.getOrDefault(id)
+      if child.hasBuffer:
+        var bounds = c.surfaceBounds(child)
+        bounds.x += child.childX
+        bounds.y += child.childY
+        let left = min(result.x, bounds.x)
+        let top = min(result.y, bounds.y)
+        let right = max(result.x + result.width, bounds.x + bounds.width)
+        let bottom = max(result.y + result.height, bounds.y + bounds.height)
+        result = Rect(x: left, y: top, width: right - left, height: bottom - top)
 
-proc applyGeometry(c: Client, core: Resource) {.lameRaises.} =
-  if core.layer != nil:
-    if core.pendingGeometry.isSome:
-      let bounds = intersect(core.content, core.pendingGeometry.get)
+func windowGeometry(c: Client, core: Resource): Rect =
+  if core.geometry.isSome:
+    core.geometry.get
+  else:
+    c.surfaceBounds(core)
+
+proc applyGeometry(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
+  if core.layer != nil and core.layer.mapped:
+    if ownCommit and core.pendingGeometry.isSome:
+      let bounds = intersect(c.surfaceBounds(core), core.pendingGeometry.get)
       if bounds.width == 0 or bounds.height == 0:
         fail(
-          core.xdgSurfaceId, XdgInvalidSize, "window geometry falls outside the buffer"
+          core.xdgSurfaceId, XdgInvalidSize, "window geometry falls outside the surface"
         )
-      core.geometry = core.pendingGeometry
+      core.geometry = some(bounds)
       core.pendingGeometry = default(Option[Rect])
-    let bounds = core.windowGeometry()
-    let configured = core.mapping.takeConfigure()
+    let bounds = c.windowGeometry(core)
+    let configured =
+      if ownCommit:
+        core.mapping.takeConfigure()
+      else:
+        WindowConfigure()
     let layer = core.layer
     if configured.positionGeneration == layer.positionGeneration and
         (configured.anchorRight or configured.anchorBottom):
@@ -283,16 +378,109 @@ proc applyGeometry(c: Client, core: Resource) {.lameRaises.} =
       if role != nil and role.kind == xdgToplevel and not role.window.resizing:
         role.window = WindowConfigure(activated: role.window.activated)
 
-proc commitAttachment(
-    c: Client, resource: Resource, parent: Layer, onCommit: CommitHandler
+proc showSurface(
+    c: Client, core: Resource, parent, subsurfaceRoot: Layer
 ) {.lameRaises.} =
-  if not resource.attaching:
-    c.applyGeometry(resource)
-    return
-  let attached = resource.pendingBuffer
-  var commit =
-    SurfaceCommit(clientId: c.id, surfaceId: resource.id, x: resource.x, y: resource.y)
-  if attached != nil:
+  if not core.layer.mapped:
+    c.scene.show(core.layer, parent, subsurfaceRoot, core.popupX, core.popupY)
+    c.mappedSurfaces.add(core)
+    for i in 0 ..< c.outputs.len:
+      c.send encodeWlSurfaceEnter(core.id, c.outputs[i].id)
+
+proc hideSurface(c: Client, core: Resource) {.lameRaises.} =
+  if core.layer != nil and core.layer.mapped:
+    for i in 0 ..< c.outputs.len:
+      c.send encodeWlSurfaceLeave(core.id, c.outputs[i].id)
+    for i in 0 ..< c.mappedSurfaces.len:
+      if c.mappedSurfaces[i] == core:
+        c.mappedSurfaces.delete(i)
+        break
+    c.scene.hide(core.layer)
+
+proc hideSubsurfaces(c: Client, core: Resource) {.lameRaises.} =
+  for i in 0 ..< core.activeChildren.len:
+    let id = core.activeChildren[i]
+    if id != 0:
+      let child = c.objects.getOrDefault(id)
+      c.hideSurface(child)
+      c.hideSubsurfaces(child)
+
+proc releaseBuffer(c: Client, attached: Resource) {.lameRaises.} =
+  if attached != nil and c.objects.getOrDefault(attached.id) == attached:
+    c.send encodeWlBufferRelease(attached.id)
+
+proc validateScale(c: Client, core: Resource) {.lameRaises.} =
+  let attached = if core.attaching: core.pendingBuffer else: core.cachedState.buffer
+  let (width, height) =
+    if attached != nil:
+      attached.storage.bufferDimensions()
+    elif core.attaching or core.cachedState.attaching:
+      (0, 0)
+    else:
+      core.layer.bufferDimensions()
+  let scale = int(core.pendingScale)
+  if width mod scale != 0 or height mod scale != 0:
+    fail(core.id, WlInvalidSize, "buffer dimensions must be multiples of the scale")
+
+proc takePending(core: Resource): SurfaceState =
+  result = SurfaceState(
+    attaching: core.attaching,
+    buffer: core.pendingBuffer,
+    x: core.x,
+    y: core.y,
+    dx: core.x,
+    dy: core.y,
+    scale: core.pendingScale,
+    transform: core.pendingTransform,
+    inputRegionChanged: core.inputRegionChanged,
+    inputRegion: core.pendingInputRegion,
+    frames: move(core.pendingFrames),
+  )
+  core.attaching = false
+  core.pendingBuffer = nil
+  core.inputRegionChanged = false
+  core.pendingInputRegion = nil
+
+proc cacheSurface(c: Client, core: Resource) {.lameRaises.} =
+  let pending = core.takePending()
+  if pending.attaching:
+    if core.cachedState.buffer != pending.buffer:
+      c.releaseBuffer(core.cachedState.buffer)
+    core.cachedState.attaching = true
+    core.cachedState.buffer = pending.buffer
+    core.cachedState.x = pending.x
+    core.cachedState.y = pending.y
+    if pending.buffer != nil:
+      core.cachedState.dx += pending.dx
+      core.cachedState.dy += pending.dy
+    else:
+      core.cachedState.dx = 0
+      core.cachedState.dy = 0
+      core.cachedState.resetOffset = true
+  if pending.inputRegionChanged:
+    core.cachedState.inputRegionChanged = true
+    core.cachedState.inputRegion = pending.inputRegion
+  core.cachedState.scale = pending.scale
+  core.cachedState.transform = pending.transform
+  for i in 0 ..< pending.frames.len:
+    core.cachedState.frames.add(pending.frames[i])
+  core.cachedCommit = true
+
+proc applySurfaceState(
+    c: Client,
+    core: Resource,
+    state: SurfaceState,
+    parent: Layer,
+    changes: var CommitBatch,
+) {.lameRaises.} =
+  if state.inputRegionChanged:
+    core.activeInputRegion = state.inputRegion
+  for i in 0 ..< state.frames.len:
+    core.committedFrames.add(state.frames[i])
+
+  let attached = state.buffer
+  var commit = SurfaceCommit(clientId: c.id, surfaceId: core.id, x: state.x, y: state.y)
+  if state.attaching and attached != nil:
     # A client may destroy a buffer after attach and reuse its numeric ID.
     let live = c.objects.getOrDefault(attached.id) == attached
     var frame = ShmFrame()
@@ -302,44 +490,120 @@ proc commitAttachment(
       if live:
         fail(attached.id, err.code, err.msg)
       fail(1, 3, "unable to read a destroyed buffer: " & err.msg)
-    if onCommit != nil:
+    if changes.observer != nil:
       commit.frame = some(frame)
-    if resource.mapping.isMapped:
-      let newlyMapped = resource.layer == nil
-      resource.content = Rect(
-        x: resource.content.x + int64(resource.x),
-        y: resource.content.y + int64(resource.y),
-        width: int64(frame.width),
-        height: int64(frame.height),
-      )
-      if not c.scene.setFrame(
-        resource.layer, parent, frame, resource.popupX, resource.popupY
-      ):
-        fail(1, 2, "display surface memory limit reached")
-      resource.layer.identity = resource.identity
-      c.applyGeometry(resource)
-      if newlyMapped:
-        for i in 0 ..< c.outputs.len:
-          c.send encodeWlSurfaceEnter(resource.id, c.outputs[i].id)
-    if live:
-      c.send encodeWlBufferRelease(attached.id)
-  resource.hasBuffer = attached != nil
-  resource.attaching = false
-  resource.pendingBuffer = nil
-  if onCommit != nil:
-    onCommit(commit)
+    if not c.scene.storeFrame(core.layer, frame):
+      fail(1, 2, "display surface memory limit reached")
+    core.layer.identity = core.identity
+    if state.resetOffset:
+      core.content = Rect()
+    core.content.x += state.dx
+    core.content.y += state.dy
+    if core.mapping.isMapped:
+      c.showSurface(core, parent, nil)
+    c.releaseBuffer(attached)
+  elif state.attaching:
+    c.hideSubsurfaces(core)
+    c.hideSurface(core)
+    c.scene.remove(core.layer)
+    core.content = Rect()
+  if core.layer != nil:
+    core.layer.scale = state.scale
+    core.layer.transform = state.transform
+    let (width, height) = core.layer.surfaceDimensions()
+    core.content.width = width
+    core.content.height = height
+  if state.attaching:
+    core.hasBuffer = attached != nil
+  if state.attaching and changes.observer != nil:
+    changes.attachments.add(move(commit))
 
 proc unmap(c: Client, resource: Resource) {.lameRaises.} =
-  if resource.mapping.isMapped:
-    for i in 0 ..< c.outputs.len:
-      c.send encodeWlSurfaceLeave(resource.id, c.outputs[i].id)
-    for i in 0 ..< c.mappedSurfaces.len:
-      if c.mappedSurfaces[i] == resource:
-        c.mappedSurfaces.delete(i)
-        break
+  c.hideSubsurfaces(resource)
+  c.hideSurface(resource)
   c.scene.remove(resource.layer)
   resource.content = Rect()
   resource.mapping.commitBuffer(false)
+
+func mainSurface(c: Client, core: Resource): Resource =
+  result = core
+  while result.parentId != 0:
+    result = c.objects.getOrDefault(result.parentId)
+
+func isSynchronized(c: Client, core: Resource): bool =
+  var current = core
+  while current.parentId != 0:
+    if current.synchronized:
+      return true
+    current = c.objects.getOrDefault(current.parentId)
+  false
+
+proc applyCachedState(
+    c: Client, core: Resource, changes: var CommitBatch
+): bool {.lameRaises.} =
+  result = core.cachedCommit
+  if result:
+    c.applySurfaceState(core, core.cachedState, nil, changes)
+    core.cachedState = SurfaceState()
+    core.cachedCommit = false
+
+proc applyChildCommits(
+    c: Client, core: Resource, inheritedSync, ownCommit: bool, changes: var CommitBatch
+) {.lameRaises.} =
+  if ownCommit:
+    core.activeChildren = core.pendingChildren
+  for i in 0 ..< core.activeChildren.len:
+    let id = core.activeChildren[i]
+    if id != 0:
+      let child = c.objects.getOrDefault(id)
+      if ownCommit:
+        child.childX = child.pendingChildX
+        child.childY = child.pendingChildY
+      if inheritedSync or child.synchronized:
+        let cached = c.applyCachedState(child, changes)
+        c.applyChildCommits(child, true, cached, changes)
+
+proc gatherSubsurfaceLayers(
+    c: Client, core: Resource, root: Layer, stack: var seq[Layer]
+) {.lameRaises.} =
+  if core.activeChildren.len == 0:
+    stack.add(core.layer)
+  for i in 0 ..< core.activeChildren.len:
+    let id = core.activeChildren[i]
+    if id == 0:
+      stack.add(core.layer)
+    else:
+      let child = c.objects.getOrDefault(id)
+      if child.hasBuffer:
+        c.showSurface(child, core.layer, root)
+        let layer = child.layer
+        layer.originX = core.layer.originX + child.childX
+        layer.originY = core.layer.originY + child.childY
+        layer.x = layer.originX + child.content.x
+        layer.y = layer.originY + child.content.y
+        layer.bounds = Rect(
+          x: layer.x,
+          y: layer.y,
+          width: child.content.width,
+          height: child.content.height,
+        )
+        layer.inputRegion = child.activeInputRegion
+        c.gatherSubsurfaceLayers(child, root, stack)
+
+proc updateSurfaceTree(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
+  let main = c.mainSurface(core)
+  if main.layer != nil and main.layer.mapped:
+    c.applyGeometry(main, ownCommit and main == core)
+    if main.activeChildren.len != 0:
+      var stack: seq[Layer] = @[]
+      c.gatherSubsurfaceLayers(main, main.layer, stack)
+      c.scene.restackSubsurfaces(main.layer, stack)
+
+proc notifyAttachments(c: Client, changes: CommitBatch) =
+  for i in 0 ..< changes.attachments.len:
+    changes.observer(changes.attachments[i])
+    if c.transport.socketFd < 0: # The observer may close the display.
+      break
 
 proc descendsFrom(c: Client, popup, ancestor: Resource): bool =
   var parent = popup.popupParent
@@ -421,7 +685,7 @@ proc sendPopupConfigure(c: Client, core, popup: Resource) {.lameRaises.} =
   let wmId = popup.shellSurface.wmBase.id
   if not parent.mapping.isMapped:
     fail(wmId, XdgInvalidPopupParent, "popup parent must be mapped")
-  let geometry = parent.windowGeometry()
+  let geometry = c.windowGeometry(parent)
   if not popup.popupRules.anchorFits(geometry):
     fail(wmId, XdgInvalidPositioner, "popup anchor rectangle falls outside its parent")
   let rect = popup.popupRules.placePopup(
@@ -448,10 +712,11 @@ proc commitSizeLimits(role: Resource) {.lameRaises.} =
 proc commitSurface(
     c: Client, resource: Resource, onCommit: CommitHandler
 ) {.lameRaises.} =
-  if resource.inputRegionChanged:
-    resource.activeInputRegion = resource.pendingInputRegion
-    resource.pendingInputRegion = nil
-    resource.inputRegionChanged = false
+  c.validateScale(resource)
+  if c.isSynchronized(resource):
+    c.cacheSurface(resource)
+    return
+  var changes = CommitBatch(observer: onCommit)
   var parentLayer: Layer = nil
   if resource.xdgSurfaceId != 0:
     if resource.roleId == 0:
@@ -490,20 +755,26 @@ proc commitSurface(
           if not resource.mapping.isMapped:
             if popup != nil:
               c.requireTopmost(popup, mappedOnly = true)
-            c.mappedSurfaces.add(resource)
           resource.mapping.commitBuffer(true)
-  for i in 0 ..< resource.pendingFrames.len:
-    resource.committedFrames.add(resource.pendingFrames[i])
-  resource.pendingFrames.setLen(0)
-  c.commitAttachment(resource, parentLayer, onCommit)
+  if resource.cachedCommit:
+    c.cacheSurface(resource)
+    discard c.applyCachedState(resource, changes)
+  else:
+    c.applySurfaceState(resource, resource.takePending(), parentLayer, changes)
+  c.applyChildCommits(resource, false, true, changes)
+  c.updateSurfaceTree(resource, true)
+  c.notifyAttachments(changes)
 
 proc retireFrameCallbacks(c: Client, core: Resource) {.lameRaises.} =
   for i in 0 ..< core.committedFrames.len:
     c.retire(core.committedFrames[i])
   for i in 0 ..< core.pendingFrames.len:
     c.retire(core.pendingFrames[i])
+  for i in 0 ..< core.cachedState.frames.len:
+    c.retire(core.cachedState.frames[i])
   core.committedFrames.setLen(0)
   core.pendingFrames.setLen(0)
+  core.cachedState.frames.setLen(0)
 
 proc handleXdgWmBase(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
@@ -767,12 +1038,21 @@ proc handlePopup(
     fail(1, 1, "unknown request at the bound popup version")
 
 proc clearMapped(c: Client) =
-  for i in 0 ..< c.mappedSurfaces.len:
-    c.scene.remove(c.mappedSurfaces[i].layer)
+  let objects = c.objects
+  for _, resource in objects:
+    if resource.kind == surface:
+      c.scene.remove(resource.layer)
+      if resource.identity != nil:
+        resource.identity.alive = false
   c.mappedSurfaces.setLen(0)
   c.popupStack.setLen(0)
 
+proc clearOwnedSelection(c: Client) =
+  if c.seat != nil and c.seat.selection != nil and c.seat.selection.clientId == c.id:
+    c.seat.selection = nil
+
 proc close*(c: Client) =
+  c.clearOwnedSelection()
   c.clearMapped()
   c.transport.close()
 
@@ -791,7 +1071,50 @@ func toplevelAt(c: Client, layer: Layer): Resource =
 
 proc dropClient(c: Client) =
   c.closing = true
+  c.clearOwnedSelection()
   c.clearMapped()
+
+proc invalidateOffer(device: Resource) =
+  if device.clipboardOffer != nil:
+    device.clipboardOffer.clipboardSource = nil
+    device.clipboardOffer = nil
+
+proc sendSelection(
+    c: Client, device: Resource, source: ClipboardSource
+) {.lameRaises.} =
+  device.invalidateOffer()
+  var offerId = 0'u32
+  if source != nil:
+    let offer = c.registerOffer(device.version)
+    offerId = offer.id
+    offer.clipboardSource = source
+    device.clipboardOffer = offer
+    c.send encodeWlDataDeviceDataOffer(device.id, offerId)
+    for i in 0 ..< source.mimeTypes.len:
+      c.send encodeWlDataOfferOffer(offerId, source.mimeTypes[i])
+  c.send encodeWlDataDeviceSelection(device.id, offerId)
+
+proc updateClipboard(c: Client, focused: bool) {.lameRaises.} =
+  if focused:
+    let source = c.seat.selection
+    if not c.clipboardFocused or c.advertisedSelection != source:
+      for i in 0 ..< c.dataDevices.len:
+        c.sendSelection(c.dataDevices[i], source)
+      c.advertisedSelection = source
+      c.clipboardFocused = true
+  elif c.clipboardFocused:
+    for i in 0 ..< c.dataDevices.len:
+      c.dataDevices[i].invalidateOffer()
+    c.clipboardFocused = false
+    c.advertisedSelection = nil
+    c.clipboardSerials = default(typeof(c.clipboardSerials))
+    c.nextClipboardSerial = 0
+
+proc syncClipboard*(c: Client, target: Layer) =
+  try:
+    c.updateClipboard(c.owns(target))
+  except LameError:
+    c.dropClient()
 
 proc outputModeChanged*(c: Client) =
   if not c.closing:
@@ -902,6 +1225,13 @@ proc sendDevice(
     )
   if device.kind == inputPointer and device.version >= 5:
     c.send encodeWlPointerFrame(id)
+  if c.clipboardFocused and
+      event.kind in {keyboardEnter, keyboardKey, keyboardModifiers, pointerButton} and
+      serial notin c.clipboardSerials:
+    # Clipboard workers can submit either the key serial or a nearby modifier or
+    # button serial by the time their request reaches the compositor.
+    c.clipboardSerials[c.nextClipboardSerial] = serial
+    c.nextClipboardSerial = (c.nextClipboardSerial + 1) mod c.clipboardSerials.len
 
 proc deliverInput*(c: Client, event: InputEvent, target: Layer, serial: uint32) =
   if c.closing:
@@ -933,6 +1263,136 @@ proc removeDevice(devices: var seq[Resource], id: uint32) =
     if devices[i].id == id:
       devices.delete(i)
       break
+
+proc notifySource(source: ClipboardSource, event: WireMessage) =
+  # A stalled source or descriptor duplication failure must not disconnect the receiver.
+  try:
+    source.transport.enqueue(event.bytes, event.fds)
+  except LameError:
+    discard
+
+proc handleDataManager(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "create_data_source":
+    let req = packet.decode(decodeWlDataDeviceManagerCreateDataSource)
+    let source = c.register(req.id, dataSource, resource.version)
+    source.clipboardSource =
+      ClipboardSource(id: req.id, clientId: c.id, transport: c.transport)
+  else:
+    let req = packet.decode(decodeWlDataDeviceManagerGetDataDevice)
+    if c.lookup(req.seat).kind != inputSeat:
+      fail(1, 1, "data device requires a wl_seat")
+    let device = c.register(req.id, dataDevice, resource.version)
+    if c.owns(c.seat.keyboardFocus) and c.seat.keyboardFocus.mapped:
+      c.updateClipboard(true)
+      c.sendSelection(device, c.seat.selection)
+    c.dataDevices.add(device)
+
+proc handleDataSource(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let source = resource.clipboardSource
+  case name
+  of "offer":
+    let mime = packet.decode(decodeWlDataSourceOffer).mimeType
+    if not source.used and mime.len > 0 and mime notin source.mimeTypes:
+      if source.mimeTypes.len >= MaxClipboardMimeTypes or
+          mime.len > MaxClipboardMimeBytes - source.mimeBytes:
+        fail(1, 2, "clipboard MIME type limit reached")
+      source.mimeTypes.add(mime)
+      source.mimeBytes += mime.len
+  of "destroy":
+    discard packet.decode(decodeWlDataSourceDestroy)
+    if c.seat.selection == source:
+      c.seat.selection = nil
+    c.retire(resource.id)
+    let focus = c.seat.keyboardFocus
+    if c.owns(focus) and focus.mapped:
+      c.updateClipboard(true)
+  else:
+    let req = packet.decode(decodeWlDataSourceSetActions)
+    if (req.dndActions and not 7'u32) != 0:
+      fail(resource.id, DataSourceInvalidMask, "invalid drag-and-drop action mask")
+    if source.used or source.actionsSet:
+      fail(resource.id, DataSourceInvalid, "drag-and-drop actions are already set")
+    source.actionsSet = true
+
+proc handleDataDevice(
+    c: Client, device: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "set_selection":
+    let req = packet.decode(decodeWlDataDeviceSetSelection)
+    let resource = c.nullable(req.source, dataSource)
+    let source: ClipboardSource = if resource == nil: nil else: resource.clipboardSource
+    if source != nil and source.used:
+      fail(device.id, DataDeviceUsedSource, "data source has already been used")
+    if source != nil and source.actionsSet:
+      fail(
+        source.id, DataSourceInvalid, "drag-and-drop source cannot set the selection"
+      )
+    let focus = c.seat.keyboardFocus
+    if c.owns(focus) and focus.mapped and req.serial != 0 and
+        req.serial in c.clipboardSerials:
+      let previous = c.seat.selection
+      if source != nil:
+        source.used = true
+      c.seat.selection = source
+      if previous != nil:
+        previous.notifySource(encodeWlDataSourceCancelled(previous.id))
+      c.updateClipboard(true)
+  of "start_drag":
+    let req = packet.decode(decodeWlDataDeviceStartDrag)
+    let resource = c.nullable(req.source, dataSource)
+    let origin = c.nullable(req.origin, surface)
+    let icon = c.nullable(req.icon, surface)
+    if origin == nil:
+      fail(1, 1, "drag requires an origin surface")
+    if resource != nil and resource.clipboardSource.used:
+      fail(device.id, DataDeviceUsedSource, "data source has already been used")
+    let seat = c.seat
+    if req.serial != 0 and req.serial == seat.buttonSerial and origin.layer != nil and
+        origin.layer.mapped and origin.layer == seat.pointerFocus:
+      if icon != nil:
+        if icon.xdgSurfaceId != 0 or icon.role notin {noRole, dragIconRole}:
+          fail(device.id, DataDeviceRole, "drag icon surface already has a role")
+        icon.role = dragIconRole
+      # There is no drag target on this seat. Cancel the drag without disturbing the clipboard.
+      if resource != nil:
+        resource.clipboardSource.used = true
+        if resource.version >= 3:
+          c.send encodeWlDataSourceCancelled(resource.id)
+  else:
+    discard packet.decode(decodeWlDataDeviceRelease)
+    device.invalidateOffer()
+    c.dataDevices.removeDevice(device.id)
+    c.retire(device.id)
+
+proc handleDataOffer(
+    c: Client, offer: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "accept":
+    discard packet.decode(decodeWlDataOfferAccept)
+  of "receive":
+    let req = packet.decode(decodeWlDataOfferReceive)
+    let source = offer.clipboardSource
+    let focus = c.seat.keyboardFocus
+    if source != nil and source == c.seat.selection and c.owns(focus) and focus.mapped and
+        req.mimeType in source.mimeTypes:
+      # enqueue duplicates the borrowed FD. Dispatch closes the original after this request.
+      source.notifySource(encodeWlDataSourceSend(source.id, req.mimeType, req.fd))
+  of "destroy":
+    discard packet.decode(decodeWlDataOfferDestroy)
+    offer.clipboardSource = nil
+    c.retire(offer.id)
+  of "finish":
+    discard packet.decode(decodeWlDataOfferFinish)
+    fail(offer.id, DataOfferInvalidFinish, "finish requires a drag-and-drop offer")
+  else:
+    discard packet.decode(decodeWlDataOfferSetActions)
+    fail(offer.id, DataOfferInvalid, "set_actions requires a drag-and-drop offer")
 
 proc handleSeat(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
@@ -999,6 +1459,125 @@ proc repaint*(c: Client, timeMs: uint32): bool =
   except LameError:
     result = false
 
+proc handleSubcompositor(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeWlSubcompositorDestroy)
+    c.retire(resource.id)
+  else:
+    let req = packet.decode(decodeWlSubcompositorGetSubsurface)
+    let core = c.nullable(req.surface, surface)
+    let parent = c.nullable(req.parent, surface)
+    if core.xdgSurfaceId != 0 or core.role notin {noRole, subsurfaceRole} or
+        core.subsurfaceId != 0:
+      fail(resource.id, 0, "wl_surface already has a role object or a different role")
+    var ancestor = parent
+    while ancestor != nil:
+      if ancestor == core:
+        fail(resource.id, 1, "a subsurface cannot be its own ancestor")
+      ancestor = c.objects.getOrDefault(ancestor.parentId)
+
+    let role = c.register(req.id, subsurface)
+    role.subsurfaceCore = core
+    core.role = subsurfaceRole
+    core.subsurfaceId = role.id
+    core.parentId = parent.id
+    core.synchronized = true
+    if parent.pendingChildren.len == 0:
+      parent.pendingChildren.add(0)
+    parent.pendingChildren.add(core.id)
+
+func stackIndex(stack: openArray[uint32], id: uint32): int =
+  for i in 0 ..< stack.len:
+    if stack[i] == id:
+      return i
+  -1
+
+proc moveSubsurface(
+    c: Client, core: Resource, objectId, siblingId: uint32, above: bool
+) {.lameRaises.} =
+  if core.parentId != 0:
+    let sibling = c.nullable(siblingId, surface)
+    let parent = c.objects.getOrDefault(core.parentId)
+    if sibling == core or (sibling != parent and sibling.parentId != parent.id):
+      fail(objectId, 0, "restacking requires the parent or another subsurface sibling")
+    parent.pendingChildren.delete(stackIndex(parent.pendingChildren, core.id))
+    let target = if sibling == parent: 0'u32 else: sibling.id
+    let index = stackIndex(parent.pendingChildren, target) + int(above)
+    when defined(nimony):
+      assert index >= 0
+      parent.pendingChildren.insert([core.id], index)
+    else:
+      parent.pendingChildren.insert(core.id, index)
+
+proc forgetSubsurfaceParent(c: Client, core: Resource) {.lameRaises.} =
+  c.hideSubsurfaces(core)
+  c.hideSurface(core)
+  c.releaseBuffer(core.cachedState.buffer)
+  for i in 0 ..< core.cachedState.frames.len:
+    c.retire(core.cachedState.frames[i])
+  core.cachedState = SurfaceState()
+  core.cachedCommit = false
+  core.parentId = 0
+  core.childX = 0
+  core.childY = 0
+  core.pendingChildX = 0
+  core.pendingChildY = 0
+
+proc handleSubsurface(
+    c: Client,
+    resource: Resource,
+    name: string,
+    packet: IncomingMessage,
+    onCommit: CommitHandler,
+) {.lameRaises.} =
+  let core = resource.subsurfaceCore
+  case name
+  of "destroy":
+    discard packet.decode(decodeWlSubsurfaceDestroy)
+    let parent = c.objects.getOrDefault(core.parentId)
+    if parent != nil:
+      let activeIndex = stackIndex(parent.activeChildren, core.id)
+      if activeIndex >= 0:
+        parent.activeChildren.delete(activeIndex)
+        if parent.activeChildren.len == 1:
+          parent.activeChildren.setLen(0)
+      parent.pendingChildren.delete(stackIndex(parent.pendingChildren, core.id))
+      if parent.pendingChildren.len == 1:
+        parent.pendingChildren.setLen(0)
+    c.forgetSubsurfaceParent(core)
+    core.subsurfaceId = 0
+    c.retire(resource.id)
+    if parent != nil:
+      c.updateSurfaceTree(parent, false)
+  of "set_position":
+    let req = packet.decode(decodeWlSubsurfaceSetPosition)
+    if core.parentId != 0:
+      core.pendingChildX = req.x
+      core.pendingChildY = req.y
+  of "place_above":
+    let req = packet.decode(decodeWlSubsurfacePlaceAbove)
+    c.moveSubsurface(core, resource.id, req.sibling, true)
+  of "place_below":
+    let req = packet.decode(decodeWlSubsurfacePlaceBelow)
+    c.moveSubsurface(core, resource.id, req.sibling, false)
+  of "set_sync":
+    discard packet.decode(decodeWlSubsurfaceSetSync)
+    core.synchronized = true
+  of "set_desync":
+    discard packet.decode(decodeWlSubsurfaceSetDesync)
+    if core.parentId != 0 and core.synchronized:
+      core.synchronized = false
+      if not c.isSynchronized(core):
+        var changes = CommitBatch(observer: onCommit)
+        let cached = c.applyCachedState(core, changes)
+        c.applyChildCommits(core, true, cached, changes)
+        c.updateSurfaceTree(core, false)
+        c.notifyAttachments(changes)
+  else:
+    fail(resource.id, 1, "unsupported wl_subsurface request")
+
 proc handleSurface(
     c: Client,
     resource: Resource,
@@ -1027,6 +1606,18 @@ proc handleSurface(
   of "damage":
     # The CPU reader copies the entire new attachment.
     discard packet.decode(decodeWlSurfaceDamage)
+  of "damage_buffer":
+    discard packet.decode(decodeWlSurfaceDamageBuffer)
+  of "set_buffer_transform":
+    let req = packet.decode(decodeWlSurfaceSetBufferTransform)
+    if req.transform notin 0'i32 .. 7'i32:
+      fail(resource.id, WlInvalidTransform, "unknown Wayland buffer transform")
+    resource.pendingTransform = req.transform
+  of "set_buffer_scale":
+    let req = packet.decode(decodeWlSurfaceSetBufferScale)
+    if req.scale <= 0:
+      fail(resource.id, WlInvalidScale, "buffer scale must be positive")
+    resource.pendingScale = req.scale
   of "set_input_region":
     let bounds = c.nullable(packet.decode(decodeWlSurfaceSetInputRegion).region, region)
     resource.pendingInputRegion = nil
@@ -1042,8 +1633,13 @@ proc handleSurface(
     resource.pendingFrames.add(id)
   of "destroy":
     discard packet.decode(decodeWlSurfaceDestroy)
-    if resource.xdgSurfaceId != 0:
-      fail(resource.id, WlDefunctRole, "destroy shell objects before wl_surface")
+    if resource.xdgSurfaceId != 0 or resource.subsurfaceId != 0:
+      fail(resource.id, WlDefunctRole, "destroy role objects before wl_surface")
+    for i in 0 ..< resource.pendingChildren.len:
+      let childId = resource.pendingChildren[i]
+      if childId != 0:
+        c.forgetSubsurfaceParent(c.objects.getOrDefault(childId))
+    c.scene.remove(resource.layer)
     c.retireFrameCallbacks(resource)
     if resource.identity != nil:
       resource.identity.alive = false
@@ -1079,7 +1675,8 @@ proc dispatch(
   of compositor:
     if name == "create_surface":
       let id = packet.decode(decodeWlCompositorCreateSurface).id
-      let core = c.register(id, surface)
+      let core = c.register(id, surface, resource.version)
+      core.pendingScale = 1
       if c.seat != nil:
         core.identity = SurfaceIdentity(clientId: c.id, surfaceId: id, alive: true)
     else:
@@ -1088,6 +1685,10 @@ proc dispatch(
         bounds.inputBounds = InputRegion()
   of surface:
     c.handleSurface(resource, name, packet, onCommit)
+  of subcompositor:
+    c.handleSubcompositor(resource, name, packet)
+  of subsurface:
+    c.handleSubsurface(resource, name, packet, onCommit)
   of region:
     var bounds = Rect()
     case name
@@ -1156,6 +1757,14 @@ proc dispatch(
     discard packet.decode(decodeWlKeyboardRelease)
     c.keyboards.removeDevice(resource.id)
     c.retire(resource.id)
+  of dataManager:
+    c.handleDataManager(resource, name, packet)
+  of dataSource:
+    c.handleDataSource(resource, name, packet)
+  of dataDevice:
+    c.handleDataDevice(resource, name, packet)
+  of dataOffer:
+    c.handleDataOffer(resource, name, packet)
   of callback, output:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
 
@@ -1185,7 +1794,7 @@ proc dispatchAvailable(c: Client, onCommit: CommitHandler) {.lameRaises.} =
     if i == requestsPerStep - 1:
       c.bufferedWork = true
   if c.eof and not c.bufferedWork:
-    c.closing = true
+    c.dropClient()
 
 proc service*(c: Client, readable: bool, onCommit: CommitHandler): bool =
   ## A fatal client error is delivered on its own connection only.
@@ -1196,15 +1805,13 @@ proc service*(c: Client, readable: bool, onCommit: CommitHandler): bool =
           c.eof = not c.transport.readAvailable()
         c.dispatchAvailable(onCommit)
       except ProtocolError as err:
-        c.closing = true
+        c.dropClient()
         c.bufferedWork = false
-        c.clearMapped()
         c.objects.clear()
         c.send encodeWlDisplayError(1, err.objectId, err.code, err.msg)
       except WireError as err:
-        c.closing = true
+        c.dropClient()
         c.bufferedWork = false
-        c.clearMapped()
         c.objects.clear()
         c.send encodeWlDisplayError(1, 1, 1, err.msg)
     c.transport.flush()

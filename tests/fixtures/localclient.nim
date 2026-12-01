@@ -76,10 +76,14 @@ proc discover*(
     let iface = readString(bytes, pos)
     let version = readUint(bytes, pos)
     case iface
+    of "wl_compositor":
+      assert version == 4
     of "wl_output":
       assert version == 2
     of "wl_seat":
       assert version == 5
+    of "wl_data_device_manager":
+      assert version == 3
     else:
       assert version == 1
     result[iface] = name
@@ -102,9 +106,11 @@ proc fixturePixel*(x, y: int): uint32 =
   else:
     if x < fixtureWidth div 2: 0xff297d7f'u32 else: 0xfff0dfb2'u32
 
-proc attachFixture*(peer: Transport, server: DisplayServer) {.lameRaises.} =
+proc attachFixture*(
+    peer: Transport, server: DisplayServer, version = 1'u32
+) {.lameRaises.} =
   let globals = peer.discover(server)
-  peer.bindGlobal(globalId(globals, "wl_compositor"), "wl_compositor", 3)
+  peer.bindGlobal(globalId(globals, "wl_compositor"), "wl_compositor", 3, version)
   peer.bindGlobal(globalId(globals, "wl_shm"), "wl_shm", 4)
   peer.request(3, 0, [5'u32]) # wl_compositor.create_surface
   let (file, path) = createTempFile("lame-pixels-", ".bin")

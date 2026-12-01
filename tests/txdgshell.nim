@@ -13,6 +13,7 @@ import lame/[server, shm, transport, wire]
 import fixtures/localclient
 
 const
+  subcompositorId = 3'u32
   shmId = 5'u32
   wmBase = 6'u32
   core = 7'u32
@@ -35,7 +36,10 @@ template withShellClient(peer, display, body: untyped) {.untypedTemplate.} =
       peer.close()
 
     let globals = peer.discover(display)
-    peer.bindGlobal(globalId(globals, "wl_compositor"), "wl_compositor", 4)
+    peer.bindGlobal(
+      globalId(globals, "wl_subcompositor"), "wl_subcompositor", subcompositorId
+    )
+    peer.bindGlobal(globalId(globals, "wl_compositor"), "wl_compositor", 4, version = 4)
     peer.bindGlobal(globalId(globals, "wl_shm"), "wl_shm", shmId)
     peer.bindGlobal(globalId(globals, "xdg_wm_base"), "xdg_wm_base", wmBase)
     peer.request(4, 0, [core])
@@ -71,6 +75,25 @@ proc configure(
   result = readUint(configureEvent, pos)
   check result != 0
 
+proc createPixelBuffer(
+    peer: Transport, poolId, bufferId, width, height: uint32, pixels: openArray[uint32]
+) {.lameRaises.} =
+  let (file, path) = createTempFile("lame-xdg-pixel-", ".bin")
+  defer:
+    file.close()
+  removeFile(path)
+  assert pixels.len == int(width * height)
+  var packed = newSeq[uint32](pixels.len)
+  for i in 0 ..< pixels.len:
+    let pixel = pixels[i]
+    littleEndian32(addr packed[i], addr pixel)
+  let bytes = packed.len * sizeof(uint32)
+  let written = file.writeBuffer(addr packed[0], bytes)
+  assert written == bytes
+  file.flushFile()
+  peer.request(shmId, 0, [poolId, uint32(bytes)], [getFileHandle(file)])
+  peer.request(poolId, 0, [bufferId, 0, width, height, width * 4, ShmArgb8888])
+
 proc createBuffer(
     peer: Transport,
     poolId = pool,
@@ -79,19 +102,10 @@ proc createBuffer(
     height = 1'u32,
     color = 0xff243447'u32,
 ) {.lameRaises.} =
-  let (file, path) = createTempFile("lame-xdg-pixel-", ".bin")
-  defer:
-    file.close()
-  removeFile(path)
   var pixels = newSeq[uint32](int(width * height))
   for pixel in pixels.mitems:
-    littleEndian32(addr pixel, addr color)
-  let bytes = pixels.len * sizeof(uint32)
-  let written = file.writeBuffer(addr pixels[0], bytes)
-  assert written == bytes
-  file.flushFile()
-  peer.request(shmId, 0, [poolId, uint32(bytes)], [getFileHandle(file)])
-  peer.request(poolId, 0, [bufferId, 0, width, height, width * 4, ShmArgb8888])
+    pixel = color
+  peer.createPixelBuffer(poolId, bufferId, width, height, pixels)
 
 proc mapParent(peer: Transport, display: DisplayServer) {.lameRaises.} =
   let serial = peer.configure(display)
@@ -145,6 +159,244 @@ proc expectProtocolError(peer: Transport, id, code: uint32) {.lameRaises.} =
   check readUint(error, pos) == id
   check readUint(error, pos) == code
   check readString(error, pos).len > 0
+
+suite "versioned surface buffer state":
+  test "all eight buffer transforms apply at commit and retain the released pixels":
+    withToplevel(peer, display):
+      let serial = peer.configure(display)
+      peer.request(shell, 4, [serial])
+      const pixels = [
+        0xffff0000'u32, 0xff00ff00'u32, 0xff0000ff'u32, 0xffffff00'u32, 0xff00ffff'u32,
+        0xffff00ff'u32,
+      ]
+      peer.createPixelBuffer(pool, buffer, 3, 2, pixels)
+      peer.request(core, 1, [buffer, 0, 0])
+      peer.request(core, 9, [0'u32, 0, 3, 2]) # damage_buffer
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      peer.request(buffer, 0)
+      peer.exchange(display)
+      discard peer.event(1, 1)
+
+      for (transform, pattern) in [
+        (0'u32, "abcdef"),
+        (1'u32, "daebfc"),
+        (2'u32, "fedcba"),
+        (3'u32, "cfbead"),
+        (4'u32, "cbafed"),
+        (5'u32, "adbecf"),
+        (6'u32, "defabc"),
+        (7'u32, "fcebda"),
+      ]:
+        let previous = display.compose()
+        peer.request(core, 7, [transform])
+        peer.exchange(display)
+        check display.compose().pixels == previous.pixels
+        peer.request(core, 6)
+        peer.exchange(display)
+        let frame = display.compose()
+        let width = if (transform and 1) == 0: 3 else: 2
+        let height = 6 div width
+        for y in 0 ..< frame.height:
+          for x in 0 ..< frame.width:
+            var expected = 0'u32
+            if x < width and y < height:
+              expected = pixels[ord(pattern[y * width + x]) - ord('a')]
+            check frame.pixels[y * frame.width + x] == expected
+        check peer.peekHeader().isNone
+
+  test "scale changes the logical size and can be changed without a new attachment":
+    withToplevel(peer, display):
+      let serial = peer.configure(display)
+      peer.request(shell, 4, [serial])
+      const red = 0xffff0000'u32
+      const green = 0xff00ff00'u32
+      peer.createPixelBuffer(
+        pool, buffer, 4, 2, [red, red, green, green, red, red, green, green]
+      )
+      peer.request(core, 8, [2'u32])
+      peer.request(core, 1, [buffer, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      let scaled = display.compose()
+      check scaled.pixels[0] == red
+      check scaled.pixels[1] == green
+      check scaled.pixels[2] == 0
+      check scaled.pixels[6] == 0
+
+      peer.request(core, 8, [1'u32])
+      peer.request(core, 6)
+      peer.exchange(display)
+      let fullSize = display.compose()
+      check fullSize.pixels[1] == red
+      check fullSize.pixels[2] == green
+      check fullSize.pixels[8] == green
+      check peer.peekHeader().isNone
+
+suite "Wayland subsurfaces":
+  test "the parent commit exposes cached buffers, callbacks, position and stacking":
+    withToplevel(peer, display):
+      peer.mapParent(display)
+      peer.request(4, 0, [12'u32]) # child
+      peer.request(subcompositorId, 1, [13'u32, 12, core])
+      peer.request(13, 1, [4'u32, 1])
+      peer.createBuffer(14, 15, color = 0xffff0000'u32)
+      peer.request(12, 1, [15'u32, 0, 0])
+      peer.request(12, 3, [16'u32])
+      peer.request(12, 6)
+      peer.exchange(display)
+      display.repaint(50)
+      discard peer.readAvailable()
+      check peer.peekHeader().isNone
+      check display.compose().pixels[10] == 0
+
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(15, 0)
+      check display.compose().pixels[10] == 0xffff0000'u32
+      display.repaint(60)
+      discard peer.readAvailable()
+      peer.expectFrame(16, 60)
+
+      peer.request(13, 1, [1'u32, 1])
+      peer.request(13, 3, [core]) # place_below
+      peer.request(12, 6)
+      peer.exchange(display)
+      check display.compose().pixels[10] == 0xffff0000'u32
+      peer.request(core, 6)
+      peer.exchange(display)
+      check display.compose().pixels[7] == 0xff0000ff'u32
+      check display.compose().pixels[10] == 0
+
+      peer.request(13, 2, [core]) # place_above
+      peer.request(core, 6)
+      peer.exchange(display)
+      check display.compose().pixels[7] == 0xffff0000'u32
+
+      peer.request(13, 0) # Destroying the role takes effect immediately.
+      peer.exchange(display)
+      discard peer.event(1, 1)
+      check display.compose().pixels[7] == 0xff0000ff'u32
+
+  test "desynchronized descendants wait for a synchronized ancestor":
+    withToplevel(peer, display):
+      peer.mapParent(display)
+      peer.request(4, 0, [12'u32])
+      peer.request(subcompositorId, 1, [13'u32, 12, core])
+      peer.request(13, 1, [1'u32, 1])
+      peer.request(4, 0, [14'u32])
+      peer.request(subcompositorId, 1, [15'u32, 14, 12])
+      peer.request(15, 5) # set_desync
+      peer.request(15, 1, [1'u32, 0])
+      peer.createBuffer(16, 17, color = 0xff00ff00'u32)
+      peer.createBuffer(18, 19, color = 0xffff0000'u32)
+      peer.request(14, 1, [19'u32, 0, 0])
+      peer.request(14, 6)
+      peer.request(12, 1, [17'u32, 0, 0])
+      peer.request(12, 6)
+      peer.exchange(display)
+      check peer.peekHeader().isNone
+      check display.compose().pixels[7] == 0xff0000ff'u32
+
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(17, 0)
+      discard peer.event(19, 0)
+      check display.compose().pixels[7] == 0xff00ff00'u32
+      check display.compose().pixels[8] == 0xffff0000'u32
+
+      peer.request(14, 1, [17'u32, 0, 0])
+      peer.request(14, 6)
+      peer.exchange(display)
+      check peer.peekHeader().isNone
+      check display.compose().pixels[8] == 0xffff0000'u32
+      peer.request(13, 5)
+      peer.exchange(display)
+      discard peer.event(17, 0)
+      check display.compose().pixels[8] == 0xff00ff00'u32
+
+      peer.request(core, 1, [0'u32, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      check display.compose().pixels == newSeq[uint32](24)
+      let serial = peer.configure(display)
+      peer.request(shell, 4, [serial])
+      peer.request(core, 1, [buffer, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      check display.compose().pixels[8] == 0xff00ff00'u32
+
+  test "destroying a parent detaches children before its numeric ID is reused":
+    withToplevel(peer, display):
+      peer.mapParent(display)
+      peer.request(4, 0, [12'u32])
+      peer.request(subcompositorId, 1, [13'u32, 12, core])
+      peer.request(13, 1, [1'u32, 1])
+      peer.createBuffer(14, 15, color = 0xffff0000'u32)
+      peer.request(12, 1, [15'u32, 0, 0])
+      peer.request(12, 6)
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(15, 0)
+      check display.compose().pixels[7] == 0xffff0000'u32
+
+      peer.request(toplevel, 0)
+      peer.request(shell, 0)
+      peer.request(core, 0)
+      peer.exchange(display)
+      for id in [toplevel, shell, core]:
+        let deleted = peer.event(1, 1)
+        var pos = HeaderSize
+        check readUint(deleted, pos) == id
+      check display.compose().pixels == newSeq[uint32](24)
+
+      peer.request(4, 0, [core])
+      peer.request(wmBase, 2, [shell, core])
+      peer.request(shell, 1, [toplevel])
+      let serial = peer.configure(display)
+      peer.request(shell, 4, [serial])
+      peer.request(core, 1, [buffer, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      check display.compose().pixels[7] == 0xff0000ff'u32
+
+      peer.request(13, 0)
+      peer.exchange(display)
+      discard peer.event(1, 1)
+      peer.request(subcompositorId, 1, [13'u32, 12, core])
+      peer.request(core, 6)
+      peer.exchange(display)
+      check display.compose().pixels[0] == 0xffff0000'u32
+      check display.compose().pixels[7] == 0xff0000ff'u32
+      check display.clientCount == 1
+
+  test "duplicate roles, cyclic parents, and non-sibling restacks raise errors":
+    for scenario in 0 .. 2:
+      withToplevel(peer, display):
+        peer.request(4, 0, [10'u32])
+        peer.request(subcompositorId, 1, [11'u32, 10, core])
+        case scenario
+        of 0:
+          peer.request(subcompositorId, 1, [12'u32, 10, core])
+          peer.exchange(display)
+          peer.expectProtocolError(subcompositorId, 0)
+        of 1:
+          peer.request(4, 0, [12'u32])
+          peer.request(4, 0, [13'u32])
+          peer.request(subcompositorId, 1, [14'u32, 12, 13])
+          peer.request(subcompositorId, 1, [15'u32, 13, 12])
+          peer.exchange(display)
+          peer.expectProtocolError(subcompositorId, 1)
+        else:
+          peer.request(4, 0, [12'u32])
+          peer.request(11, 2, [12'u32])
+          peer.exchange(display)
+          peer.expectProtocolError(11, 0)
+        check display.clientCount == 0
 
 suite "experimental xdg-shell toplevels":
   test "configure, attach, and complete committed callbacks in order at repaint":

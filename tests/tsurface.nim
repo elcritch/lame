@@ -15,7 +15,9 @@ import std/[endians, options, os]
 import lame/[server, shm, transport, wire]
 import fixtures/localclient
 
-template withPendingSurface(peer, server, commits, body: untyped) {.untypedTemplate.} =
+template withSurfaceVersion(
+    peer, server, commits, version, body: untyped
+) {.untypedTemplate.} =
   block:
     let dir = createTempDir("lame-", "")
     defer:
@@ -33,7 +35,11 @@ template withPendingSurface(peer, server, commits, body: untyped) {.untypedTempl
     defer:
       peer.close()
     # Object 5 has a pending attachment to buffer 7. Its pool ID 6 is reusable.
-    peer.attachFixture(server)
+    peer.attachFixture(server, version)
+    body
+
+template withPendingSurface(peer, server, commits, body: untyped) {.untypedTemplate.} =
+  withSurfaceVersion(peer, server, commits, 1'u32):
     body
 
 template withSecondBuffer(peer, pixel, file, body: untyped) {.untypedTemplate.} =
@@ -122,6 +128,18 @@ suite "core surface attachments and resource lifetime":
       peer.checkProtocolError(1, 1)
       check server.clientCount == 0
       check commits.len == 0
+
+  test "unsupported transforms and zero or incompatible scales raise surface errors":
+    for (opcode, setting, code) in [
+      (7'u16, 8'u32, 1'u32), (8'u16, 0'u32, 0'u32), (8'u16, 3'u32, 2'u32)
+    ]:
+      withSurfaceVersion(peer, server, commits, 4'u32):
+        peer.request(5, opcode, [setting])
+        peer.request(5, 6)
+        peer.exchange(server)
+        peer.checkProtocolError(5, code)
+        check server.clientCount == 0
+        check commits.len == 0
 
   test "a surface factory rejects a gap before a newly allocated client ID":
     withPendingSurface(peer, server, commits):
