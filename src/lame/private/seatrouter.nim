@@ -4,7 +4,7 @@ when defined(nimony):
   {.feature: "lenientnils".}
 
 import ../input
-import ./[client, scene, seat]
+import ./[client, pointerconstraint, scene, seat]
 when not defined(nimony):
   from ./errors import failWire
 include ./errorpragmas
@@ -100,6 +100,29 @@ proc refreshDrag(scene: Scene, seat: Seat, clients: openArray[Client]) =
     if next != nil:
       next.enterDragTarget(drag, target)
 
+func eligibleConstraint(
+    scene: Scene, seat: Seat, clients: openArray[Client], target: Layer
+): PointerConstraint =
+  if scene.pointerConstraintsEnabled and target != nil and (
+    not scene.manageWindows or not seat.selected.visible() or
+    seat.selected.rootLayer() == target.rootLayer()
+  ):
+    let owner = clients.findClient(target.identity.clientId)
+    if owner != nil:
+      let constraint = owner.constraintAt(target)
+      if constraint != nil and
+          constraint.acceptsPoint(scene, target, seat.pointerLocation()):
+        return constraint
+  nil
+
+proc deactivateConstraint(scene: Scene, seat: Seat, clients: openArray[Client]) =
+  let active = seat.constraint
+  if active != nil:
+    seat.endConstraint(scene)
+    let owner = clients.findClient(active.clientId)
+    if owner != nil:
+      owner.notifyConstraint(active, active = false)
+
 proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let previous = seat.pointerFocus
   if seat.windowGrab.target != nil and (
@@ -124,17 +147,32 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
   if seat.popupGrabs.len > 0 and target != nil and
       target.identity.clientId != seat.popupGrabs[0].clientId:
     target = nil
-  if target == previous:
-    return
-  seat.pointerFocus = target
-  scene.setCursorShape(1)
-  let serial = seat.nextSerial()
-  clients.deliver(previous, InputEvent(kind: pointerLeave), serial)
-  if target != nil:
-    seat.pointerSerial = serial
-    clients.deliver(
-      target, InputEvent(kind: pointerEnter, x: seat.pointerX, y: seat.pointerY), serial
-    )
+  let constraint = scene.eligibleConstraint(seat, clients, target)
+  if seat.constraint != constraint or (constraint != nil and constraint.layer != target):
+    scene.deactivateConstraint(seat, clients)
+  if target != previous:
+    seat.pointerFocus = target
+    scene.setCursorShape(1)
+    let serial = seat.nextSerial()
+    clients.deliver(previous, InputEvent(kind: pointerLeave), serial)
+    if target != nil:
+      seat.pointerSerial = serial
+      clients.deliver(
+        target,
+        InputEvent(kind: pointerEnter, x: seat.pointerX, y: seat.pointerY),
+        serial,
+      )
+  if constraint != nil and seat.constraint == nil and not constraint.defunct:
+    let owner = clients.findClient(constraint.clientId)
+    if owner != nil:
+      constraint.layer = target
+      seat.constraint = constraint
+      owner.notifyConstraint(constraint, active = true)
+  scene.moveCursor(
+    int64(int32(seat.pointerX)) shr 8,
+    int64(int32(seat.pointerY)) shr 8,
+    seat.pointerInside and (seat.constraint == nil or not seat.constraint.locked),
+  )
 
 proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let active = seat.keyboardInside and seat.keymap().fd >= 0
@@ -325,16 +363,21 @@ proc routeInput*(
     if event.kind == pointerEnter:
       seat.pointerInside = true
     let previous = seat.pointerFocus
+    let oldPosition = seat.pointerLocation()
+    let constraint = seat.constraint
+    let requested = (event.x, event.y)
+    let position =
+      if constraint == nil:
+        requested
+      else:
+        constraint.constrainMotion(scene, oldPosition, requested)
     if seat.drag != nil:
       scene.moveDragIcon(
         (int64(int32(event.x)) shr 8) - (int64(int32(seat.pointerX)) shr 8),
         (int64(int32(event.y)) shr 8) - (int64(int32(seat.pointerY)) shr 8),
       )
-    seat.pointerX = event.x
-    seat.pointerY = event.y
-    scene.moveCursor(
-      int64(int32(event.x)) shr 8, int64(int32(event.y)) shr 8, seat.pointerInside
-    )
+    seat.pointerX = position[0]
+    seat.pointerY = position[1]
     if seat.windowGrab.target != nil:
       clients.updateGrab(seat, false)
     let previousDragTarget: Layer = if seat.drag == nil: nil else: seat.drag.target
@@ -342,7 +385,22 @@ proc routeInput*(
     refreshPointer(scene, seat, clients)
     if event.kind == pointerMotion:
       if seat.drag == nil and seat.pointerFocus == previous:
-        clients.deliver(previous, event)
+        let locked =
+          (seat.constraint != nil and seat.constraint.locked) or
+          (constraint != nil and constraint.locked)
+        let moved =
+          int32(position[0]) != int32(oldPosition.x) or
+          int32(position[1]) != int32(oldPosition.y)
+        if not locked and (constraint == nil or moved):
+          clients.deliver(
+            previous,
+            InputEvent(
+              kind: pointerMotion,
+              motionTime: event.motionTime,
+              x: seat.pointerX,
+              y: seat.pointerY,
+            ),
+          )
       elif seat.drag != nil and seat.drag.target != nil and
           seat.drag.target == previousDragTarget:
         let target = clients.findClient(previousDragTarget.identity.clientId)

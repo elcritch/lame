@@ -40,6 +40,7 @@ void lame_session_mode(const struct lame_session *session, uint32_t *width, uint
                        uint32_t *refresh_mhz);
 int lame_session_request_output(struct lame_session *session, const char *request);
 int lame_session_event(struct lame_session *session, struct lame_input_event *event);
+void lame_session_set_pointer_position(struct lame_session *session, int32_t x, int32_t y);
 int lame_session_keymap(const struct lame_session *session, uint32_t *size);
 int lame_session_can_present(const struct lame_session *session);
 int lame_session_presentation_clock(const struct lame_session *session);

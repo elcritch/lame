@@ -15,6 +15,7 @@ import ./private/oscompat
 import
   ./private/[client, displaysocket, presentation, rendering, scene, seat, seatrouter]
 import ./[input, shm, transport]
+from ./wire import WireFixed
 
 export
   SurfaceCommit, CommitHandler, PresentationSample, CursorImage, CursorTheme,
@@ -139,6 +140,30 @@ proc updateIdleNotifications(server: DisplayServer, input: bool) =
     let inhibited = server.scene.idleInhibited()
     for i in 0 ..< server.clients.len:
       server.clients[i].updateIdleNotifications(now, input, inhibited)
+
+proc enablePointerConstraints*(server: DisplayServer) {.lameRaises.} =
+  ## Publishes pointer locks and confinement before accepting clients. The host
+  ## must supply relative motion and use `pointerState` as its cursor position,
+  ## including when resuming absolute updates from a relative input device.
+  if server.endpoint.fd < 0 or not server.scene.relativePointerEnabled or
+      server.nextClient != 0:
+    failWire(
+      "enable pointer constraints on a relative pointer display before accepting clients"
+    )
+  server.scene.pointerConstraintsEnabled = true
+
+func pointerState*(server: DisplayServer): tuple[x, y: WireFixed, visible: bool] =
+  ## Reports the logical cursor in output coordinates and whether to draw it.
+  let seat = server.seat
+  if seat != nil:
+    (
+      seat.pointerX,
+      seat.pointerY,
+      seat.pointerInside and (seat.capabilities and SeatPointer) != 0 and
+        (seat.constraint == nil or not seat.constraint.locked),
+    )
+  else:
+    (WireFixed(0), WireFixed(0), false)
 
 proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
   ## Routes host events to the virtual seat. Pointer coordinates use output

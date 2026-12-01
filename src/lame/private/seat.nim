@@ -8,7 +8,7 @@ else:
 
 import std/oserrors
 import ../[input, transport, wire]
-import ./[activation, oscompat, scene, xdgshell]
+import ./[activation, oscompat, pointerconstraint, scene, xdgshell]
 include ./errorpragmas
 
 type
@@ -63,6 +63,7 @@ type
     pointerInside*, keyboardInside*: bool
     pointerX*, pointerY*: WireFixed
     pointerFocus*, keyboardFocus*, selected*: Layer
+    constraint*: PointerConstraint
     buttons*: seq[uint32]
     keys*: seq[byte]
     modifiers*: InputEvent
@@ -84,6 +85,20 @@ const
   DragMove* = 2'u32
   DragAsk* = 4'u32
   DragActions* = DragCopy or DragMove or DragAsk
+
+func pointerLocation*(seat: Seat): PointerLocation =
+  (seat.pointerX, seat.pointerY)
+
+proc endConstraint*(seat: Seat, scene: Scene, useHint = false) =
+  let constraint = seat.constraint
+  if useHint and seat.pointerInside and seat.pointerFocus == constraint.layer:
+    let position = constraint.hintLocation(scene, seat.pointerLocation())
+    seat.pointerX = position.x
+    seat.pointerY = position.y
+  if not constraint.persistent:
+    constraint.defunct = true
+  constraint.layer = nil
+  seat.constraint = nil
 
 proc `=destroy`(map: KeymapStorage) =
   if map.fd >= 0:

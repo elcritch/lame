@@ -83,7 +83,7 @@ type
     refreshMilliHz*: int32 = 60_000
     manageWindows*, enableIdleInhibit*, idleNotificationsEnabled*: bool
     presentationEnabled*: bool
-    relativePointerEnabled*: bool
+    relativePointerEnabled*, pointerConstraintsEnabled*: bool
     presentationClock*: uint32
     renderer*: Renderer
     pendingDmaBufPlanes*: int
@@ -523,7 +523,7 @@ func cursorPosition(scene: Scene): tuple[x, y: int64] =
     scene.cursorY - scene.cursorHotspotY + scene.cursorOffsetY,
   )
 
-func accepts(region: InputRegion, x, y: int64): bool =
+func accepts*(region: InputRegion, x, y: int64): bool =
   if region == nil:
     return true
   for i in countdown(region.operations.high, 0):

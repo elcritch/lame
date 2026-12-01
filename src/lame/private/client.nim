@@ -6,7 +6,11 @@ when defined(nimony):
 
 import std/[monotimes, options, tables, times]
 import ../[input, protocol, shm, transport, wire]
-import ./[activation, dmabuf, presentation, rendering, scene, seat, xdgshell]
+import
+  ./[
+    activation, dmabuf, pointerconstraint, presentation, rendering, scene, seat,
+    xdgshell,
+  ]
 when not defined(nimony):
   import ./errors
 include ./errorpragmas
@@ -55,6 +59,9 @@ type
     xdgDialog = "xdg_dialog_v1"
     relativePointerManager = "zwp_relative_pointer_manager_v1"
     relativePointer = "zwp_relative_pointer_v1"
+    pointerConstraints = "zwp_pointer_constraints_v1"
+    lockedPointer = "zwp_locked_pointer_v1"
+    confinedPointer = "zwp_confined_pointer_v1"
     subcompositor = "wl_subcompositor"
     subsurface = "wl_subsurface"
     dmaBufGlobal = "zwp_linux_dmabuf_v1"
@@ -104,6 +111,8 @@ type
     x, y, scale, transform: int32
     viewportState: BufferViewport
     opacity: uint32
+    constraint: PointerConstraint
+    constraintState: ConstraintState
     dx, dy: int64
     frames, feedback: seq[uint32]
 
@@ -124,6 +133,9 @@ type
       relativePointerBase: Resource
     of cursorShapeDevice:
       cursorPointer: Resource
+    of lockedPointer, confinedPointer:
+      constraint: PointerConstraint
+      constraintSurfaceId: uint32
     of dataSource, dataOffer, primarySource, primaryOffer:
       transferSource: DataSource
       dragOffer: DragOffer
@@ -162,6 +174,7 @@ type
       pendingScale, pendingTransform: int32
       viewportId, fractionalScaleId, alphaModifierId, pendingOpacity: uint32
       pendingViewport: BufferViewport
+      pointerConstraint: PointerConstraint
       subsurfaceId, parentId: uint32
       synchronized, cachedCommit: bool
       cachedState: SurfaceState
@@ -247,6 +260,7 @@ const
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
     shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
     relativePointerManager, alphaModifier, cursorShapeManager, idleNotifier,
+    pointerConstraints,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -437,6 +451,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.seat != nil and c.scene.manageWindows
   of relativePointerManager:
     c.scene.relativePointerEnabled
+  of pointerConstraints:
+    c.scene.pointerConstraintsEnabled
   of inputSeat, dataManager, primaryManager:
     c.seat != nil
   of dmaBufGlobal:
@@ -780,6 +796,9 @@ proc takePending(core: Resource): SurfaceState =
     frames: move(core.pendingFrames),
     feedback: move(core.pendingFeedback),
   )
+  if core.pointerConstraint != nil:
+    result.constraint = core.pointerConstraint
+    result.constraintState = core.pointerConstraint.pending
   core.attaching = false
   core.pendingBuffer = nil
   core.x = 0
@@ -816,6 +835,8 @@ proc cacheSurface(c: Client, core: Resource) {.lameRaises.} =
   core.cachedState.transform = pending.transform
   core.cachedState.viewportState = pending.viewportState
   core.cachedState.opacity = pending.opacity
+  core.cachedState.constraint = pending.constraint
+  core.cachedState.constraintState = pending.constraintState
   for i in 0 ..< pending.frames.len:
     core.cachedState.frames.add(pending.frames[i])
   core.cachedCommit = true
@@ -828,6 +849,8 @@ proc applySurfaceState(
     changes: var CommitBatch,
 ) {.lameRaises.} =
   c.discardLayerFeedback(core)
+  if state.constraint != nil and state.constraint == core.pointerConstraint:
+    state.constraint.committed = state.constraintState
   if state.inputRegionChanged:
     core.activeInputRegion = state.inputRegion
   for i in 0 ..< state.frames.len:
@@ -1832,6 +1855,8 @@ proc clearOwnedResources(c: Client) =
   if cursor != nil and cursor.clientId == c.id:
     c.scene.setCursorShape(1)
   if c.seat != nil:
+    if c.seat.constraint != nil and c.seat.constraint.clientId == c.id:
+      c.seat.endConstraint(c.scene)
     for i in countdown(c.seat.popupGrabs.high, 0):
       if c.seat.popupGrabs[i].clientId == c.id:
         c.seat.popupGrabs.delete(i)
@@ -1886,6 +1911,36 @@ proc dropClient(c: Client) =
   c.closing = true
   c.clearOwnedSelections()
   c.clearOwnedResources()
+
+func constraintAt*(c: Client, target: Layer): PointerConstraint =
+  if c.owns(target):
+    let core = c.objects.getOrDefault(target.identity.surfaceId)
+    let constraint = core.pointerConstraint
+    if constraint != nil and not constraint.defunct:
+      for i in 0 ..< c.pointers.len:
+        if c.pointers[i].listening:
+          return constraint
+  nil
+
+proc sendConstraintState(
+    c: Client, constraint: PointerConstraint, active: bool
+) {.lameRaises.} =
+  if constraint.locked:
+    if active:
+      c.send encodeZwpLockedPointerV1Locked(constraint.id)
+    else:
+      c.send encodeZwpLockedPointerV1Unlocked(constraint.id)
+  elif active:
+    c.send encodeZwpConfinedPointerV1Confined(constraint.id)
+  else:
+    c.send encodeZwpConfinedPointerV1Unconfined(constraint.id)
+
+proc notifyConstraint*(c: Client, constraint: PointerConstraint, active: bool) =
+  if not c.closing:
+    try:
+      c.sendConstraintState(constraint, active)
+    except LameError:
+      c.dropClient()
 
 proc announceGlobal(c: Client, registryId: uint32, index: int) {.lameRaises.} =
   let kind = globals[index]
@@ -2944,6 +2999,99 @@ proc handleAlphaModifierSurface(
     core.pendingOpacity =
       packet.decode(decodeWpAlphaModifierSurfaceV1SetMultiplier).factor
 
+proc constraintRegion(c: Client, id: uint32): InputRegion {.lameRaises.} =
+  let bounds = c.nullable(id, region)
+  if bounds == nil:
+    return nil
+  bounds.inputBoundsShared = true
+  bounds.inputBounds
+
+proc requestConstraint(
+    c: Client,
+    manager, id, surfaceId, pointerId, regionId, lifetime: uint32,
+    locked: bool,
+) {.lameRaises.} =
+  let core = c.nullable(surfaceId, surface)
+  discard c.nullable(pointerId, inputPointer)
+  if lifetime notin 1'u32 .. 2'u32:
+    fail(1, 1, "invalid pointer constraint lifetime")
+  if core.pointerConstraint != nil and not core.pointerConstraint.defunct:
+    fail(manager, 1, "surface already has a pointer constraint on this seat")
+  let initial = ConstraintState(region: c.constraintRegion(regionId))
+  let constraint = PointerConstraint(
+    clientId: c.id,
+    id: id,
+    locked: locked,
+    persistent: lifetime == 2,
+    pending: initial,
+    committed: initial,
+  )
+  let resource = c.register(id, if locked: lockedPointer else: confinedPointer)
+  resource.constraint = constraint
+  resource.constraintSurfaceId = core.id
+  core.pointerConstraint = constraint
+
+proc handlePointerConstraints(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "destroy":
+    discard packet.decode(decodeZwpPointerConstraintsV1Destroy)
+    c.retire(resource.id)
+  of "lock_pointer":
+    let req = packet.decode(decodeZwpPointerConstraintsV1LockPointer)
+    c.requestConstraint(
+      resource.id,
+      req.id,
+      req.surface,
+      req.pointer,
+      req.region,
+      req.lifetime,
+      locked = true,
+    )
+  else:
+    let req = packet.decode(decodeZwpPointerConstraintsV1ConfinePointer)
+    c.requestConstraint(
+      resource.id,
+      req.id,
+      req.surface,
+      req.pointer,
+      req.region,
+      req.lifetime,
+      locked = false,
+    )
+
+proc handlePointerConstraint(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let constraint = resource.constraint
+  case name
+  of "destroy":
+    if constraint.locked:
+      discard packet.decode(decodeZwpLockedPointerV1Destroy)
+    else:
+      discard packet.decode(decodeZwpConfinedPointerV1Destroy)
+    if c.seat.constraint == constraint:
+      c.seat.endConstraint(c.scene, useHint = true)
+    constraint.defunct = true
+    let core = c.objects.getOrDefault(resource.constraintSurfaceId)
+    if core != nil and core.kind == surface and core.pointerConstraint == constraint:
+      core.pointerConstraint = nil
+    c.retire(resource.id)
+  of "set_region":
+    let regionId =
+      if constraint.locked:
+        packet.decode(decodeZwpLockedPointerV1SetRegion).region
+      else:
+        packet.decode(decodeZwpConfinedPointerV1SetRegion).region
+    if not constraint.defunct:
+      constraint.pending.region = c.constraintRegion(regionId)
+  else:
+    let req = packet.decode(decodeZwpLockedPointerV1SetCursorPositionHint)
+    if not constraint.defunct:
+      constraint.pending.hasHint = true
+      constraint.pending.hint = (req.surfaceX, req.surfaceY)
+
 proc handleSurface(
     c: Client,
     resource: Resource,
@@ -3020,6 +3168,13 @@ proc handleSurface(
     discard packet.decode(decodeWlSurfaceDestroy)
     if resource.xdgSurfaceId != 0 or resource.subsurfaceId != 0:
       fail(resource.id, WlDefunctRole, "destroy role objects before wl_surface")
+    let constraint = resource.pointerConstraint
+    if constraint != nil:
+      if c.seat.constraint == constraint:
+        c.seat.endConstraint(c.scene)
+        c.sendConstraintState(constraint, active = false)
+      constraint.defunct = true
+      resource.pointerConstraint = nil
     c.hideSubsurfaces(resource)
     c.hideSurface(resource, notify = false)
     for i in 0 ..< resource.pendingChildren.len:
@@ -3568,6 +3723,10 @@ proc dispatch(
       layer.shortcutsInhibited = false
     c.shortcutInhibitors.removeDevice(resource.id)
     c.retire(resource.id)
+  of pointerConstraints:
+    c.handlePointerConstraints(resource, name, packet)
+  of lockedPointer, confinedPointer:
+    c.handlePointerConstraint(resource, name, packet)
   of relativePointerManager:
     if name == "destroy":
       discard packet.decode(decodeZwpRelativePointerManagerV1Destroy)

@@ -70,6 +70,7 @@ proc mapWindow(
     bindActivation = false,
     bindShortcutInhibit = false,
     bindRelativePointer = false,
+    bindPointerConstraints = false,
     xdgVersion = 1'u32,
     bindKeyboard = false,
     bindDialogManager = false,
@@ -144,6 +145,12 @@ proc mapWindow(
       14,
     )
     peer.request(14, 1, [15'u32, pointerId])
+    if bindPointerConstraints:
+      peer.bindGlobal(
+        globalId(globals, "zwp_pointer_constraints_v1"),
+        "zwp_pointer_constraints_v1",
+        16,
+      )
     peer.exchange(display)
   if outputId != 0:
     peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", outputId, version = 2)
@@ -1058,6 +1065,270 @@ suite "Wayland relative pointer":
       display.sendInput(motion)
       upper.receive(display)
       check upper.peekHeader().isNone
+
+suite "Wayland pointer constraints":
+  test "a lock holds coordinates, hides the cursor and keeps raw relative and button input":
+    withSeat(display, path):
+      display.enableRelativePointer()
+      display.enablePointerConstraints()
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      peer.mapWindow(
+        display,
+        7,
+        SeatPointer,
+        7,
+        bindRelativePointer = true,
+        bindPointerConstraints = true,
+      )
+      const lock = 18'u32
+      peer.request(compositor, 1, [17'u32])
+      peer.request(17, 1, [1'u32, 1, 6, 6])
+      peer.request(16, 1, [lock, core, pointerId, 17, 2])
+      peer.exchange(display)
+      check peer.peekHeader().isNone
+      display.sendInput(point(pointerEnter, 0, 0))
+      peer.receive(display)
+      discard peer.event(pointerId, 0)
+      check peer.peekHeader().isNone
+      check display.pointerState().visible
+      display.sendInput(point(pointerMotion, 2, 2))
+      peer.receive(display)
+      discard peer.event(lock, 0)
+      check not display.pointerState().visible
+      display.sendInput(point(pointerMotion, 7, 7))
+      display.sendInput InputEvent(
+        kind: pointerRelativeMotion,
+        motionUsec: 1123,
+        dx: WireFixed(1200),
+        dy: WireFixed(800),
+        dxUnaccel: WireFixed(500),
+        dyUnaccel: WireFixed(250),
+      )
+      display.click(1)
+      display.click(0)
+      peer.receive(display)
+      let delta = peer.event(15, 0)
+      var pos = HeaderSize + 4
+      check delta.readUint(pos) == 1123
+      check delta.readUint(pos) == 1200
+      check delta.readUint(pos) == 800
+      check delta.readUint(pos) == 500
+      check delta.readUint(pos) == 250
+      discard peer.event(pointerId, 3)
+      discard peer.event(pointerId, 3)
+      check peer.peekHeader().isNone
+      check int32(display.pointerState().x) == 2 * 256
+      check int32(display.pointerState().y) == 2 * 256
+
+      peer.request(lock, 1, [768'u32, 1024])
+      peer.request(core, 6)
+      peer.request(lock, 1, [1280'u32, 1536]) # pending hint must be ignored
+      peer.request(lock, 0)
+      peer.exchange(display)
+      discard peer.event(1, 1)
+      check peer.peekHeader().isNone
+      let cursor = display.pointerState()
+      check cursor.visible
+      check int32(cursor.x) == 3 * 256
+      check int32(cursor.y) == 4 * 256
+
+  test "confinement intersects the input region and cannot skip a subtracted hole":
+    withSeat(display, path):
+      display.enableRelativePointer()
+      display.enablePointerConstraints()
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      peer.mapWindow(
+        display,
+        8,
+        SeatPointer,
+        8,
+        bindRelativePointer = true,
+        bindPointerConstraints = true,
+      )
+      const confine = 19'u32
+      peer.request(compositor, 1, [17'u32])
+      peer.request(17, 1, [1'u32, 1, 6, 6])
+      peer.request(17, 2, [3'u32, 1, 1, 6])
+      peer.request(compositor, 1, [18'u32])
+      peer.request(18, 1, [0'u32, 0, 8, 4])
+      peer.request(core, 5, [18'u32])
+      peer.request(core, 6)
+      peer.request(16, 2, [confine, core, pointerId, 17, 2])
+      peer.request(17, 1, [0'u32, 0, 8, 8]) # modifier holds the earlier snapshot
+      peer.exchange(display)
+      display.sendInput(point(pointerEnter, 2, 2))
+      peer.receive(display)
+      discard peer.event(pointerId, 0)
+      discard peer.event(confine, 0)
+      display.sendInput(point(pointerMotion, 5, 6))
+      peer.receive(display)
+      let clipped = peer.event(pointerId, 2)
+      var pos = HeaderSize + 4
+      check clipped.readUint(pos) == 767
+      check clipped.readUint(pos) == 1023
+      check display.pointerState().visible
+
+      display.sendInput(point(pointerMotion, 0, 0))
+      peer.receive(display)
+      discard peer.event(pointerId, 2)
+      check int32(display.pointerState().x) == 256
+      check int32(display.pointerState().y) == 256
+      peer.request(compositor, 1, [20'u32])
+      peer.request(20, 1, [1'u32, 1, 1, 1])
+      peer.request(confine, 1, [20'u32])
+      peer.exchange(display)
+      display.sendInput(point(pointerMotion, 2, 2))
+      peer.receive(display)
+      discard peer.event(pointerId, 2)
+      check int32(display.pointerState().x) == 512
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(confine, 1)
+      display.sendInput(point(pointerMotion, 1, 1))
+      peer.receive(display)
+      discard peer.event(confine, 0)
+      discard peer.event(pointerId, 2)
+      display.sendInput(point(pointerMotion, 4, 3))
+      peer.receive(display)
+      discard peer.event(pointerId, 2)
+      check int32(display.pointerState().x) == 2 * 256 - 1
+      check int32(display.pointerState().y) == 2 * 256 - 1
+
+  test "one-shot constraints expire on focus loss and persistent locks recover after device loss":
+    withSeat(display, path):
+      display.enableRelativePointer()
+      display.enablePointerConstraints()
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      peer.mapWindow(
+        display,
+        8,
+        SeatPointer,
+        8,
+        bindRelativePointer = true,
+        bindPointerConstraints = true,
+      )
+      const oneShot = 17'u32
+      const persistent = 18'u32
+      peer.request(16, 1, [oneShot, core, pointerId, 0, 1])
+      peer.exchange(display)
+      display.sendInput(point(pointerEnter, 2, 2))
+      peer.receive(display)
+      discard peer.event(pointerId, 0)
+      discard peer.event(oneShot, 0)
+      display.sendInput(InputEvent(kind: pointerLeave))
+      peer.receive(display)
+      discard peer.event(oneShot, 1)
+      discard peer.event(pointerId, 1)
+      display.sendInput(point(pointerEnter, 2, 2))
+      peer.receive(display)
+      discard peer.event(pointerId, 0)
+      check peer.peekHeader().isNone
+      check display.pointerState().visible
+
+      peer.request(16, 1, [persistent, core, pointerId, 0, 2])
+      peer.request(oneShot, 0)
+      peer.exchange(display)
+      discard peer.event(1, 1)
+      discard peer.event(persistent, 0)
+      display.sendInput(InputEvent(kind: seatCapabilities))
+      peer.receive(display)
+      discard peer.event(persistent, 1)
+      discard peer.event(pointerId, 1)
+      discard peer.event(seatId, 0)
+      check not display.pointerState().visible
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      peer.receive(display)
+      discard peer.event(seatId, 0)
+      peer.request(seatId, 0, [19'u32])
+      peer.exchange(display)
+      display.sendInput(point(pointerEnter, 2, 2))
+      peer.receive(display)
+      discard peer.event(19, 0)
+      discard peer.event(persistent, 0)
+      check not display.pointerState().visible
+
+  test "a synchronized subsurface applies its lock hint on the parent commit":
+    withSeat(display, path):
+      display.enableRelativePointer()
+      display.enablePointerConstraints()
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      peer.mapWindow(
+        display,
+        3,
+        SeatPointer,
+        3,
+        bindSubcompositor = true,
+        bindRelativePointer = true,
+        bindPointerConstraints = true,
+      )
+      const child = 17'u32
+      const childRole = 18'u32
+      const lock = 19'u32
+      peer.request(compositor, 0, [child])
+      peer.request(subcompositorId, 1, [childRole, child, core])
+      peer.request(childRole, 1, [2'u32, 2])
+      peer.request(child, 1, [buffer, 0, 0])
+      peer.request(child, 6)
+      peer.request(core, 6)
+      peer.request(16, 1, [lock, child, pointerId, 0, 2])
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      display.sendInput(point(pointerEnter, 3, 3))
+      peer.receive(display)
+      let enter = peer.event(pointerId, 0)
+      var pos = HeaderSize + 4
+      check enter.readUint(pos) == child
+      discard peer.event(lock, 0)
+
+      peer.request(lock, 1, [256'u32, 512])
+      peer.request(child, 6)
+      peer.request(core, 6)
+      peer.request(lock, 1, [512'u32, 256])
+      peer.request(child, 6)
+      peer.request(lock, 0)
+      peer.exchange(display)
+      discard peer.event(1, 1)
+      let cursor = display.pointerState()
+      check cursor.visible
+      check int32(cursor.x) == 3 * 256
+      check int32(cursor.y) == 4 * 256
+
+  test "a surface cannot have two constraints for different pointer objects of the seat":
+    withSeat(display, path):
+      display.enableRelativePointer()
+      display.enablePointerConstraints()
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      peer.mapWindow(
+        display,
+        8,
+        SeatPointer,
+        8,
+        bindRelativePointer = true,
+        bindPointerConstraints = true,
+      )
+      peer.request(seatId, 0, [17'u32])
+      peer.request(16, 1, [18'u32, core, pointerId, 0, 1])
+      peer.request(16, 2, [19'u32, core, 17, 0, 2])
+      peer.exchange(display)
+      let error = peer.event(1, 0)
+      var pos = HeaderSize
+      check error.readUint(pos) == 16
+      check error.readUint(pos) == 1
 
 suite "live output mode":
   test "update a bound output in place and keep mapped buffers and frame callbacks":

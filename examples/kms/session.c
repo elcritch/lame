@@ -884,6 +884,11 @@ static double clamp_position(double position, uint32_t size) {
   return position < 0 ? 0 : (position > max ? max : position);
 }
 
+void lame_session_set_pointer_position(struct lame_session *session, int32_t x, int32_t y) {
+  session->x = clamp_position((double)x / 256, session->width);
+  session->y = clamp_position((double)y / 256, session->height);
+}
+
 static int32_t fixed_motion(double pixels) {
   double fixed = pixels * 256;
   if (fixed < INT32_MIN)

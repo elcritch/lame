@@ -81,6 +81,10 @@ proc nextEvent(
   session: ptr Session, event: var DeviceEvent
 ): cint {.importc: "lame_session_event".}
 
+proc setPointerPosition(
+  session: ptr Session, x, y: int32
+) {.importc: "lame_session_set_pointer_position".}
+
 proc keymap(
   session: ptr Session, size: var uint32
 ): cint {.importc: "lame_session_keymap".}
@@ -208,6 +212,16 @@ proc check(status: cint, session: ptr Session) {.lameRaises.} =
     let error = osLastError()
     failOs(error, session.sessionError().fromCString)
 
+proc syncPointerPosition(
+    session: ptr Session, display: DisplayServer, input: var InputState
+) =
+  if (input.capabilities and SeatPointer) != 0:
+    let pointer = display.pointerState()
+    if int32(input.x) != int32(pointer.x) or int32(input.y) != int32(pointer.y):
+      session.setPointerPosition(int32(pointer.x), int32(pointer.y))
+      input.x = pointer.x
+      input.y = pointer.y
+
 proc dispatchInput(
     session: ptr Session, display: DisplayServer, input: var InputState
 ) {.lameRaises.} =
@@ -227,6 +241,7 @@ proc dispatchInput(
         input.x = WireFixed(event.x)
         input.y = WireFixed(event.y)
         display.sendInput(InputEvent(kind: pointerEnter, x: input.x, y: input.y))
+        session.syncPointerPosition(display, input)
       if (added and SeatKeyboard) != 0:
         var size = 0'u32
         let fd = session.keymap(size)
@@ -241,6 +256,7 @@ proc dispatchInput(
       display.sendInput(
         InputEvent(kind: pointerMotion, motionTime: event.time, x: input.x, y: input.y)
       )
+      session.syncPointerPosition(display, input)
       if event.relativeTime != 0:
         display.sendInput InputEvent(
           kind: pointerRelativeMotion,
@@ -354,6 +370,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   display.enableRelativePointer()
   display.enableIdleNotifications()
   display.setIdleInhibitAvailable(true)
+  display.enablePointerConstraints()
 
   let clock = session.presentationClock()
   if clock >= 0:
@@ -430,8 +447,9 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       let time = (lastFrame - start).inMilliseconds and int64(high(uint32))
       display.repaint(uint32(time))
     display.step(8)
+    session.syncPointerPosition(display, input)
     if session.canPresent() != 0:
-      let visible = (input.capabilities and SeatPointer) != 0
+      let visible = display.pointerState().visible
       let x =
         if visible:
           cint(int32(input.x) div 256)
