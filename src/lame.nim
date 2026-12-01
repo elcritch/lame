@@ -8,3 +8,6 @@ when not defined(posix):
 
 import lame/[server, shm]
 export server, shm
+
+from lame/private/errors import LameError, WireError, LameOsError, LameIoError
+export LameError, WireError, LameOsError, LameIoError

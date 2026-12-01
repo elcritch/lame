@@ -1,7 +1,13 @@
 ## Protocol objects and request dispatch for one client connection.
 
+when defined(nimony):
+  {.feature: "lenientnils".}
+
 import std/[options, tables]
 import ../[protocol, shm, transport, wire]
+when not defined(nimony):
+  import ./errors
+include ./errorpragmas
 
 type
   SurfaceCommit* = object
@@ -49,7 +55,12 @@ type
     bufferedWork*, closing*: bool
     eof: bool
 
-  ProtocolError = object of CatchableError
+when defined(nimony):
+  type ProtocolError = ref object of LameError
+    objectId, code: uint32
+
+else:
+  type ProtocolError = object of CatchableError
     objectId, code: uint32
 
 const
@@ -57,13 +68,18 @@ const
   maxObjects = 4096
   requestsPerStep = 32
 
-proc fail(objectId, code: uint32, message: string) {.noreturn.} =
-  let error = newException(ProtocolError, message)
-  error.objectId = objectId
-  error.code = code
-  raise error
+proc fail(objectId, code: uint32, message: string) {.lameRaises, noreturn.} =
+  when defined(nimony):
+    raise ProtocolError(msg: message, objectId: objectId, code: code)
+  else:
+    let error = newException(ProtocolError, message)
+    error.objectId = objectId
+    error.code = code
+    raise error
 
-proc register(c: Client, id: uint32, kind: Kind, version = 1'u32): Resource =
+proc register(
+    c: Client, id: uint32, kind: Kind, version = 1'u32
+): Resource {.lameRaises.} =
   if id == 0 or id > c.nextObject or id >= 0xff00_0000'u32 or id in c.objects:
     fail(1, 0, "invalid new object ID " & $id)
   if c.objects.len >= maxObjects:
@@ -73,33 +89,42 @@ proc register(c: Client, id: uint32, kind: Kind, version = 1'u32): Resource =
   if id == c.nextObject:
     inc c.nextObject
 
-proc newClient*(id: uint64, transport: Transport): Client =
+proc newClient*(id: uint64, transport: Transport): Client {.lameRaises.} =
   result = Client(id: id, nextObject: 1, transport: transport)
   discard result.register(1, display)
 
-proc lookup(c: Client, id: uint32): Resource =
+proc lookup(c: Client, id: uint32): Resource {.lameRaises.} =
   result = c.objects.getOrDefault(id)
   if result == nil:
     fail(1, 0, "unknown object " & $id)
 
-proc nullable(c: Client, id: uint32, kind: Kind): Resource =
+proc nullable(c: Client, id: uint32, kind: Kind): Resource {.lameRaises.} =
+  result = nil
   if id != 0:
     result = c.objects.getOrDefault(id)
     if result == nil or result.kind != kind:
       fail(1, 1, "expected " & $kind & " for object " & $id)
 
-template send(c: Client, event: untyped) =
-  block:
-    let outgoing = event
-    c.transport.enqueue(outgoing.bytes, outgoing.fds)
+proc send(c: Client, event: WireMessage) {.lameRaises, inline.} =
+  c.transport.enqueue(event.bytes, event.fds)
 
-proc retire(c: Client, id: uint32) =
+when defined(nimony):
+  {.pragma: untypedTemplate, untyped.}
+else:
+  {.pragma: untypedTemplate.}
+
+template decode(
+    packet: IncomingMessage, decoder: untyped
+): untyped {.untypedTemplate.} =
+  decoder(packet.bytes, packet.fds)
+
+proc retire(c: Client, id: uint32) {.lameRaises.} =
   c.objects.del(id)
   c.send encodeWlDisplayDeleteId(1, id)
 
 proc bindGlobal(
     c: Client, packet: IncomingMessage, resource: Resource, width, height: int32
-) =
+) {.lameRaises.} =
   let request = decodeWlRegistryBind(packet.bytes, packet.fds)
   if request.name == 0 or request.name > uint32(globals.len):
     fail(resource.id, 0, "unknown registry global " & $request.name)
@@ -118,7 +143,9 @@ proc bindGlobal(
   else:
     discard
 
-proc commitAttachment(c: Client, resource: Resource, onCommit: CommitHandler) =
+proc commitAttachment(
+    c: Client, resource: Resource, onCommit: CommitHandler
+) {.lameRaises.} =
   if not resource.attaching:
     return
   let attached = resource.pendingBuffer
@@ -146,36 +173,33 @@ proc handleSurface(
     name: string,
     packet: IncomingMessage,
     onCommit: CommitHandler,
-) =
-  template decode(fn: untyped): untyped =
-    fn(packet.bytes, packet.fds)
-
+) {.lameRaises.} =
   case name
   of "attach":
-    let req = decode(decodeWlSurfaceAttach)
+    let req = packet.decode(decodeWlSurfaceAttach)
     resource.pendingBuffer = c.nullable(req.buffer, buffer)
     resource.x = req.x
     resource.y = req.y
     resource.attaching = true
   of "commit":
-    discard decode(decodeWlSurfaceCommit)
+    discard packet.decode(decodeWlSurfaceCommit)
     c.commitAttachment(resource, onCommit)
   of "damage":
     # The CPU reader copies the entire new attachment.
-    discard decode(decodeWlSurfaceDamage)
+    discard packet.decode(decodeWlSurfaceDamage)
   of "set_input_region":
-    discard c.nullable(decode(decodeWlSurfaceSetInputRegion).region, region)
+    discard c.nullable(packet.decode(decodeWlSurfaceSetInputRegion).region, region)
   of "set_opaque_region":
-    discard c.nullable(decode(decodeWlSurfaceSetOpaqueRegion).region, region)
+    discard c.nullable(packet.decode(decodeWlSurfaceSetOpaqueRegion).region, region)
   of "frame":
-    let id = decode(decodeWlSurfaceFrame).callback
+    let id = packet.decode(decodeWlSurfaceFrame).callback
     discard c.register(id, callback)
     # Core surfaces have no shell role yet. A hidden surface receives no repaint.
     resource.frameCallbacks.add(id)
   of "destroy":
-    discard decode(decodeWlSurfaceDestroy)
-    for id in resource.frameCallbacks:
-      c.retire(id)
+    discard packet.decode(decodeWlSurfaceDestroy)
+    for i in 0 ..< resource.frameCallbacks.len:
+      c.retire(resource.frameCallbacks[i])
     c.retire(resource.id)
   else:
     fail(resource.id, 1, "unsupported wl_surface request")
@@ -187,19 +211,16 @@ proc dispatch(
     packet: IncomingMessage,
     width, height: int32,
     onCommit: CommitHandler,
-) =
-  template decode(fn: untyped): untyped =
-    fn(packet.bytes, packet.fds)
-
+) {.lameRaises.} =
   case resource.kind
   of display:
     if name == "sync":
-      let id = decode(decodeWlDisplaySync).callback
+      let id = packet.decode(decodeWlDisplaySync).callback
       discard c.register(id, callback)
       c.send encodeWlCallbackDone(id, 0)
       c.retire(id)
     else:
-      let id = decode(decodeWlDisplayGetRegistry).registry
+      let id = packet.decode(decodeWlDisplayGetRegistry).registry
       discard c.register(id, registry)
       for index, kind in globals:
         c.send encodeWlRegistryGlobal(id, uint32(index + 1), $kind, 1)
@@ -207,43 +228,45 @@ proc dispatch(
     c.bindGlobal(packet, resource, width, height)
   of compositor:
     if name == "create_surface":
-      discard c.register(decode(decodeWlCompositorCreateSurface).id, surface)
+      discard c.register(packet.decode(decodeWlCompositorCreateSurface).id, surface)
     else:
-      discard c.register(decode(decodeWlCompositorCreateRegion).id, region)
+      discard c.register(packet.decode(decodeWlCompositorCreateRegion).id, region)
   of surface:
     c.handleSurface(resource, name, packet, onCommit)
   of region:
     # There is no input device or occlusion culling in the headless backend.
     case name
     of "add":
-      discard decode(decodeWlRegionAdd)
+      discard packet.decode(decodeWlRegionAdd)
     of "subtract":
-      discard decode(decodeWlRegionSubtract)
+      discard packet.decode(decodeWlRegionSubtract)
     else:
-      discard decode(decodeWlRegionDestroy)
+      discard packet.decode(decodeWlRegionDestroy)
       c.retire(resource.id)
   of shmGlobal:
-    let req = decode(decodeWlShmCreatePool)
+    let req = packet.decode(decodeWlShmCreatePool)
     c.register(req.id, shmPool).pool = initShmPool(req.fd, req.size)
   of shmPool:
     case name
     of "create_buffer":
-      let req = decode(decodeWlShmPoolCreateBuffer)
+      let req = packet.decode(decodeWlShmPoolCreateBuffer)
       c.register(req.id, buffer).storage = resource.pool.createBuffer(
         req.offset, req.width, req.height, req.stride, req.format
       )
     of "resize":
-      resource.pool.resize(decode(decodeWlShmPoolResize).size)
+      resource.pool.resize(packet.decode(decodeWlShmPoolResize).size)
     else:
-      discard decode(decodeWlShmPoolDestroy)
+      discard packet.decode(decodeWlShmPoolDestroy)
       c.retire(resource.id)
   of buffer:
-    discard decode(decodeWlBufferDestroy)
+    discard packet.decode(decodeWlBufferDestroy)
     c.retire(resource.id)
   of callback, output:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
 
-proc dispatchAvailable(c: Client, width, height: int32, onCommit: CommitHandler) =
+proc dispatchAvailable(
+    c: Client, width, height: int32, onCommit: CommitHandler
+) {.lameRaises.} =
   c.bufferedWork = false
   for i in 0 ..< requestsPerStep:
     let header = c.transport.peekHeader()
@@ -262,7 +285,7 @@ proc dispatchAvailable(c: Client, width, height: int32, onCommit: CommitHandler)
       c.dispatch(resource, info.get.name, packet, width, height, onCommit)
     except ShmError as err:
       fail(resource.id, err.code, err.msg)
-    except ValueError as err:
+    except WireError as err:
       fail(1, 1, err.msg)
     finally:
       packet.closeFds()
@@ -286,12 +309,12 @@ proc service*(
         c.bufferedWork = false
         c.objects.clear()
         c.send encodeWlDisplayError(1, err.objectId, err.code, err.msg)
-      except ValueError as err:
+      except WireError as err:
         c.closing = true
         c.bufferedWork = false
         c.objects.clear()
         c.send encodeWlDisplayError(1, 1, 1, err.msg)
     c.transport.flush()
     result = not c.closing or c.transport.wantsWrite
-  except OSError, IOError, ValueError:
+  except LameError:
     result = false

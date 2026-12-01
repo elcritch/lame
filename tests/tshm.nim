@@ -1,7 +1,19 @@
-import std/[os, posix, tempfiles, unittest]
-import lame/shm
+when defined(nimony):
+  include ./fixtures/nimonytest
+  import ./fixtures/nimonyposix as posix
+  include ./fixtures/nimonyfiles
+else:
+  {.pragma: untypedTemplate.}
+  import std/unittest
+  import std/posix
+  import std/tempfiles
 
-template withBacking(fd, path, body: untyped) =
+import std/[os]
+
+import lame/shm
+import lame/private/oscompat
+
+template withBacking(fd, path, body: untyped) {.untypedTemplate.} =
   block:
     let (file, path) = createTempFile("lame-shm-", ".bin")
     defer:
@@ -10,7 +22,7 @@ template withBacking(fd, path, body: untyped) =
     let fd = getFileHandle(file)
     body
 
-template expectShmError(expected: uint32, body: untyped) =
+template expectShmError(expected: uint32, body: untyped) {.untypedTemplate.} =
   block:
     var caught = false
     try:
@@ -21,7 +33,7 @@ template expectShmError(expected: uint32, body: untyped) =
     check caught
 
 proc writeAt(fd: cint, offset: Off, bytes: openArray[byte]) =
-  doAssert pwrite(fd, addr bytes[0], bytes.len, offset) == bytes.len
+  assert pwrite(fd, addr bytes[0], bytes.len, offset) == bytes.len
 
 suite "Wayland shared-memory buffers":
   test "unlinked file with an odd offset and padded rows outlives its pool object":
@@ -67,7 +79,7 @@ suite "Wayland shared-memory buffers":
         check flags >= 0 and (flags and FD_CLOEXEC) != 0
         check buffer.readFrame().pixels == @[0'u32]
       check fcntl(candidate, F_GETFD) == -1
-      check errno == EBADF
+      check lastErrno() == EBADF
       check fcntl(fd, F_GETFD) >= 0
 
   test "growth requires client storage and failed resizes preserve the accepted range":
@@ -110,13 +122,14 @@ suite "Wayland shared-memory buffers":
       expectShmError ShmInvalidFd:
         discard initShmPool(fd, 1)
       require ftruncate(fd, 4) == 0
-      let writeOnly = posix.open(path.cstring, O_WRONLY)
+      var filename = path
+      let writeOnly = posix.open(filename.cPath, O_WRONLY)
       require writeOnly >= 0
       defer:
         discard posix.close(writeOnly)
       expectShmError ShmInvalidFd:
         discard initShmPool(writeOnly, 4)
-      let readOnly = posix.open(path.cstring, O_RDONLY)
+      let readOnly = posix.open(filename.cPath, O_RDONLY)
       require readOnly >= 0
       defer:
         discard posix.close(readOnly)

@@ -755,16 +755,18 @@ func interfaceIndex(name: string): int =
 type WlDisplaySyncRequest* = object
   callback*: uint32
 
-proc decodeWlDisplaySync*(bytes: openArray[byte], fds: openArray[cint] = []): WlDisplaySyncRequest =
+proc decodeWlDisplaySync*(bytes: openArray[byte], fds: openArray[cint] = []): WlDisplaySyncRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlDisplaySyncRequest()
   result.callback = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
 type WlDisplayGetRegistryRequest* = object
   registry*: uint32
 
-proc decodeWlDisplayGetRegistry*(bytes: openArray[byte], fds: openArray[cint] = []): WlDisplayGetRegistryRequest =
+proc decodeWlDisplayGetRegistry*(bytes: openArray[byte], fds: openArray[cint] = []): WlDisplayGetRegistryRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = WlDisplayGetRegistryRequest()
   result.registry = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
@@ -773,7 +775,7 @@ proc encodeWlDisplayError*(
   objectId: uint32,
   code: uint32,
   message: string
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(senderId, 0)
   result.addObjectId(objectId)
   result.addUint(code)
@@ -783,7 +785,7 @@ proc encodeWlDisplayError*(
 proc encodeWlDisplayDeleteId*(
   objectId: uint32,
   id: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addUint(id)
   result.finishMessage()
@@ -792,8 +794,9 @@ type WlRegistryBindRequest* = object
   name*: uint32
   id*: DynamicNewId
 
-proc decodeWlRegistryBind*(bytes: openArray[byte], fds: openArray[cint] = []): WlRegistryBindRequest =
+proc decodeWlRegistryBind*(bytes: openArray[byte], fds: openArray[cint] = []): WlRegistryBindRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlRegistryBindRequest()
   result.name = readUint(bytes, pos)
   result.id = readDynamicNewId(bytes, pos)
   finishRequest(bytes, pos)
@@ -803,7 +806,7 @@ proc encodeWlRegistryGlobal*(
   name: uint32,
   interfaceName: string,
   version: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(name)
   result.addString(interfaceName)
@@ -813,7 +816,7 @@ proc encodeWlRegistryGlobal*(
 proc encodeWlRegistryGlobalRemove*(
   objectId: uint32,
   name: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addUint(name)
   result.finishMessage()
@@ -821,7 +824,7 @@ proc encodeWlRegistryGlobalRemove*(
 proc encodeWlCallbackDone*(
   objectId: uint32,
   callbackData: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(callbackData)
   result.finishMessage()
@@ -829,16 +832,18 @@ proc encodeWlCallbackDone*(
 type WlCompositorCreateSurfaceRequest* = object
   id*: uint32
 
-proc decodeWlCompositorCreateSurface*(bytes: openArray[byte], fds: openArray[cint] = []): WlCompositorCreateSurfaceRequest =
+proc decodeWlCompositorCreateSurface*(bytes: openArray[byte], fds: openArray[cint] = []): WlCompositorCreateSurfaceRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlCompositorCreateSurfaceRequest()
   result.id = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
 type WlCompositorCreateRegionRequest* = object
   id*: uint32
 
-proc decodeWlCompositorCreateRegion*(bytes: openArray[byte], fds: openArray[cint] = []): WlCompositorCreateRegionRequest =
+proc decodeWlCompositorCreateRegion*(bytes: openArray[byte], fds: openArray[cint] = []): WlCompositorCreateRegionRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = WlCompositorCreateRegionRequest()
   result.id = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
@@ -850,8 +855,9 @@ type WlShmPoolCreateBufferRequest* = object
   stride*: int32
   format*: uint32
 
-proc decodeWlShmPoolCreateBuffer*(bytes: openArray[byte], fds: openArray[cint] = []): WlShmPoolCreateBufferRequest =
+proc decodeWlShmPoolCreateBuffer*(bytes: openArray[byte], fds: openArray[cint] = []): WlShmPoolCreateBufferRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlShmPoolCreateBufferRequest()
   result.id = readObjectId(bytes, pos)
   result.offset = cast[int32](readUint(bytes, pos))
   result.width = cast[int32](readUint(bytes, pos))
@@ -862,15 +868,17 @@ proc decodeWlShmPoolCreateBuffer*(bytes: openArray[byte], fds: openArray[cint] =
 
 type WlShmPoolDestroyRequest* = object
 
-proc decodeWlShmPoolDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlShmPoolDestroyRequest =
+proc decodeWlShmPoolDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlShmPoolDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 1, 0)
+  result = WlShmPoolDestroyRequest()
   finishRequest(bytes, pos)
 
 type WlShmPoolResizeRequest* = object
   size*: int32
 
-proc decodeWlShmPoolResize*(bytes: openArray[byte], fds: openArray[cint] = []): WlShmPoolResizeRequest =
+proc decodeWlShmPoolResize*(bytes: openArray[byte], fds: openArray[cint] = []): WlShmPoolResizeRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = WlShmPoolResizeRequest()
   result.size = cast[int32](readUint(bytes, pos))
   finishRequest(bytes, pos)
 
@@ -879,8 +887,9 @@ type WlShmCreatePoolRequest* = object
   fd*: cint
   size*: int32
 
-proc decodeWlShmCreatePool*(bytes: openArray[byte], fds: openArray[cint] = []): WlShmCreatePoolRequest =
+proc decodeWlShmCreatePool*(bytes: openArray[byte], fds: openArray[cint] = []): WlShmCreatePoolRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 1)
+  result = WlShmCreatePoolRequest()
   result.id = readObjectId(bytes, pos)
   result.fd = fds[0]
   result.size = cast[int32](readUint(bytes, pos))
@@ -888,27 +897,29 @@ proc decodeWlShmCreatePool*(bytes: openArray[byte], fds: openArray[cint] = []): 
 
 type WlShmReleaseRequest* = object
 
-proc decodeWlShmRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlShmReleaseRequest =
+proc decodeWlShmRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlShmReleaseRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 1, 0)
+  result = WlShmReleaseRequest()
   finishRequest(bytes, pos)
 
 proc encodeWlShmFormat*(
   objectId: uint32,
   format: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(format)
   result.finishMessage()
 
 type WlBufferDestroyRequest* = object
 
-proc decodeWlBufferDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlBufferDestroyRequest =
+proc decodeWlBufferDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlBufferDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = WlBufferDestroyRequest()
   finishRequest(bytes, pos)
 
 proc encodeWlBufferRelease*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.finishMessage()
 
@@ -916,8 +927,9 @@ type WlDataOfferAcceptRequest* = object
   serial*: uint32
   mimeType*: Option[string]
 
-proc decodeWlDataOfferAccept*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataOfferAcceptRequest =
+proc decodeWlDataOfferAccept*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataOfferAcceptRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlDataOfferAcceptRequest()
   result.serial = readUint(bytes, pos)
   result.mimeType = readNullableString(bytes, pos)
   finishRequest(bytes, pos)
@@ -926,30 +938,34 @@ type WlDataOfferReceiveRequest* = object
   mimeType*: string
   fd*: cint
 
-proc decodeWlDataOfferReceive*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataOfferReceiveRequest =
+proc decodeWlDataOfferReceive*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataOfferReceiveRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 1)
+  result = WlDataOfferReceiveRequest()
   result.mimeType = readString(bytes, pos)
   result.fd = fds[0]
   finishRequest(bytes, pos)
 
 type WlDataOfferDestroyRequest* = object
 
-proc decodeWlDataOfferDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataOfferDestroyRequest =
+proc decodeWlDataOfferDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataOfferDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 2, 0)
+  result = WlDataOfferDestroyRequest()
   finishRequest(bytes, pos)
 
 type WlDataOfferFinishRequest* = object
 
-proc decodeWlDataOfferFinish*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataOfferFinishRequest =
+proc decodeWlDataOfferFinish*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataOfferFinishRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 3, 0)
+  result = WlDataOfferFinishRequest()
   finishRequest(bytes, pos)
 
 type WlDataOfferSetActionsRequest* = object
   dndActions*: uint32
   preferredAction*: uint32
 
-proc decodeWlDataOfferSetActions*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataOfferSetActionsRequest =
+proc decodeWlDataOfferSetActions*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataOfferSetActionsRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 4, 0)
+  result = WlDataOfferSetActionsRequest()
   result.dndActions = readUint(bytes, pos)
   result.preferredAction = readUint(bytes, pos)
   finishRequest(bytes, pos)
@@ -957,7 +973,7 @@ proc decodeWlDataOfferSetActions*(bytes: openArray[byte], fds: openArray[cint] =
 proc encodeWlDataOfferOffer*(
   objectId: uint32,
   mimeType: string
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addString(mimeType)
   result.finishMessage()
@@ -965,7 +981,7 @@ proc encodeWlDataOfferOffer*(
 proc encodeWlDataOfferSourceActions*(
   objectId: uint32,
   sourceActions: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addUint(sourceActions)
   result.finishMessage()
@@ -973,7 +989,7 @@ proc encodeWlDataOfferSourceActions*(
 proc encodeWlDataOfferAction*(
   objectId: uint32,
   dndAction: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.addUint(dndAction)
   result.finishMessage()
@@ -981,29 +997,32 @@ proc encodeWlDataOfferAction*(
 type WlDataSourceOfferRequest* = object
   mimeType*: string
 
-proc decodeWlDataSourceOffer*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataSourceOfferRequest =
+proc decodeWlDataSourceOffer*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataSourceOfferRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlDataSourceOfferRequest()
   result.mimeType = readString(bytes, pos)
   finishRequest(bytes, pos)
 
 type WlDataSourceDestroyRequest* = object
 
-proc decodeWlDataSourceDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataSourceDestroyRequest =
+proc decodeWlDataSourceDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataSourceDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 1, 0)
+  result = WlDataSourceDestroyRequest()
   finishRequest(bytes, pos)
 
 type WlDataSourceSetActionsRequest* = object
   dndActions*: uint32
 
-proc decodeWlDataSourceSetActions*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataSourceSetActionsRequest =
+proc decodeWlDataSourceSetActions*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataSourceSetActionsRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = WlDataSourceSetActionsRequest()
   result.dndActions = readUint(bytes, pos)
   finishRequest(bytes, pos)
 
 proc encodeWlDataSourceTarget*(
   objectId: uint32,
   mimeType: Option[string]
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addNullableString(mimeType)
   result.finishMessage()
@@ -1012,7 +1031,7 @@ proc encodeWlDataSourceSend*(
   objectId: uint32,
   mimeType: string,
   fd: cint
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addString(mimeType)
   result.addFd(fd)
@@ -1020,26 +1039,26 @@ proc encodeWlDataSourceSend*(
 
 proc encodeWlDataSourceCancelled*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.finishMessage()
 
 proc encodeWlDataSourceDndDropPerformed*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 3)
   result.finishMessage()
 
 proc encodeWlDataSourceDndFinished*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 4)
   result.finishMessage()
 
 proc encodeWlDataSourceAction*(
   objectId: uint32,
   dndAction: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 5)
   result.addUint(dndAction)
   result.finishMessage()
@@ -1050,8 +1069,9 @@ type WlDataDeviceStartDragRequest* = object
   icon*: uint32
   serial*: uint32
 
-proc decodeWlDataDeviceStartDrag*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataDeviceStartDragRequest =
+proc decodeWlDataDeviceStartDrag*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataDeviceStartDragRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlDataDeviceStartDragRequest()
   result.source = readObjectId(bytes, pos, true)
   result.origin = readObjectId(bytes, pos)
   result.icon = readObjectId(bytes, pos, true)
@@ -1062,22 +1082,24 @@ type WlDataDeviceSetSelectionRequest* = object
   source*: uint32
   serial*: uint32
 
-proc decodeWlDataDeviceSetSelection*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataDeviceSetSelectionRequest =
+proc decodeWlDataDeviceSetSelection*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataDeviceSetSelectionRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = WlDataDeviceSetSelectionRequest()
   result.source = readObjectId(bytes, pos, true)
   result.serial = readUint(bytes, pos)
   finishRequest(bytes, pos)
 
 type WlDataDeviceReleaseRequest* = object
 
-proc decodeWlDataDeviceRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataDeviceReleaseRequest =
+proc decodeWlDataDeviceRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataDeviceReleaseRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 2, 0)
+  result = WlDataDeviceReleaseRequest()
   finishRequest(bytes, pos)
 
 proc encodeWlDataDeviceDataOffer*(
   objectId: uint32,
   id: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addObjectId(id)
   result.finishMessage()
@@ -1089,7 +1111,7 @@ proc encodeWlDataDeviceEnter*(
   x: WireFixed,
   y: WireFixed,
   id: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addUint(serial)
   result.addObjectId(surface)
@@ -1100,7 +1122,7 @@ proc encodeWlDataDeviceEnter*(
 
 proc encodeWlDataDeviceLeave*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.finishMessage()
 
@@ -1109,7 +1131,7 @@ proc encodeWlDataDeviceMotion*(
   time: uint32,
   x: WireFixed,
   y: WireFixed
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 3)
   result.addUint(time)
   result.addUint(cast[uint32](int32(x)))
@@ -1118,14 +1140,14 @@ proc encodeWlDataDeviceMotion*(
 
 proc encodeWlDataDeviceDrop*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 4)
   result.finishMessage()
 
 proc encodeWlDataDeviceSelection*(
   objectId: uint32,
   id: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 5)
   result.addObjectId(id, true)
   result.finishMessage()
@@ -1133,8 +1155,9 @@ proc encodeWlDataDeviceSelection*(
 type WlDataDeviceManagerCreateDataSourceRequest* = object
   id*: uint32
 
-proc decodeWlDataDeviceManagerCreateDataSource*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataDeviceManagerCreateDataSourceRequest =
+proc decodeWlDataDeviceManagerCreateDataSource*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataDeviceManagerCreateDataSourceRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlDataDeviceManagerCreateDataSourceRequest()
   result.id = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
@@ -1142,8 +1165,9 @@ type WlDataDeviceManagerGetDataDeviceRequest* = object
   id*: uint32
   seat*: uint32
 
-proc decodeWlDataDeviceManagerGetDataDevice*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataDeviceManagerGetDataDeviceRequest =
+proc decodeWlDataDeviceManagerGetDataDevice*(bytes: openArray[byte], fds: openArray[cint] = []): WlDataDeviceManagerGetDataDeviceRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = WlDataDeviceManagerGetDataDeviceRequest()
   result.id = readObjectId(bytes, pos)
   result.seat = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
@@ -1152,8 +1176,9 @@ type WlShellGetShellSurfaceRequest* = object
   id*: uint32
   surface*: uint32
 
-proc decodeWlShellGetShellSurface*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellGetShellSurfaceRequest =
+proc decodeWlShellGetShellSurface*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellGetShellSurfaceRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlShellGetShellSurfaceRequest()
   result.id = readObjectId(bytes, pos)
   result.surface = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
@@ -1161,8 +1186,9 @@ proc decodeWlShellGetShellSurface*(bytes: openArray[byte], fds: openArray[cint] 
 type WlShellSurfacePongRequest* = object
   serial*: uint32
 
-proc decodeWlShellSurfacePong*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfacePongRequest =
+proc decodeWlShellSurfacePong*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfacePongRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlShellSurfacePongRequest()
   result.serial = readUint(bytes, pos)
   finishRequest(bytes, pos)
 
@@ -1170,8 +1196,9 @@ type WlShellSurfaceMoveRequest* = object
   seat*: uint32
   serial*: uint32
 
-proc decodeWlShellSurfaceMove*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceMoveRequest =
+proc decodeWlShellSurfaceMove*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceMoveRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = WlShellSurfaceMoveRequest()
   result.seat = readObjectId(bytes, pos)
   result.serial = readUint(bytes, pos)
   finishRequest(bytes, pos)
@@ -1181,8 +1208,9 @@ type WlShellSurfaceResizeRequest* = object
   serial*: uint32
   edges*: uint32
 
-proc decodeWlShellSurfaceResize*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceResizeRequest =
+proc decodeWlShellSurfaceResize*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceResizeRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = WlShellSurfaceResizeRequest()
   result.seat = readObjectId(bytes, pos)
   result.serial = readUint(bytes, pos)
   result.edges = readUint(bytes, pos)
@@ -1190,8 +1218,9 @@ proc decodeWlShellSurfaceResize*(bytes: openArray[byte], fds: openArray[cint] = 
 
 type WlShellSurfaceSetToplevelRequest* = object
 
-proc decodeWlShellSurfaceSetToplevel*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetToplevelRequest =
+proc decodeWlShellSurfaceSetToplevel*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetToplevelRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 3, 0)
+  result = WlShellSurfaceSetToplevelRequest()
   finishRequest(bytes, pos)
 
 type WlShellSurfaceSetTransientRequest* = object
@@ -1200,8 +1229,9 @@ type WlShellSurfaceSetTransientRequest* = object
   y*: int32
   flags*: uint32
 
-proc decodeWlShellSurfaceSetTransient*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetTransientRequest =
+proc decodeWlShellSurfaceSetTransient*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetTransientRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 4, 0)
+  result = WlShellSurfaceSetTransientRequest()
   result.parent = readObjectId(bytes, pos)
   result.x = cast[int32](readUint(bytes, pos))
   result.y = cast[int32](readUint(bytes, pos))
@@ -1213,8 +1243,9 @@ type WlShellSurfaceSetFullscreenRequest* = object
   framerate*: uint32
   output*: uint32
 
-proc decodeWlShellSurfaceSetFullscreen*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetFullscreenRequest =
+proc decodeWlShellSurfaceSetFullscreen*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetFullscreenRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 5, 0)
+  result = WlShellSurfaceSetFullscreenRequest()
   result.`method` = readUint(bytes, pos)
   result.framerate = readUint(bytes, pos)
   result.output = readObjectId(bytes, pos, true)
@@ -1228,8 +1259,9 @@ type WlShellSurfaceSetPopupRequest* = object
   y*: int32
   flags*: uint32
 
-proc decodeWlShellSurfaceSetPopup*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetPopupRequest =
+proc decodeWlShellSurfaceSetPopup*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetPopupRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 6, 0)
+  result = WlShellSurfaceSetPopupRequest()
   result.seat = readObjectId(bytes, pos)
   result.serial = readUint(bytes, pos)
   result.parent = readObjectId(bytes, pos)
@@ -1241,31 +1273,34 @@ proc decodeWlShellSurfaceSetPopup*(bytes: openArray[byte], fds: openArray[cint] 
 type WlShellSurfaceSetMaximizedRequest* = object
   output*: uint32
 
-proc decodeWlShellSurfaceSetMaximized*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetMaximizedRequest =
+proc decodeWlShellSurfaceSetMaximized*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetMaximizedRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 7, 0)
+  result = WlShellSurfaceSetMaximizedRequest()
   result.output = readObjectId(bytes, pos, true)
   finishRequest(bytes, pos)
 
 type WlShellSurfaceSetTitleRequest* = object
   title*: string
 
-proc decodeWlShellSurfaceSetTitle*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetTitleRequest =
+proc decodeWlShellSurfaceSetTitle*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetTitleRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 8, 0)
+  result = WlShellSurfaceSetTitleRequest()
   result.title = readString(bytes, pos)
   finishRequest(bytes, pos)
 
 type WlShellSurfaceSetClassRequest* = object
   className*: string
 
-proc decodeWlShellSurfaceSetClass*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetClassRequest =
+proc decodeWlShellSurfaceSetClass*(bytes: openArray[byte], fds: openArray[cint] = []): WlShellSurfaceSetClassRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 9, 0)
+  result = WlShellSurfaceSetClassRequest()
   result.className = readString(bytes, pos)
   finishRequest(bytes, pos)
 
 proc encodeWlShellSurfacePing*(
   objectId: uint32,
   serial: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(serial)
   result.finishMessage()
@@ -1275,7 +1310,7 @@ proc encodeWlShellSurfaceConfigure*(
   edges: uint32,
   width: int32,
   height: int32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addUint(edges)
   result.addUint(cast[uint32](width))
@@ -1284,14 +1319,15 @@ proc encodeWlShellSurfaceConfigure*(
 
 proc encodeWlShellSurfacePopupDone*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.finishMessage()
 
 type WlSurfaceDestroyRequest* = object
 
-proc decodeWlSurfaceDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceDestroyRequest =
+proc decodeWlSurfaceDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = WlSurfaceDestroyRequest()
   finishRequest(bytes, pos)
 
 type WlSurfaceAttachRequest* = object
@@ -1299,8 +1335,9 @@ type WlSurfaceAttachRequest* = object
   x*: int32
   y*: int32
 
-proc decodeWlSurfaceAttach*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceAttachRequest =
+proc decodeWlSurfaceAttach*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceAttachRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = WlSurfaceAttachRequest()
   result.buffer = readObjectId(bytes, pos, true)
   result.x = cast[int32](readUint(bytes, pos))
   result.y = cast[int32](readUint(bytes, pos))
@@ -1312,8 +1349,9 @@ type WlSurfaceDamageRequest* = object
   width*: int32
   height*: int32
 
-proc decodeWlSurfaceDamage*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceDamageRequest =
+proc decodeWlSurfaceDamage*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceDamageRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = WlSurfaceDamageRequest()
   result.x = cast[int32](readUint(bytes, pos))
   result.y = cast[int32](readUint(bytes, pos))
   result.width = cast[int32](readUint(bytes, pos))
@@ -1323,46 +1361,52 @@ proc decodeWlSurfaceDamage*(bytes: openArray[byte], fds: openArray[cint] = []): 
 type WlSurfaceFrameRequest* = object
   callback*: uint32
 
-proc decodeWlSurfaceFrame*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceFrameRequest =
+proc decodeWlSurfaceFrame*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceFrameRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 3, 0)
+  result = WlSurfaceFrameRequest()
   result.callback = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
 type WlSurfaceSetOpaqueRegionRequest* = object
   region*: uint32
 
-proc decodeWlSurfaceSetOpaqueRegion*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceSetOpaqueRegionRequest =
+proc decodeWlSurfaceSetOpaqueRegion*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceSetOpaqueRegionRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 4, 0)
+  result = WlSurfaceSetOpaqueRegionRequest()
   result.region = readObjectId(bytes, pos, true)
   finishRequest(bytes, pos)
 
 type WlSurfaceSetInputRegionRequest* = object
   region*: uint32
 
-proc decodeWlSurfaceSetInputRegion*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceSetInputRegionRequest =
+proc decodeWlSurfaceSetInputRegion*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceSetInputRegionRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 5, 0)
+  result = WlSurfaceSetInputRegionRequest()
   result.region = readObjectId(bytes, pos, true)
   finishRequest(bytes, pos)
 
 type WlSurfaceCommitRequest* = object
 
-proc decodeWlSurfaceCommit*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceCommitRequest =
+proc decodeWlSurfaceCommit*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceCommitRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 6, 0)
+  result = WlSurfaceCommitRequest()
   finishRequest(bytes, pos)
 
 type WlSurfaceSetBufferTransformRequest* = object
   transform*: int32
 
-proc decodeWlSurfaceSetBufferTransform*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceSetBufferTransformRequest =
+proc decodeWlSurfaceSetBufferTransform*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceSetBufferTransformRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 7, 0)
+  result = WlSurfaceSetBufferTransformRequest()
   result.transform = cast[int32](readUint(bytes, pos))
   finishRequest(bytes, pos)
 
 type WlSurfaceSetBufferScaleRequest* = object
   scale*: int32
 
-proc decodeWlSurfaceSetBufferScale*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceSetBufferScaleRequest =
+proc decodeWlSurfaceSetBufferScale*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceSetBufferScaleRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 8, 0)
+  result = WlSurfaceSetBufferScaleRequest()
   result.scale = cast[int32](readUint(bytes, pos))
   finishRequest(bytes, pos)
 
@@ -1372,8 +1416,9 @@ type WlSurfaceDamageBufferRequest* = object
   width*: int32
   height*: int32
 
-proc decodeWlSurfaceDamageBuffer*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceDamageBufferRequest =
+proc decodeWlSurfaceDamageBuffer*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceDamageBufferRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 9, 0)
+  result = WlSurfaceDamageBufferRequest()
   result.x = cast[int32](readUint(bytes, pos))
   result.y = cast[int32](readUint(bytes, pos))
   result.width = cast[int32](readUint(bytes, pos))
@@ -1384,8 +1429,9 @@ type WlSurfaceOffsetRequest* = object
   x*: int32
   y*: int32
 
-proc decodeWlSurfaceOffset*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceOffsetRequest =
+proc decodeWlSurfaceOffset*(bytes: openArray[byte], fds: openArray[cint] = []): WlSurfaceOffsetRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 10, 0)
+  result = WlSurfaceOffsetRequest()
   result.x = cast[int32](readUint(bytes, pos))
   result.y = cast[int32](readUint(bytes, pos))
   finishRequest(bytes, pos)
@@ -1393,7 +1439,7 @@ proc decodeWlSurfaceOffset*(bytes: openArray[byte], fds: openArray[cint] = []): 
 proc encodeWlSurfaceEnter*(
   objectId: uint32,
   output: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addObjectId(output)
   result.finishMessage()
@@ -1401,7 +1447,7 @@ proc encodeWlSurfaceEnter*(
 proc encodeWlSurfaceLeave*(
   objectId: uint32,
   output: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addObjectId(output)
   result.finishMessage()
@@ -1409,7 +1455,7 @@ proc encodeWlSurfaceLeave*(
 proc encodeWlSurfacePreferredBufferScale*(
   objectId: uint32,
   factor: int32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.addUint(cast[uint32](factor))
   result.finishMessage()
@@ -1417,7 +1463,7 @@ proc encodeWlSurfacePreferredBufferScale*(
 proc encodeWlSurfacePreferredBufferTransform*(
   objectId: uint32,
   transform: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 3)
   result.addUint(transform)
   result.finishMessage()
@@ -1425,37 +1471,41 @@ proc encodeWlSurfacePreferredBufferTransform*(
 type WlSeatGetPointerRequest* = object
   id*: uint32
 
-proc decodeWlSeatGetPointer*(bytes: openArray[byte], fds: openArray[cint] = []): WlSeatGetPointerRequest =
+proc decodeWlSeatGetPointer*(bytes: openArray[byte], fds: openArray[cint] = []): WlSeatGetPointerRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlSeatGetPointerRequest()
   result.id = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
 type WlSeatGetKeyboardRequest* = object
   id*: uint32
 
-proc decodeWlSeatGetKeyboard*(bytes: openArray[byte], fds: openArray[cint] = []): WlSeatGetKeyboardRequest =
+proc decodeWlSeatGetKeyboard*(bytes: openArray[byte], fds: openArray[cint] = []): WlSeatGetKeyboardRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = WlSeatGetKeyboardRequest()
   result.id = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
 type WlSeatGetTouchRequest* = object
   id*: uint32
 
-proc decodeWlSeatGetTouch*(bytes: openArray[byte], fds: openArray[cint] = []): WlSeatGetTouchRequest =
+proc decodeWlSeatGetTouch*(bytes: openArray[byte], fds: openArray[cint] = []): WlSeatGetTouchRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = WlSeatGetTouchRequest()
   result.id = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
 type WlSeatReleaseRequest* = object
 
-proc decodeWlSeatRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlSeatReleaseRequest =
+proc decodeWlSeatRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlSeatReleaseRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 3, 0)
+  result = WlSeatReleaseRequest()
   finishRequest(bytes, pos)
 
 proc encodeWlSeatCapabilities*(
   objectId: uint32,
   capabilities: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(capabilities)
   result.finishMessage()
@@ -1463,7 +1513,7 @@ proc encodeWlSeatCapabilities*(
 proc encodeWlSeatName*(
   objectId: uint32,
   name: string
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addString(name)
   result.finishMessage()
@@ -1474,8 +1524,9 @@ type WlPointerSetCursorRequest* = object
   hotspotX*: int32
   hotspotY*: int32
 
-proc decodeWlPointerSetCursor*(bytes: openArray[byte], fds: openArray[cint] = []): WlPointerSetCursorRequest =
+proc decodeWlPointerSetCursor*(bytes: openArray[byte], fds: openArray[cint] = []): WlPointerSetCursorRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 0, 0)
+  result = WlPointerSetCursorRequest()
   result.serial = readUint(bytes, pos)
   result.surface = readObjectId(bytes, pos, true)
   result.hotspotX = cast[int32](readUint(bytes, pos))
@@ -1484,8 +1535,9 @@ proc decodeWlPointerSetCursor*(bytes: openArray[byte], fds: openArray[cint] = []
 
 type WlPointerReleaseRequest* = object
 
-proc decodeWlPointerRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlPointerReleaseRequest =
+proc decodeWlPointerRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlPointerReleaseRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 1, 0)
+  result = WlPointerReleaseRequest()
   finishRequest(bytes, pos)
 
 proc encodeWlPointerEnter*(
@@ -1494,7 +1546,7 @@ proc encodeWlPointerEnter*(
   surface: uint32,
   surfaceX: WireFixed,
   surfaceY: WireFixed
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(serial)
   result.addObjectId(surface)
@@ -1506,7 +1558,7 @@ proc encodeWlPointerLeave*(
   objectId: uint32,
   serial: uint32,
   surface: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addUint(serial)
   result.addObjectId(surface)
@@ -1517,7 +1569,7 @@ proc encodeWlPointerMotion*(
   time: uint32,
   surfaceX: WireFixed,
   surfaceY: WireFixed
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.addUint(time)
   result.addUint(cast[uint32](int32(surfaceX)))
@@ -1530,7 +1582,7 @@ proc encodeWlPointerButton*(
   time: uint32,
   button: uint32,
   state: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 3)
   result.addUint(serial)
   result.addUint(time)
@@ -1543,7 +1595,7 @@ proc encodeWlPointerAxis*(
   time: uint32,
   axis: uint32,
   value: WireFixed
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 4)
   result.addUint(time)
   result.addUint(axis)
@@ -1552,14 +1604,14 @@ proc encodeWlPointerAxis*(
 
 proc encodeWlPointerFrame*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 5)
   result.finishMessage()
 
 proc encodeWlPointerAxisSource*(
   objectId: uint32,
   axisSource: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 6)
   result.addUint(axisSource)
   result.finishMessage()
@@ -1568,7 +1620,7 @@ proc encodeWlPointerAxisStop*(
   objectId: uint32,
   time: uint32,
   axis: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 7)
   result.addUint(time)
   result.addUint(axis)
@@ -1578,7 +1630,7 @@ proc encodeWlPointerAxisDiscrete*(
   objectId: uint32,
   axis: uint32,
   discrete: int32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 8)
   result.addUint(axis)
   result.addUint(cast[uint32](discrete))
@@ -1588,7 +1640,7 @@ proc encodeWlPointerAxisValue120*(
   objectId: uint32,
   axis: uint32,
   value120: int32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 9)
   result.addUint(axis)
   result.addUint(cast[uint32](value120))
@@ -1598,7 +1650,7 @@ proc encodeWlPointerAxisRelativeDirection*(
   objectId: uint32,
   axis: uint32,
   direction: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 10)
   result.addUint(axis)
   result.addUint(direction)
@@ -1606,8 +1658,9 @@ proc encodeWlPointerAxisRelativeDirection*(
 
 type WlKeyboardReleaseRequest* = object
 
-proc decodeWlKeyboardRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlKeyboardReleaseRequest =
+proc decodeWlKeyboardRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlKeyboardReleaseRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = WlKeyboardReleaseRequest()
   finishRequest(bytes, pos)
 
 proc encodeWlKeyboardKeymap*(
@@ -1615,7 +1668,7 @@ proc encodeWlKeyboardKeymap*(
   format: uint32,
   fd: cint,
   size: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(format)
   result.addFd(fd)
@@ -1627,7 +1680,7 @@ proc encodeWlKeyboardEnter*(
   serial: uint32,
   surface: uint32,
   keys: openArray[byte]
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addUint(serial)
   result.addObjectId(surface)
@@ -1638,7 +1691,7 @@ proc encodeWlKeyboardLeave*(
   objectId: uint32,
   serial: uint32,
   surface: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.addUint(serial)
   result.addObjectId(surface)
@@ -1650,7 +1703,7 @@ proc encodeWlKeyboardKey*(
   time: uint32,
   key: uint32,
   state: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 3)
   result.addUint(serial)
   result.addUint(time)
@@ -1665,7 +1718,7 @@ proc encodeWlKeyboardModifiers*(
   modsLatched: uint32,
   modsLocked: uint32,
   group: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 4)
   result.addUint(serial)
   result.addUint(modsDepressed)
@@ -1678,7 +1731,7 @@ proc encodeWlKeyboardRepeatInfo*(
   objectId: uint32,
   rate: int32,
   delay: int32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 5)
   result.addUint(cast[uint32](rate))
   result.addUint(cast[uint32](delay))
@@ -1686,8 +1739,9 @@ proc encodeWlKeyboardRepeatInfo*(
 
 type WlTouchReleaseRequest* = object
 
-proc decodeWlTouchRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlTouchReleaseRequest =
+proc decodeWlTouchRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlTouchReleaseRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = WlTouchReleaseRequest()
   finishRequest(bytes, pos)
 
 proc encodeWlTouchDown*(
@@ -1698,7 +1752,7 @@ proc encodeWlTouchDown*(
   id: int32,
   x: WireFixed,
   y: WireFixed
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(serial)
   result.addUint(time)
@@ -1713,7 +1767,7 @@ proc encodeWlTouchUp*(
   serial: uint32,
   time: uint32,
   id: int32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addUint(serial)
   result.addUint(time)
@@ -1726,7 +1780,7 @@ proc encodeWlTouchMotion*(
   id: int32,
   x: WireFixed,
   y: WireFixed
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.addUint(time)
   result.addUint(cast[uint32](id))
@@ -1736,13 +1790,13 @@ proc encodeWlTouchMotion*(
 
 proc encodeWlTouchFrame*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 3)
   result.finishMessage()
 
 proc encodeWlTouchCancel*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 4)
   result.finishMessage()
 
@@ -1751,7 +1805,7 @@ proc encodeWlTouchShape*(
   id: int32,
   major: WireFixed,
   minor: WireFixed
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 5)
   result.addUint(cast[uint32](id))
   result.addUint(cast[uint32](int32(major)))
@@ -1762,7 +1816,7 @@ proc encodeWlTouchOrientation*(
   objectId: uint32,
   id: int32,
   orientation: WireFixed
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 6)
   result.addUint(cast[uint32](id))
   result.addUint(cast[uint32](int32(orientation)))
@@ -1770,8 +1824,9 @@ proc encodeWlTouchOrientation*(
 
 type WlOutputReleaseRequest* = object
 
-proc decodeWlOutputRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlOutputReleaseRequest =
+proc decodeWlOutputRelease*(bytes: openArray[byte], fds: openArray[cint] = []): WlOutputReleaseRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = WlOutputReleaseRequest()
   finishRequest(bytes, pos)
 
 proc encodeWlOutputGeometry*(
@@ -1784,7 +1839,7 @@ proc encodeWlOutputGeometry*(
   make: string,
   model: string,
   transform: int32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(cast[uint32](x))
   result.addUint(cast[uint32](y))
@@ -1802,7 +1857,7 @@ proc encodeWlOutputMode*(
   width: int32,
   height: int32,
   refresh: int32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.addUint(flags)
   result.addUint(cast[uint32](width))
@@ -1812,14 +1867,14 @@ proc encodeWlOutputMode*(
 
 proc encodeWlOutputDone*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.finishMessage()
 
 proc encodeWlOutputScale*(
   objectId: uint32,
   factor: int32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 3)
   result.addUint(cast[uint32](factor))
   result.finishMessage()
@@ -1827,7 +1882,7 @@ proc encodeWlOutputScale*(
 proc encodeWlOutputName*(
   objectId: uint32,
   name: string
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 4)
   result.addString(name)
   result.finishMessage()
@@ -1835,15 +1890,16 @@ proc encodeWlOutputName*(
 proc encodeWlOutputDescription*(
   objectId: uint32,
   description: string
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 5)
   result.addString(description)
   result.finishMessage()
 
 type WlRegionDestroyRequest* = object
 
-proc decodeWlRegionDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlRegionDestroyRequest =
+proc decodeWlRegionDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlRegionDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = WlRegionDestroyRequest()
   finishRequest(bytes, pos)
 
 type WlRegionAddRequest* = object
@@ -1852,8 +1908,9 @@ type WlRegionAddRequest* = object
   width*: int32
   height*: int32
 
-proc decodeWlRegionAdd*(bytes: openArray[byte], fds: openArray[cint] = []): WlRegionAddRequest =
+proc decodeWlRegionAdd*(bytes: openArray[byte], fds: openArray[cint] = []): WlRegionAddRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = WlRegionAddRequest()
   result.x = cast[int32](readUint(bytes, pos))
   result.y = cast[int32](readUint(bytes, pos))
   result.width = cast[int32](readUint(bytes, pos))
@@ -1866,8 +1923,9 @@ type WlRegionSubtractRequest* = object
   width*: int32
   height*: int32
 
-proc decodeWlRegionSubtract*(bytes: openArray[byte], fds: openArray[cint] = []): WlRegionSubtractRequest =
+proc decodeWlRegionSubtract*(bytes: openArray[byte], fds: openArray[cint] = []): WlRegionSubtractRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = WlRegionSubtractRequest()
   result.x = cast[int32](readUint(bytes, pos))
   result.y = cast[int32](readUint(bytes, pos))
   result.width = cast[int32](readUint(bytes, pos))
@@ -1876,8 +1934,9 @@ proc decodeWlRegionSubtract*(bytes: openArray[byte], fds: openArray[cint] = []):
 
 type WlSubcompositorDestroyRequest* = object
 
-proc decodeWlSubcompositorDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubcompositorDestroyRequest =
+proc decodeWlSubcompositorDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubcompositorDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = WlSubcompositorDestroyRequest()
   finishRequest(bytes, pos)
 
 type WlSubcompositorGetSubsurfaceRequest* = object
@@ -1885,8 +1944,9 @@ type WlSubcompositorGetSubsurfaceRequest* = object
   surface*: uint32
   parent*: uint32
 
-proc decodeWlSubcompositorGetSubsurface*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubcompositorGetSubsurfaceRequest =
+proc decodeWlSubcompositorGetSubsurface*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubcompositorGetSubsurfaceRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = WlSubcompositorGetSubsurfaceRequest()
   result.id = readObjectId(bytes, pos)
   result.surface = readObjectId(bytes, pos)
   result.parent = readObjectId(bytes, pos)
@@ -1894,16 +1954,18 @@ proc decodeWlSubcompositorGetSubsurface*(bytes: openArray[byte], fds: openArray[
 
 type WlSubsurfaceDestroyRequest* = object
 
-proc decodeWlSubsurfaceDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfaceDestroyRequest =
+proc decodeWlSubsurfaceDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfaceDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = WlSubsurfaceDestroyRequest()
   finishRequest(bytes, pos)
 
 type WlSubsurfaceSetPositionRequest* = object
   x*: int32
   y*: int32
 
-proc decodeWlSubsurfaceSetPosition*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfaceSetPositionRequest =
+proc decodeWlSubsurfaceSetPosition*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfaceSetPositionRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = WlSubsurfaceSetPositionRequest()
   result.x = cast[int32](readUint(bytes, pos))
   result.y = cast[int32](readUint(bytes, pos))
   finishRequest(bytes, pos)
@@ -1911,56 +1973,64 @@ proc decodeWlSubsurfaceSetPosition*(bytes: openArray[byte], fds: openArray[cint]
 type WlSubsurfacePlaceAboveRequest* = object
   sibling*: uint32
 
-proc decodeWlSubsurfacePlaceAbove*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfacePlaceAboveRequest =
+proc decodeWlSubsurfacePlaceAbove*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfacePlaceAboveRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = WlSubsurfacePlaceAboveRequest()
   result.sibling = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
 type WlSubsurfacePlaceBelowRequest* = object
   sibling*: uint32
 
-proc decodeWlSubsurfacePlaceBelow*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfacePlaceBelowRequest =
+proc decodeWlSubsurfacePlaceBelow*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfacePlaceBelowRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 3, 0)
+  result = WlSubsurfacePlaceBelowRequest()
   result.sibling = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
 type WlSubsurfaceSetSyncRequest* = object
 
-proc decodeWlSubsurfaceSetSync*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfaceSetSyncRequest =
+proc decodeWlSubsurfaceSetSync*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfaceSetSyncRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 4, 0)
+  result = WlSubsurfaceSetSyncRequest()
   finishRequest(bytes, pos)
 
 type WlSubsurfaceSetDesyncRequest* = object
 
-proc decodeWlSubsurfaceSetDesync*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfaceSetDesyncRequest =
+proc decodeWlSubsurfaceSetDesync*(bytes: openArray[byte], fds: openArray[cint] = []): WlSubsurfaceSetDesyncRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 5, 0)
+  result = WlSubsurfaceSetDesyncRequest()
   finishRequest(bytes, pos)
 
 type WlFixesDestroyRequest* = object
 
-proc decodeWlFixesDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlFixesDestroyRequest =
+proc decodeWlFixesDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WlFixesDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = WlFixesDestroyRequest()
   finishRequest(bytes, pos)
 
 type WlFixesDestroyRegistryRequest* = object
   registry*: uint32
 
-proc decodeWlFixesDestroyRegistry*(bytes: openArray[byte], fds: openArray[cint] = []): WlFixesDestroyRegistryRequest =
+proc decodeWlFixesDestroyRegistry*(bytes: openArray[byte], fds: openArray[cint] = []): WlFixesDestroyRegistryRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = WlFixesDestroyRegistryRequest()
   result.registry = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
 type XdgWmBaseDestroyRequest* = object
 
-proc decodeXdgWmBaseDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgWmBaseDestroyRequest =
+proc decodeXdgWmBaseDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgWmBaseDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = XdgWmBaseDestroyRequest()
   finishRequest(bytes, pos)
 
 type XdgWmBaseCreatePositionerRequest* = object
   id*: uint32
 
-proc decodeXdgWmBaseCreatePositioner*(bytes: openArray[byte], fds: openArray[cint] = []): XdgWmBaseCreatePositionerRequest =
+proc decodeXdgWmBaseCreatePositioner*(bytes: openArray[byte], fds: openArray[cint] = []): XdgWmBaseCreatePositionerRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = XdgWmBaseCreatePositionerRequest()
   result.id = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
@@ -1968,8 +2038,9 @@ type XdgWmBaseGetXdgSurfaceRequest* = object
   id*: uint32
   surface*: uint32
 
-proc decodeXdgWmBaseGetXdgSurface*(bytes: openArray[byte], fds: openArray[cint] = []): XdgWmBaseGetXdgSurfaceRequest =
+proc decodeXdgWmBaseGetXdgSurface*(bytes: openArray[byte], fds: openArray[cint] = []): XdgWmBaseGetXdgSurfaceRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = XdgWmBaseGetXdgSurfaceRequest()
   result.id = readObjectId(bytes, pos)
   result.surface = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
@@ -1977,31 +2048,34 @@ proc decodeXdgWmBaseGetXdgSurface*(bytes: openArray[byte], fds: openArray[cint] 
 type XdgWmBasePongRequest* = object
   serial*: uint32
 
-proc decodeXdgWmBasePong*(bytes: openArray[byte], fds: openArray[cint] = []): XdgWmBasePongRequest =
+proc decodeXdgWmBasePong*(bytes: openArray[byte], fds: openArray[cint] = []): XdgWmBasePongRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 3, 0)
+  result = XdgWmBasePongRequest()
   result.serial = readUint(bytes, pos)
   finishRequest(bytes, pos)
 
 proc encodeXdgWmBasePing*(
   objectId: uint32,
   serial: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(serial)
   result.finishMessage()
 
 type XdgPositionerDestroyRequest* = object
 
-proc decodeXdgPositionerDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerDestroyRequest =
+proc decodeXdgPositionerDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = XdgPositionerDestroyRequest()
   finishRequest(bytes, pos)
 
 type XdgPositionerSetSizeRequest* = object
   width*: int32
   height*: int32
 
-proc decodeXdgPositionerSetSize*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetSizeRequest =
+proc decodeXdgPositionerSetSize*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetSizeRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = XdgPositionerSetSizeRequest()
   result.width = cast[int32](readUint(bytes, pos))
   result.height = cast[int32](readUint(bytes, pos))
   finishRequest(bytes, pos)
@@ -2012,8 +2086,9 @@ type XdgPositionerSetAnchorRectRequest* = object
   width*: int32
   height*: int32
 
-proc decodeXdgPositionerSetAnchorRect*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetAnchorRectRequest =
+proc decodeXdgPositionerSetAnchorRect*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetAnchorRectRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = XdgPositionerSetAnchorRectRequest()
   result.x = cast[int32](readUint(bytes, pos))
   result.y = cast[int32](readUint(bytes, pos))
   result.width = cast[int32](readUint(bytes, pos))
@@ -2023,24 +2098,27 @@ proc decodeXdgPositionerSetAnchorRect*(bytes: openArray[byte], fds: openArray[ci
 type XdgPositionerSetAnchorRequest* = object
   anchor*: uint32
 
-proc decodeXdgPositionerSetAnchor*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetAnchorRequest =
+proc decodeXdgPositionerSetAnchor*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetAnchorRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 3, 0)
+  result = XdgPositionerSetAnchorRequest()
   result.anchor = readUint(bytes, pos)
   finishRequest(bytes, pos)
 
 type XdgPositionerSetGravityRequest* = object
   gravity*: uint32
 
-proc decodeXdgPositionerSetGravity*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetGravityRequest =
+proc decodeXdgPositionerSetGravity*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetGravityRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 4, 0)
+  result = XdgPositionerSetGravityRequest()
   result.gravity = readUint(bytes, pos)
   finishRequest(bytes, pos)
 
 type XdgPositionerSetConstraintAdjustmentRequest* = object
   constraintAdjustment*: uint32
 
-proc decodeXdgPositionerSetConstraintAdjustment*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetConstraintAdjustmentRequest =
+proc decodeXdgPositionerSetConstraintAdjustment*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetConstraintAdjustmentRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 5, 0)
+  result = XdgPositionerSetConstraintAdjustmentRequest()
   result.constraintAdjustment = readUint(bytes, pos)
   finishRequest(bytes, pos)
 
@@ -2048,24 +2126,27 @@ type XdgPositionerSetOffsetRequest* = object
   x*: int32
   y*: int32
 
-proc decodeXdgPositionerSetOffset*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetOffsetRequest =
+proc decodeXdgPositionerSetOffset*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetOffsetRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 6, 0)
+  result = XdgPositionerSetOffsetRequest()
   result.x = cast[int32](readUint(bytes, pos))
   result.y = cast[int32](readUint(bytes, pos))
   finishRequest(bytes, pos)
 
 type XdgPositionerSetReactiveRequest* = object
 
-proc decodeXdgPositionerSetReactive*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetReactiveRequest =
+proc decodeXdgPositionerSetReactive*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetReactiveRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 7, 0)
+  result = XdgPositionerSetReactiveRequest()
   finishRequest(bytes, pos)
 
 type XdgPositionerSetParentSizeRequest* = object
   parentWidth*: int32
   parentHeight*: int32
 
-proc decodeXdgPositionerSetParentSize*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetParentSizeRequest =
+proc decodeXdgPositionerSetParentSize*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetParentSizeRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 8, 0)
+  result = XdgPositionerSetParentSizeRequest()
   result.parentWidth = cast[int32](readUint(bytes, pos))
   result.parentHeight = cast[int32](readUint(bytes, pos))
   finishRequest(bytes, pos)
@@ -2073,22 +2154,25 @@ proc decodeXdgPositionerSetParentSize*(bytes: openArray[byte], fds: openArray[ci
 type XdgPositionerSetParentConfigureRequest* = object
   serial*: uint32
 
-proc decodeXdgPositionerSetParentConfigure*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetParentConfigureRequest =
+proc decodeXdgPositionerSetParentConfigure*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPositionerSetParentConfigureRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 9, 0)
+  result = XdgPositionerSetParentConfigureRequest()
   result.serial = readUint(bytes, pos)
   finishRequest(bytes, pos)
 
 type XdgSurfaceDestroyRequest* = object
 
-proc decodeXdgSurfaceDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgSurfaceDestroyRequest =
+proc decodeXdgSurfaceDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgSurfaceDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = XdgSurfaceDestroyRequest()
   finishRequest(bytes, pos)
 
 type XdgSurfaceGetToplevelRequest* = object
   id*: uint32
 
-proc decodeXdgSurfaceGetToplevel*(bytes: openArray[byte], fds: openArray[cint] = []): XdgSurfaceGetToplevelRequest =
+proc decodeXdgSurfaceGetToplevel*(bytes: openArray[byte], fds: openArray[cint] = []): XdgSurfaceGetToplevelRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = XdgSurfaceGetToplevelRequest()
   result.id = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
 
@@ -2097,8 +2181,9 @@ type XdgSurfaceGetPopupRequest* = object
   parent*: uint32
   positioner*: uint32
 
-proc decodeXdgSurfaceGetPopup*(bytes: openArray[byte], fds: openArray[cint] = []): XdgSurfaceGetPopupRequest =
+proc decodeXdgSurfaceGetPopup*(bytes: openArray[byte], fds: openArray[cint] = []): XdgSurfaceGetPopupRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = XdgSurfaceGetPopupRequest()
   result.id = readObjectId(bytes, pos)
   result.parent = readObjectId(bytes, pos, true)
   result.positioner = readObjectId(bytes, pos)
@@ -2110,8 +2195,9 @@ type XdgSurfaceSetWindowGeometryRequest* = object
   width*: int32
   height*: int32
 
-proc decodeXdgSurfaceSetWindowGeometry*(bytes: openArray[byte], fds: openArray[cint] = []): XdgSurfaceSetWindowGeometryRequest =
+proc decodeXdgSurfaceSetWindowGeometry*(bytes: openArray[byte], fds: openArray[cint] = []): XdgSurfaceSetWindowGeometryRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 3, 0)
+  result = XdgSurfaceSetWindowGeometryRequest()
   result.x = cast[int32](readUint(bytes, pos))
   result.y = cast[int32](readUint(bytes, pos))
   result.width = cast[int32](readUint(bytes, pos))
@@ -2121,46 +2207,51 @@ proc decodeXdgSurfaceSetWindowGeometry*(bytes: openArray[byte], fds: openArray[c
 type XdgSurfaceAckConfigureRequest* = object
   serial*: uint32
 
-proc decodeXdgSurfaceAckConfigure*(bytes: openArray[byte], fds: openArray[cint] = []): XdgSurfaceAckConfigureRequest =
+proc decodeXdgSurfaceAckConfigure*(bytes: openArray[byte], fds: openArray[cint] = []): XdgSurfaceAckConfigureRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 4, 0)
+  result = XdgSurfaceAckConfigureRequest()
   result.serial = readUint(bytes, pos)
   finishRequest(bytes, pos)
 
 proc encodeXdgSurfaceConfigure*(
   objectId: uint32,
   serial: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(serial)
   result.finishMessage()
 
 type XdgToplevelDestroyRequest* = object
 
-proc decodeXdgToplevelDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelDestroyRequest =
+proc decodeXdgToplevelDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = XdgToplevelDestroyRequest()
   finishRequest(bytes, pos)
 
 type XdgToplevelSetParentRequest* = object
   parent*: uint32
 
-proc decodeXdgToplevelSetParent*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetParentRequest =
+proc decodeXdgToplevelSetParent*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetParentRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = XdgToplevelSetParentRequest()
   result.parent = readObjectId(bytes, pos, true)
   finishRequest(bytes, pos)
 
 type XdgToplevelSetTitleRequest* = object
   title*: string
 
-proc decodeXdgToplevelSetTitle*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetTitleRequest =
+proc decodeXdgToplevelSetTitle*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetTitleRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = XdgToplevelSetTitleRequest()
   result.title = readString(bytes, pos)
   finishRequest(bytes, pos)
 
 type XdgToplevelSetAppIdRequest* = object
   appId*: string
 
-proc decodeXdgToplevelSetAppId*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetAppIdRequest =
+proc decodeXdgToplevelSetAppId*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetAppIdRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 3, 0)
+  result = XdgToplevelSetAppIdRequest()
   result.appId = readString(bytes, pos)
   finishRequest(bytes, pos)
 
@@ -2170,8 +2261,9 @@ type XdgToplevelShowWindowMenuRequest* = object
   x*: int32
   y*: int32
 
-proc decodeXdgToplevelShowWindowMenu*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelShowWindowMenuRequest =
+proc decodeXdgToplevelShowWindowMenu*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelShowWindowMenuRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 4, 0)
+  result = XdgToplevelShowWindowMenuRequest()
   result.seat = readObjectId(bytes, pos)
   result.serial = readUint(bytes, pos)
   result.x = cast[int32](readUint(bytes, pos))
@@ -2182,8 +2274,9 @@ type XdgToplevelMoveRequest* = object
   seat*: uint32
   serial*: uint32
 
-proc decodeXdgToplevelMove*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelMoveRequest =
+proc decodeXdgToplevelMove*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelMoveRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 5, 0)
+  result = XdgToplevelMoveRequest()
   result.seat = readObjectId(bytes, pos)
   result.serial = readUint(bytes, pos)
   finishRequest(bytes, pos)
@@ -2193,8 +2286,9 @@ type XdgToplevelResizeRequest* = object
   serial*: uint32
   edges*: uint32
 
-proc decodeXdgToplevelResize*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelResizeRequest =
+proc decodeXdgToplevelResize*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelResizeRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 6, 0)
+  result = XdgToplevelResizeRequest()
   result.seat = readObjectId(bytes, pos)
   result.serial = readUint(bytes, pos)
   result.edges = readUint(bytes, pos)
@@ -2204,8 +2298,9 @@ type XdgToplevelSetMaxSizeRequest* = object
   width*: int32
   height*: int32
 
-proc decodeXdgToplevelSetMaxSize*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetMaxSizeRequest =
+proc decodeXdgToplevelSetMaxSize*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetMaxSizeRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 7, 0)
+  result = XdgToplevelSetMaxSizeRequest()
   result.width = cast[int32](readUint(bytes, pos))
   result.height = cast[int32](readUint(bytes, pos))
   finishRequest(bytes, pos)
@@ -2214,42 +2309,48 @@ type XdgToplevelSetMinSizeRequest* = object
   width*: int32
   height*: int32
 
-proc decodeXdgToplevelSetMinSize*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetMinSizeRequest =
+proc decodeXdgToplevelSetMinSize*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetMinSizeRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 8, 0)
+  result = XdgToplevelSetMinSizeRequest()
   result.width = cast[int32](readUint(bytes, pos))
   result.height = cast[int32](readUint(bytes, pos))
   finishRequest(bytes, pos)
 
 type XdgToplevelSetMaximizedRequest* = object
 
-proc decodeXdgToplevelSetMaximized*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetMaximizedRequest =
+proc decodeXdgToplevelSetMaximized*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetMaximizedRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 9, 0)
+  result = XdgToplevelSetMaximizedRequest()
   finishRequest(bytes, pos)
 
 type XdgToplevelUnsetMaximizedRequest* = object
 
-proc decodeXdgToplevelUnsetMaximized*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelUnsetMaximizedRequest =
+proc decodeXdgToplevelUnsetMaximized*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelUnsetMaximizedRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 10, 0)
+  result = XdgToplevelUnsetMaximizedRequest()
   finishRequest(bytes, pos)
 
 type XdgToplevelSetFullscreenRequest* = object
   output*: uint32
 
-proc decodeXdgToplevelSetFullscreen*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetFullscreenRequest =
+proc decodeXdgToplevelSetFullscreen*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetFullscreenRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 11, 0)
+  result = XdgToplevelSetFullscreenRequest()
   result.output = readObjectId(bytes, pos, true)
   finishRequest(bytes, pos)
 
 type XdgToplevelUnsetFullscreenRequest* = object
 
-proc decodeXdgToplevelUnsetFullscreen*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelUnsetFullscreenRequest =
+proc decodeXdgToplevelUnsetFullscreen*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelUnsetFullscreenRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 12, 0)
+  result = XdgToplevelUnsetFullscreenRequest()
   finishRequest(bytes, pos)
 
 type XdgToplevelSetMinimizedRequest* = object
 
-proc decodeXdgToplevelSetMinimized*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetMinimizedRequest =
+proc decodeXdgToplevelSetMinimized*(bytes: openArray[byte], fds: openArray[cint] = []): XdgToplevelSetMinimizedRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 13, 0)
+  result = XdgToplevelSetMinimizedRequest()
   finishRequest(bytes, pos)
 
 proc encodeXdgToplevelConfigure*(
@@ -2257,7 +2358,7 @@ proc encodeXdgToplevelConfigure*(
   width: int32,
   height: int32,
   states: openArray[byte]
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(cast[uint32](width))
   result.addUint(cast[uint32](height))
@@ -2266,7 +2367,7 @@ proc encodeXdgToplevelConfigure*(
 
 proc encodeXdgToplevelClose*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.finishMessage()
 
@@ -2274,7 +2375,7 @@ proc encodeXdgToplevelConfigureBounds*(
   objectId: uint32,
   width: int32,
   height: int32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.addUint(cast[uint32](width))
   result.addUint(cast[uint32](height))
@@ -2283,23 +2384,25 @@ proc encodeXdgToplevelConfigureBounds*(
 proc encodeXdgToplevelWmCapabilities*(
   objectId: uint32,
   capabilities: openArray[byte]
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 3)
   result.addArray(capabilities)
   result.finishMessage()
 
 type XdgPopupDestroyRequest* = object
 
-proc decodeXdgPopupDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPopupDestroyRequest =
+proc decodeXdgPopupDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPopupDestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
+  result = XdgPopupDestroyRequest()
   finishRequest(bytes, pos)
 
 type XdgPopupGrabRequest* = object
   seat*: uint32
   serial*: uint32
 
-proc decodeXdgPopupGrab*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPopupGrabRequest =
+proc decodeXdgPopupGrab*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPopupGrabRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 1, 0)
+  result = XdgPopupGrabRequest()
   result.seat = readObjectId(bytes, pos)
   result.serial = readUint(bytes, pos)
   finishRequest(bytes, pos)
@@ -2308,8 +2411,9 @@ type XdgPopupRepositionRequest* = object
   positioner*: uint32
   token*: uint32
 
-proc decodeXdgPopupReposition*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPopupRepositionRequest =
+proc decodeXdgPopupReposition*(bytes: openArray[byte], fds: openArray[cint] = []): XdgPopupRepositionRequest {.lameRaises.} =
   var pos = startRequest(bytes, fds, 2, 0)
+  result = XdgPopupRepositionRequest()
   result.positioner = readObjectId(bytes, pos)
   result.token = readUint(bytes, pos)
   finishRequest(bytes, pos)
@@ -2320,7 +2424,7 @@ proc encodeXdgPopupConfigure*(
   y: int32,
   width: int32,
   height: int32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(cast[uint32](x))
   result.addUint(cast[uint32](y))
@@ -2330,14 +2434,14 @@ proc encodeXdgPopupConfigure*(
 
 proc encodeXdgPopupPopupDone*(
   objectId: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
   result.finishMessage()
 
 proc encodeXdgPopupRepositioned*(
   objectId: uint32,
   token: uint32
-): WireMessage =
+): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.addUint(token)
   result.finishMessage()

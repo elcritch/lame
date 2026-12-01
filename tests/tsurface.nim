@@ -1,13 +1,26 @@
-import std/[endians, options, os, posix, tempfiles, unittest]
+when defined(nimony):
+  include ./fixtures/nimonytest
+  import ./fixtures/nimonyposix as posix
+  include ./fixtures/nimonyfiles
+  include ../src/lame/private/errorpragmas
+else:
+  {.pragma: untypedTemplate.}
+  {.pragma: lameRaises.}
+  import std/unittest
+  import std/posix
+  import std/tempfiles
+
+import std/[endians, options, os]
+
 import lame/[server, shm, transport, wire]
 import fixtures/localclient
 
-template withPendingSurface(peer, server, commits, body: untyped) =
+template withPendingSurface(peer, server, commits, body: untyped) {.untypedTemplate.} =
   block:
     let dir = createTempDir("lame-", "")
     defer:
       removeDir(dir)
-    var commits: seq[SurfaceCommit]
+    var commits: seq[SurfaceCommit] = @[]
     let path = dir / "display"
     let server = newDisplayServer(
       path,
@@ -23,28 +36,28 @@ template withPendingSurface(peer, server, commits, body: untyped) =
     peer.attachFixture(server)
     body
 
-template withSecondBuffer(peer, pixel, file, body: untyped) =
+template withSecondBuffer(peer, pixel, file, body: untyped) {.untypedTemplate.} =
   block:
     let (file, path) = createTempFile("lame-", ".bin")
     defer:
       file.close()
     removeFile(path)
     let value = pixel
-    var le: uint32
+    var le = 0'u32
     littleEndian32(addr le, addr value)
-    doAssert file.writeBuffer(addr le, sizeof(le)) == sizeof(le)
+    assert file.writeBuffer(addr le, sizeof(le)) == sizeof(le)
     file.flushFile()
     peer.request(4, 0, [6'u32, 4], [getFileHandle(file)])
     peer.request(6, 0, [8'u32, 0, 1, 1, 4, ShmArgb8888])
     peer.request(6, 1)
     body
 
-proc deletedId(peer: Transport): uint32 =
+proc deletedId(peer: Transport): uint32 {.lameRaises.} =
   let event = peer.event(1, 1)
   var pos = HeaderSize
   readUint(event, pos)
 
-proc checkProtocolError(peer: Transport, objectId, code: uint32) =
+proc checkProtocolError(peer: Transport, objectId, code: uint32) {.lameRaises.} =
   let event = peer.event(1, 0)
   var pos = HeaderSize
   check readUint(event, pos) == objectId

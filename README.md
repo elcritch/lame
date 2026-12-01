@@ -18,6 +18,17 @@ nim testLocal
 
 Use `nim testAll` to run the suites under ARC, ORC, and atomicArc. To reproduce the pinned macOS dependency versions, run `atlas rep atlas.lock`. The server builds offline from the checked-in protocol bindings. [Protocol sources and regeneration](protocols/README.md)
 
+## Build with Nimony
+
+The library and headless server also build with the [Nimony 0.6.4 toolchain](https://nimony.org/download.html) and its C backend. With Nim 2 and Nimony on `PATH`, run the headless suites and build the server:
+
+```sh
+nim testNimony
+nimony c --path:src --nimcache:build/nimony-cache -o:build/lame-headless examples/headless.nim
+```
+
+The Nimony build has been tested on Apple silicon macOS. `LameError`, `WireError`, `LameOsError`, `LameIoError`, and `ShmError` are available from `import lame` under both compilers. Use Nim 2 for protocol XML regeneration and the Siwin/MetalX display test.
+
 ## Run the headless server
 
 Pass an absolute path inside a private runtime directory. Lame prints the socket path that clients can use as `WAYLAND_DISPLAY`.

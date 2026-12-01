@@ -1,9 +1,23 @@
 ## Read client-owned Wayland shared-memory buffers into a compositor-owned frame.
 ## Pools borrow the supplied file descriptor and retain their own duplicate.
 
-import std/[oserrors, posix]
+when defined(nimony):
+  {.feature: "lenientnils".}
 
-when cpuEndian == bigEndian:
+import std/oserrors
+when defined(nimony):
+  import ./private/posixcompat as systemPosix
+else:
+  import std/posix as systemPosix
+include ./private/errorpragmas
+import ./private/oscompat
+
+when defined(nimony):
+  const swapPixelBytes = defined(bigEndian)
+else:
+  const swapPixelBytes = cpuEndian == bigEndian
+
+when swapPixelBytes:
   import std/endians
 
 const
@@ -16,12 +30,17 @@ const
   MaxShmFrameBytes* = 128 * 1024 * 1024 ## Maximum bytes copied for one frame.
 
 # Nim 2.2's POSIX bindings alias this command to F_DUPFD on some hosts.
-var dupFdCloExec {.importc: "F_DUPFD_CLOEXEC", header: "<fcntl.h>".}: cint
+let dupFdCloExec {.importc: "F_DUPFD_CLOEXEC", header: "<fcntl.h>".}: cint
 
-type
-  ShmError* = object of ValueError
+when defined(nimony):
+  type ShmError* = ref object of WireError
     code*: uint32 ## Wayland wl_shm error code.
 
+else:
+  type ShmError* = object of ValueError
+    code*: uint32 ## Wayland wl_shm error code.
+
+type
   PoolState = object
     fd: cint = -1
     size: int32
@@ -41,7 +60,7 @@ type
 
 proc `=destroy`(pool: PoolState) =
   if pool.fd >= 0:
-    discard posix.close(pool.fd)
+    discard systemPosix.close(pool.fd)
 
 proc `=wasMoved`(pool: var PoolState) =
   pool.fd = -1
@@ -50,26 +69,31 @@ proc `=wasMoved`(pool: var PoolState) =
 proc `=copy`(dest: var PoolState, src: PoolState) {.error.}
 proc `=dup`(src: PoolState): PoolState {.error.}
 
-proc fail(code: uint32, message: string) {.noreturn, noinline.} =
-  let error = newException(ShmError, message)
-  error.code = code
-  raise error
+proc fail(code: uint32, message: string) {.lameRaises, noreturn, noinline.} =
+  when defined(nimony):
+    raise ShmError(msg: message, code: code)
+  else:
+    let error = newException(ShmError, message)
+    error.code = code
+    raise error
 
 template retryInterrupted(call: untyped): untyped =
   block:
     var rc = call
-    while rc < 0 and errno == EINTR:
+    while rc < 0 and lastErrno() == EINTR:
       rc = call
     rc
 
-proc checkBacking(fd: cint, size: int32) =
-  var info: Stat
+proc checkBacking(fd: cint, size: int32) {.lameRaises.} =
+  var info = default(Stat)
   if retryInterrupted(fstat(fd, info)) < 0:
     fail(ShmInvalidFd, "unable to inspect shared memory: " & osErrorMsg(osLastError()))
   if not S_ISREG(info.st_mode) or info.st_size < Off(size):
     fail(ShmInvalidFd, "shared memory needs a regular file covering the pool")
 
-proc readExactly(fd: cint, destination: pointer, count: int, offset: Off) =
+proc readExactly(
+    fd: cint, destination: pointer, count: int, offset: Off
+) {.lameRaises.} =
   let bytes = cast[ptr UncheckedArray[byte]](destination)
   var done = 0
   while done < count:
@@ -84,7 +108,7 @@ proc readExactly(fd: cint, destination: pointer, count: int, offset: Off) =
       fail(ShmInvalidFd, "unexpected end of shared-memory buffer")
     done += n
 
-proc initShmPool*(fd: cint, size: int32): ShmPool =
+proc initShmPool*(fd: cint, size: int32): ShmPool {.lameRaises.} =
   ## Borrows a readable file descriptor and retains a close-on-exec duplicate.
   ## Raises ShmError if the descriptor or declared size is unsuitable.
   if size <= 0:
@@ -92,7 +116,7 @@ proc initShmPool*(fd: cint, size: int32): ShmPool =
   checkBacking(fd, size)
   # Exercise the access method while the request still identifies the pool.
   # A descriptor can pass fstat while disallowing positional reads.
-  var firstByte: byte
+  var firstByte = 0'u8
   readExactly(fd, addr firstByte, 1, 0)
   new(result)
   result.fd = retryInterrupted(fcntl(fd, dupFdCloExec, 0.cint))
@@ -103,7 +127,7 @@ proc initShmPool*(fd: cint, size: int32): ShmPool =
     )
   result.size = size
 
-proc resize*(pool: ShmPool, size: int32) =
+proc resize*(pool: ShmPool, size: int32) {.lameRaises.} =
   ## Extends the pool after the client has grown the file. A failed resize
   ## leaves the previously accepted size in effect.
   if pool == nil or size < pool.size:
@@ -113,7 +137,7 @@ proc resize*(pool: ShmPool, size: int32) =
 
 proc createBuffer*(
     pool: ShmPool, offset, width, height, stride: int32, format: uint32
-): ShmBuffer =
+): ShmBuffer {.lameRaises.} =
   ## Checks the client-specified layout, including final row padding. Retains
   ## the pool so the protocol pool object may be destroyed immediately.
   if pool == nil:
@@ -137,7 +161,7 @@ proc createBuffer*(
     format: format,
   )
 
-proc readFrame*(buffer: ShmBuffer): ShmFrame =
+proc readFrame*(buffer: ShmBuffer): ShmFrame {.lameRaises.} =
   ## Copies the current pixel contents without changing the descriptor's seek
   ## offset. A truncated file raises ShmError. Reuse of the client buffer
   ## leaves frames already returned to the compositor intact.
@@ -156,7 +180,7 @@ proc readFrame*(buffer: ShmBuffer): ShmFrame =
       let offset = Off(buffer.offset) + Off(y) * Off(buffer.stride)
       readExactly(buffer.pool.fd, addr pixels[y * width], rowBytes, offset)
   # Both wl_shm formats store little-endian pixels in shared memory.
-  when cpuEndian == bigEndian:
+  when swapPixelBytes:
     for pixel in pixels.mitems:
       let raw = pixel
       littleEndian32(addr pixel, addr raw)

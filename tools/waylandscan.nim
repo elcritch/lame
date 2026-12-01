@@ -147,13 +147,14 @@ proc decoder(outp: var string, iface: InterfaceInfo, msg: MessageInfo) =
     outp.add("  " & fieldName(arg.name) & "*: " & arg.nimType & "\n")
   outp.add(
     "\nproc decode" & name & "*(bytes: openArray[byte], fds: openArray[cint] = []): " &
-      name & "Request =\n"
+      name & "Request {.lameRaises.} =\n"
   )
   let keyword = if msg.args.len == msg.fdCount: "let" else: "var"
   outp.add(
     "  " & keyword & " pos = startRequest(bytes, fds, " & $msg.opcode & ", " &
       $msg.fdCount & ")\n"
   )
+  outp.add("  result = " & name & "Request()\n")
   var fdIndex = 0
   for arg in msg.args:
     outp.add("  result." & fieldName(arg.name) & " = " & readArg(arg, fdIndex) & "\n")
@@ -202,8 +203,8 @@ proc encoder(outp: var string, iface: InterfaceInfo, msg: MessageInfo) =
   for arg in msg.args:
     outp.add(",\n  " & fieldName(arg.name) & ": " & arg.nimType(input = true))
   outp.add(
-    "\n): WireMessage =\n  result = initWireMessage(" & sender & ", " & $msg.opcode &
-      ")\n"
+    "\n): WireMessage {.lameRaises.} =\n  result = initWireMessage(" & sender & ", " &
+      $msg.opcode & ")\n"
   )
   for arg in msg.args:
     outp.add("  result." & writeArg(arg) & "\n")

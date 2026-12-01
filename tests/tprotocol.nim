@@ -1,26 +1,42 @@
-import std/[options, strutils, unittest]
+when defined(nimony):
+  include ./fixtures/nimonytest
+else:
+  import std/unittest
+  import lame/private/errors
+
+when defined(nimony):
+  const nativeLittleEndian = not defined(bigEndian)
+else:
+  const nativeLittleEndian = cpuEndian == littleEndian
+
+import std/[options, strutils]
+
 import lame/[protocol, wire]
-import ../tools/waylandscan
+when not defined(nimony):
+  import ../tools/waylandscan
 
 # Fixtures spell out the two header words and payload words independently
 # of the codec. String, array and padding bytes appear in transmission order.
 proc words(values: varargs[uint32]): seq[byte] =
+  result = @[]
   for value in values:
     for i in 0 ..< 4:
       let shift =
-        when cpuEndian == littleEndian:
+        when nativeLittleEndian:
           i * 8
         else:
           (3 - i) * 8
       result.add(byte((value shr shift) and 0xff))
 
 proc textBytes(value: string): seq[byte] =
+  result = @[]
   for ch in value:
     result.add(byte(ch))
 
 suite "pinned Wayland protocols":
-  test "regeneration reproduces the checked-in protocol module":
-    check generateProtocol() == readFile(generatedPath)
+  when not defined(nimony):
+    test "regeneration reproduces the checked-in protocol module":
+      check generateProtocol() == readFile(generatedPath)
 
   test "both directions preserve independent opcodes, versions and argument metadata":
     check requestInfo("wl_shm", 0).get.name == "create_pool"
@@ -60,7 +76,7 @@ suite "Wayland server wire bindings":
     let request = decodeWlShmCreatePool(bytes, [31.cint])
     check request.id == 8 and request.fd == 31 and request.size == 4096
     for fds in [newSeq[cint](), @[31.cint, 32], @[-1.cint]]:
-      expect ValueError:
+      expect WireError:
         discard decodeWlShmCreatePool(bytes, fds)
 
   test "encode registry globals and descriptor-bearing keyboard events":
@@ -74,7 +90,8 @@ suite "Wayland server wire bindings":
     check keymap.fds == @[13.cint]
 
   test "distinguish null strings, empty strings and nullable object IDs":
-    check encodeWlDataSourceTarget(2, none(string)).bytes == words(2, 0x000c0000, 0)
+    check encodeWlDataSourceTarget(2, default(Option[string])).bytes ==
+      words(2, 0x000c0000, 0)
     check encodeWlDataSourceTarget(2, some("")).bytes == words(2, 0x00100000, 1, 0)
     check decodeWlDataOfferAccept(words(2, 0x00100000, 77, 0)).mimeType.isNone
     check decodeWlDataOfferAccept(words(2, 0x00140000, 77, 1, 0)).mimeType == some("")
@@ -102,9 +119,9 @@ suite "Wayland server wire bindings":
       words(0, 0x000c0000, 2),
       words(1, 0x000c0000, 0),
     ]:
-      expect ValueError:
+      expect WireError:
         discard decodeWlDisplaySync(invalid)
-    expect ValueError:
+    expect WireError:
       discard decodeWlSurfaceCommit(words(9, 0x000c0006, 0))
 
   test "validate declared string lengths, terminators and Unicode scalar values":
@@ -119,15 +136,15 @@ suite "Wayland server wire bindings":
       words(9, 0x00100002, 4) & textBytes("\xed\xa0\x80\0"),
       words(9, 0x00100002, 4) & textBytes("\xe0\x80\xaf\0"),
     ]:
-      expect ValueError:
+      expect WireError:
         discard decodeXdgToplevelSetTitle(invalid)
-    expect ValueError:
+    expect WireError:
       discard encodeWlDataOfferOffer(9, "\xf4\x90\x80\x80")
-    expect ValueError:
+    expect WireError:
       discard encodeWlDataOfferOffer(9, "a\0b")
 
   test "the longest aligned event is accepted and a larger event is rejected":
     let longest = repeat('x', MaxMessageSize - HeaderSize - 5)
     check encodeWlDataOfferOffer(9, longest).bytes.len == MaxMessageSize
-    expect ValueError:
+    expect WireError:
       discard encodeWlDataOfferOffer(9, longest & "x")

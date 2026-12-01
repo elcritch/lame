@@ -2,7 +2,18 @@
 ## Each connection belongs to one event loop. Bytes and descriptors have
 ## separate FIFO queues because their positions in the stream can differ.
 
-import std/[deques, options, oserrors, posix]
+when defined(nimony):
+  {.feature: "lenientnils".}
+
+import std/[assertions, deques, options, oserrors]
+when defined(nimony):
+  import ./private/posixcompat as systemPosix
+else:
+  import std/posix as systemPosix
+when not defined(nimony):
+  import ./private/errors
+include ./private/errorpragmas
+import ./private/oscompat
 import ./wire
 
 const
@@ -22,9 +33,9 @@ type ControlBuffer =
   array[MaxReceiveFds * sizeof(cint) div sizeof(csize_t) + 8, csize_t]
 
 # Some Nim POSIX platform modules bind F_DUPFD_CLOEXEC to F_DUPFD.
-var dupCloexec {.importc: "F_DUPFD_CLOEXEC", header: "<fcntl.h>".}: cint
+let dupCloexec {.importc: "F_DUPFD_CLOEXEC", header: "<fcntl.h>".}: cint
 when defined(linux):
-  var recvFlags {.importc: "MSG_CMSG_CLOEXEC", header: "<sys/socket.h>".}: cint
+  let recvFlags {.importc: "MSG_CMSG_CLOEXEC", header: "<sys/socket.h>".}: cint
 else:
   const recvFlags = 0.cint
 
@@ -34,7 +45,7 @@ type OwnedFd = object
 
 proc `=destroy`(fd: OwnedFd) =
   if fd.active:
-    discard posix.close(fd.number)
+    discard systemPosix.close(fd.number)
 
 proc `=wasMoved`(fd: var OwnedFd) =
   fd.active = false
@@ -69,23 +80,23 @@ type
 template retryEintr(call: untyped): untyped =
   block:
     var n = call
-    while n == -1 and errno == EINTR:
+    while n == -1 and lastErrno() == EINTR:
       n = call
     n
 
-proc closeOnExec(fd: cint) =
+proc closeOnExec(fd: cint) {.lameRaises.} =
   let flags = retryEintr(fcntl(fd, F_GETFD))
   if flags < 0 or retryEintr(fcntl(fd, F_SETFD, flags or FD_CLOEXEC)) < 0:
-    raiseOSError(osLastError())
+    failOs(osLastError())
 
-proc newTransport*(fd: cint): Transport =
+proc newTransport*(fd: cint): Transport {.lameRaises.} =
   ## Takes ownership of a connected Unix stream socket, including on failure.
   var socket = own(fd)
   closeOnExec(fd)
   var
-    kind: cint
+    kind = 0.cint
     kindLen = SockLen(sizeof(kind))
-    peer: Sockaddr_storage
+    peer = default(Sockaddr_storage)
     peerLen = SockLen(sizeof(peer))
   if retryEintr(
     getsockopt(SocketHandle(fd), SOL_SOCKET, SO_TYPE, addr kind, addr kindLen)
@@ -93,14 +104,12 @@ proc newTransport*(fd: cint): Transport =
       retryEintr(
         getpeername(SocketHandle(fd), cast[ptr SockAddr](addr peer), addr peerLen)
       ) < 0:
-    raiseOSError(osLastError())
+    failOs(osLastError())
   if kind != SOCK_STREAM or cint(peer.ss_family) != AF_UNIX:
-    raise newException(
-      ValueError, "Wayland transport requires a connected Unix stream socket"
-    )
+    failWire("Wayland transport requires a connected Unix stream socket")
   let flags = retryEintr(fcntl(fd, F_GETFL))
   if flags < 0 or retryEintr(fcntl(fd, F_SETFL, flags or O_NONBLOCK)) < 0:
-    raiseOSError(osLastError())
+    failOs(osLastError())
   when defined(macosx):
     var enabled = 1.cint
     if retryEintr(
@@ -112,7 +121,7 @@ proc newTransport*(fd: cint): Transport =
         SockLen(sizeof(enabled)),
       )
     ) < 0:
-      raiseOSError(osLastError())
+      failOs(osLastError())
   Transport(socket: move(socket))
 
 func socketFd*(t: Transport): cint =
@@ -122,7 +131,7 @@ func socketFd*(t: Transport): cint =
 proc close*(t: Transport) =
   ## Closes the socket and all descriptors still queued in either direction.
   if t != nil:
-    reset(t.socket)
+    t.socket = default(OwnedFd)
     t.descriptors.clear()
     t.output.clear()
     t.queuedBytes = 0
@@ -133,14 +142,20 @@ proc close*(t: Transport) =
 
 proc fds*(message: IncomingMessage): seq[cint] =
   ## Borrows descriptor numbers in wire order. A transferred entry is -1.
-  for fd in message.descriptors:
-    result.add(if fd.active: fd.number else: -1)
+  result = @[]
+  for i in 0 ..< message.descriptors.len:
+    result.add(
+      if message.descriptors[i].active:
+        message.descriptors[i].number
+      else:
+        -1
+    )
 
-proc takeFd*(message: IncomingMessage, index: int): cint =
+proc takeFd*(message: IncomingMessage, index: int): cint {.lameRaises.} =
   ## Transfers one descriptor to the caller.
   if index < 0 or index >= message.descriptors.len or
       not message.descriptors[index].active:
-    raise newException(ValueError, "descriptor is unavailable")
+    failWire("descriptor is unavailable")
   result = message.descriptors[index].number
   message.descriptors[index].active = false
 
@@ -148,12 +163,13 @@ proc closeFds*(message: IncomingMessage) =
   ## Closes this message's remaining descriptors. Safe to call repeatedly.
   message.descriptors.setLen(0)
 
-proc collectDescriptors(message: var Tmsghdr): seq[OwnedFd] =
+proc collectDescriptors(message: var Tmsghdr): seq[OwnedFd] {.lameRaises.} =
   # Adopt all complete SCM_RIGHTS entries before reporting truncation or
   # making any fallible fcntl calls.
   let headerBytes = int(CMSG_LEN(0))
   let controlEnd = cast[uint](message.msg_control) + uint(message.msg_controllen)
   var complete = (message.msg_flags and MSG_CTRUNC) == 0
+  result = @[]
   var header = CMSG_FIRSTHDR(addr message)
   while header != nil:
     let remaining = int(controlEnd - cast[uint](header))
@@ -173,31 +189,34 @@ proc collectDescriptors(message: var Tmsghdr): seq[OwnedFd] =
       break
     header = CMSG_NXTHDR(addr message, header)
   if not complete:
-    raise newException(ValueError, "truncated socket control data")
+    failWire("truncated socket control data")
   when not defined(linux):
     for fd in result:
       closeOnExec(fd.number)
 
-proc appendInput(t: Transport, bytes: openArray[byte]) =
+proc appendInput(t: Transport, bytes: openArray[byte]) {.lameRaises.} =
   let pending = t.input.len - t.head
   if bytes.len > MaxQueuedBytes - pending:
-    raise newException(ValueError, "Wayland input queue is full")
+    failWire("Wayland input queue is full")
   if t.head > 0 and (t.head >= pending or t.input.len + bytes.len > MaxQueuedBytes):
     moveMem(addr t.input[0], addr t.input[t.head], pending)
     t.input.setLen(pending)
     t.head = 0
-  t.input.add(bytes)
+  let start = t.input.len
+  t.input.setLen(start + bytes.len)
+  if bytes.len > 0:
+    copyMem(addr t.input[start], addr bytes[0], bytes.len)
 
-proc readAvailable*(t: Transport): bool =
+proc readAvailable*(t: Transport): bool {.lameRaises.} =
   ## Reads a bounded batch without waiting. False means EOF. Dispatch buffered
   ## frames before disconnecting. Socket errors and queue overflow are fatal.
   if t.eof:
     return false
-  var buffer: array[ChunkSize, byte]
+  var buffer = default(array[ChunkSize, byte])
   var receivedBytes = 0
   try:
     for attempt in 0 ..< PumpCalls:
-      var control: ControlBuffer
+      var control = default(ControlBuffer)
       var iov = IOVec(
         iov_base: addr buffer[0],
         iov_len: csize_t(min(buffer.len, PumpBytes - receivedBytes)),
@@ -212,13 +231,13 @@ proc readAvailable*(t: Transport): bool =
           continue
         if error == OSErrorCode(EAGAIN) or error == OSErrorCode(EWOULDBLOCK):
           break
-        raiseOSError(error)
+        failOs(error)
       var delivered = collectDescriptors(message)
       if count == 0 and delivered.len == 0:
         t.eof = true
         return false
       if delivered.len > MaxQueuedFds - t.descriptors.len:
-        raise newException(ValueError, "too many queued Wayland descriptors")
+        failWire("too many queued Wayland descriptors")
       if count > 0:
         t.appendInput(buffer.toOpenArray(0, count - 1))
       for fd in delivered.mitems:
@@ -226,33 +245,33 @@ proc readAvailable*(t: Transport): bool =
       receivedBytes += count
       if receivedBytes == PumpBytes:
         break
-  except CatchableError:
+  except LameError:
     t.close()
     raise
   true
 
-proc peekHeader*(t: Transport): Option[MessageHeader] =
+proc peekHeader*(t: Transport): Option[MessageHeader] {.lameRaises.} =
   ## Inspects the next frame without consuming bytes or descriptors.
   let available = t.input.len - t.head
   if available < HeaderSize:
     if t.eof and (available != 0 or t.descriptors.len != 0):
-      raise newException(ValueError, "trailing Wayland bytes or descriptors at EOF")
-    return none(MessageHeader)
+      failWire("trailing Wayland bytes or descriptors at EOF")
+    return default(Option[MessageHeader])
   wire.peekHeader(t.input.toOpenArray(t.head, t.head + HeaderSize - 1))
 
-proc popMessage*(t: Transport, fdCount: int): Option[IncomingMessage] =
+proc popMessage*(t: Transport, fdCount: int): Option[IncomingMessage] {.lameRaises.} =
   ## Takes the next frame once its bytes and the signature's descriptors have
   ## arrived. Raises ValueError if EOF makes completion impossible.
   if fdCount < 0 or fdCount > MaxQueuedFds:
-    raise newException(ValueError, "invalid Wayland descriptor count")
+    failWire("invalid Wayland descriptor count")
   let header = t.peekHeader()
   if header.isNone:
-    return none(IncomingMessage)
+    return default(Option[IncomingMessage])
   let size = int(header.get.size)
   if t.input.len - t.head < size or t.descriptors.len < fdCount:
     if t.eof:
-      raise newException(ValueError, "incomplete Wayland message at EOF")
-    return none(IncomingMessage)
+      failWire("incomplete Wayland message at EOF")
+    return default(Option[IncomingMessage])
   let message = IncomingMessage(bytes: t.input[t.head ..< t.head + size])
   for i in 0 ..< fdCount:
     message.descriptors.add(t.descriptors.popFirst())
@@ -266,23 +285,26 @@ func wantsWrite*(t: Transport): bool =
   ## True while the socket needs writable interest in the event loop.
   t.output.len != 0
 
-proc enqueue*(t: Transport, bytes: openArray[byte], fds: openArray[cint] = []) =
+proc enqueue*(
+    t: Transport, bytes: openArray[byte], fds: openArray[cint] = []
+) {.lameRaises.} =
   ## Copies stream bytes and duplicates borrowed descriptors. The caller can
   ## release its originals as soon as this returns.
   if t.socketFd < 0:
-    raiseOSError(OSErrorCode(EBADF))
+    failOs(OSErrorCode(EBADF))
   if bytes.len == 0:
     if fds.len != 0:
-      raise newException(ValueError, "descriptor transfer requires a data byte")
+      failWire("descriptor transfer requires a data byte")
     return
   if bytes.len > MaxQueuedBytes - t.queuedBytes or fds.len > MaxSendFds or
       fds.len > MaxQueuedFds - t.queuedFds or t.output.len >= MaxOutgoingChunks:
-    raise newException(ValueError, "Wayland output queue is full")
-  var chunk = OutgoingChunk(bytes: @bytes)
+    failWire("Wayland output queue is full")
+  var chunk = OutgoingChunk(bytes: newSeq[byte](bytes.len))
+  copyMem(addr chunk.bytes[0], addr bytes[0], bytes.len)
   for fd in fds:
     let duplicate = retryEintr(fcntl(fd, dupCloexec, 0.cint))
     if duplicate < 0:
-      raiseOSError(osLastError())
+      failOs(osLastError())
     chunk.descriptors.add(own(duplicate))
   t.output.addLast(move(chunk))
   t.queuedBytes += bytes.len
@@ -294,14 +316,15 @@ proc sendChunk(socket: SocketHandle, chunk: OutgoingChunk, budget: int): int =
     iov_len: csize_t(min(budget, chunk.bytes.len - chunk.offset)),
   )
   var message = Tmsghdr(msg_iov: addr iov, msg_iovlen: 1)
-  var control: ControlBuffer
+  var control = default(ControlBuffer)
   if chunk.descriptors.len != 0:
     let size = csize_t(chunk.descriptors.len * sizeof(cint))
     let space = CMSG_SPACE(size)
-    doAssert space <= csize_t(sizeof(control))
+    assert space <= csize_t(sizeof(control))
     message.msg_control = addr control[0]
     message.msg_controllen = typeof(message.msg_controllen)(space)
     let header = CMSG_FIRSTHDR(addr message)
+    assert header != nil
     header.cmsg_len = typeof(header.cmsg_len)(CMSG_LEN(size))
     header.cmsg_level = SOL_SOCKET
     header.cmsg_type = SCM_RIGHTS
@@ -310,7 +333,7 @@ proc sendChunk(socket: SocketHandle, chunk: OutgoingChunk, budget: int): int =
       data[i] = chunk.descriptors[i].number
   sendmsg(socket, addr message, MSG_NOSIGNAL)
 
-proc flush*(t: Transport) =
+proc flush*(t: Transport) {.lameRaises.} =
   ## Sends a bounded batch. EAGAIN leaves bytes queued for the next writable
   ## notification. A successful short send transfers its descriptors once.
   var sentBytes = 0
@@ -325,10 +348,10 @@ proc flush*(t: Transport) =
       if error == OSErrorCode(EAGAIN) or error == OSErrorCode(EWOULDBLOCK):
         break
       t.close()
-      raiseOSError(error)
+      failOs(error)
     if n == 0:
       t.close()
-      raise newException(IOError, "sendmsg made no progress on a nonempty stream")
+      failIo("sendmsg made no progress on a nonempty stream")
     sentBytes += n
     t.queuedFds -= t.output[0].descriptors.len
     t.output[0].descriptors.setLen(0)

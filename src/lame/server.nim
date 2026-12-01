@@ -1,6 +1,17 @@
 ## A single-threaded Wayland display. Call `step` from the host's event loop.
 
-import std/[monotimes, oserrors, posix, times]
+when defined(nimony):
+  {.feature: "lenientnils".}
+
+import std/[monotimes, oserrors, times]
+when defined(nimony):
+  import ./private/posixcompat as systemPosix
+else:
+  import std/posix as systemPosix
+when not defined(nimony):
+  import ./private/errors
+include ./private/errorpragmas
+import ./private/oscompat
 import ./private/[client, displaysocket]
 import ./transport
 
@@ -20,12 +31,12 @@ proc newDisplayServer*(
     width: Positive = 640,
     height: Positive = 480,
     onCommit: CommitHandler = nil,
-): DisplayServer =
+): DisplayServer {.lameRaises.} =
   ## Listens at an absolute socket path in an existing private runtime directory.
   ## `onCommit` runs inside `step` and observes copied attachments, including
   ## those on roleless surfaces. The callback may retain the frame.
   if int64(width) > high(int32) or int64(height) > high(int32):
-    raise newException(ValueError, "output dimensions exceed the Wayland integer range")
+    failWire("output dimensions exceed the Wayland integer range")
   DisplayServer(
     endpoint: openDisplaySocket(socketPath),
     width: int32(width),
@@ -42,45 +53,45 @@ proc close*(server: DisplayServer) =
   if server == nil:
     return
   server.endpoint.close()
-  for c in server.clients:
-    c.transport.close()
+  for i in 0 ..< server.clients.len:
+    server.clients[i].transport.close()
   server.clients.setLen(0)
   server.onCommit = nil
 
-proc acceptClients(server: DisplayServer) =
+proc acceptClients(server: DisplayServer) {.lameRaises.} =
   for i in 0 ..< 16:
-    let fd = cint(posix.accept(SocketHandle(server.endpoint.fd), nil, nil))
+    let fd = cint(systemPosix.accept(SocketHandle(server.endpoint.fd), nil, nil))
     if fd < 0:
-      if errno == EINTR or errno == ECONNABORTED:
+      if lastErrno() == EINTR or lastErrno() == ECONNABORTED:
         continue
-      if errno == EAGAIN or errno == EWOULDBLOCK:
+      if lastErrno() == EAGAIN or lastErrno() == EWOULDBLOCK:
         break
-      if errno == EMFILE or errno == ENFILE:
+      if lastErrno() == EMFILE or lastErrno() == ENFILE:
         # A readable listener would wake poll continuously until an FD frees up.
         server.retryAcceptAt = getMonoTime() + initDuration(milliseconds = 100)
         break
-      raiseOSError(osLastError())
+      failOs(osLastError())
     if server.clients.len >= 64:
-      discard posix.close(fd)
+      discard systemPosix.close(fd)
     else:
-      var peer: Transport
+      var peer: Transport = nil
       try:
         peer = newTransport(fd)
-      except OSError, ValueError:
+      except LameError:
         # A peer can disconnect between accept and socket setup.
         continue
       inc server.nextClient
       server.clients.add newClient(server.nextClient, peer)
 
-proc step*(server: DisplayServer, timeoutMs: int32 = -1) =
+proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   ## Waits up to `timeoutMs` milliseconds and services ready clients once.
   ## Zero polls immediately. The default waits for activity.
   if server.endpoint.fd < 0:
-    raise newException(ValueError, "display is closed")
+    failWire("display is closed")
   if timeoutMs < -1:
-    raise newException(ValueError, "invalid poll timeout")
+    failWire("invalid poll timeout")
   if server.stepping:
-    raise newException(ValueError, "a display step is already running")
+    failWire("a display step is already running")
   server.stepping = true
   defer:
     server.stepping = false
@@ -88,24 +99,29 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) =
   polls[0] = TPollfd(fd: server.endpoint.fd, events: POLLIN)
   var timeout = timeoutMs
   let retryIn = server.retryAcceptAt - getMonoTime()
-  if retryIn > DurationZero:
+  if retryIn.inNanoseconds > 0:
     polls[0].fd = -1
     let retryMs = int32(retryIn.inMilliseconds + 1)
     if timeout < 0 or retryMs < timeout:
       timeout = retryMs
-  for i, c in server.clients:
+  for i in 0 ..< server.clients.len:
+    let c = server.clients[i]
     var events = if c.closing: 0.cshort else: POLLIN
     if c.transport.wantsWrite:
       events = events or POLLOUT
     if c.bufferedWork and not c.closing:
       timeout = 0
     polls[i + 1] = TPollfd(fd: c.transport.socketFd, events: events)
-  if posix.poll(addr polls[0], Tnfds(polls.len), timeout) < 0:
-    if errno == EINTR:
+  if systemPosix.poll(addr polls[0], Tnfds(polls.len), timeout) < 0:
+    if lastErrno() == EINTR:
       return
-    raiseOSError(osLastError())
+    failOs(osLastError())
   # Remove in reverse so the poll entries keep their original client indices.
-  let onCommit = `=dup`(server.onCommit)
+  # Keep the callback alive if it closes the display during dispatch.
+  when defined(nimony):
+    let onCommit = server.onCommit
+  else:
+    let onCommit = `=dup`(server.onCommit)
   for i in countdown(server.clients.high, 0):
     let c = server.clients[i]
     let events = polls[i + 1].revents

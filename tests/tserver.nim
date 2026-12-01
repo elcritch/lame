@@ -1,5 +1,17 @@
-import std/[os, posix, tables, tempfiles, unittest]
+when defined(nimony):
+  include ./fixtures/nimonytest
+  import ./fixtures/nimonyposix as posix
+  include ./fixtures/nimonyfiles
+else:
+  import std/unittest
+  import std/posix
+  import std/tempfiles
+  import lame/private/errors
+
+import std/[os, tables]
+
 import lame/[server, transport, wire]
+import lame/private/oscompat
 import fixtures/localclient
 
 suite "Wayland display over a Unix socket":
@@ -20,7 +32,7 @@ suite "Wayland display over a Unix socket":
     for peer in [a, b]:
       let globals = peer.discover(display)
       check globals.len == 3
-      peer.bindGlobal(globals["wl_output"], "wl_output", 3)
+      peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", 3)
       peer.exchange(display)
       discard peer.event(3, 0) # geometry
       let mode = peer.event(3, 1)
@@ -46,7 +58,7 @@ suite "Wayland display over a Unix socket":
     defer:
       faulty.close()
     let globals = faulty.discover(display)
-    faulty.bindGlobal(globals["wl_output"], "wl_output", 3, version = 2)
+    faulty.bindGlobal(globalId(globals, "wl_output"), "wl_output", 3, version = 2)
     faulty.exchange(display)
     let err = faulty.event(1, 0)
     var offset = HeaderSize
@@ -67,7 +79,11 @@ suite "Wayland display over a Unix socket":
     let display = newDisplayServer(path)
     defer:
       display.close()
-    expect OSError:
+    var lockPath = path & ".lock"
+    var lockInfo = default(Stat)
+    require lstat(lockPath.cPath, lockInfo) == 0
+    check (uint32(lockInfo.st_mode) and 0o777'u32) == 0o600'u32
+    expect LameOsError:
       discard newDisplayServer(path)
     let peer = connectClient(path)
     defer:
@@ -75,7 +91,7 @@ suite "Wayland display over a Unix socket":
     check "wl_shm" in peer.discover(display)
     display.close()
     writeFile(path, "keep")
-    expect OSError:
+    expect LameOsError:
       discard newDisplayServer(path)
     check readFile(path) == "keep"
     removeFile(path)
@@ -124,7 +140,7 @@ suite "Wayland display over a Unix socket":
     defer:
       removeDir(dir)
     let path = dir / "display"
-    var display: DisplayServer
+    var display: DisplayServer = nil
     display = newDisplayServer(
       path,
       onCommit = proc(commit: SurfaceCommit) =
@@ -140,5 +156,5 @@ suite "Wayland display over a Unix socket":
     peer.flush()
     display.step(0)
     check display.clientCount == 0
-    expect ValueError:
+    expect WireError:
       display.step(0)

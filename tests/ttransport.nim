@@ -1,9 +1,23 @@
-import std/[options, posix, unittest]
+when defined(nimony):
+  include ./fixtures/nimonytest
+  import ./fixtures/nimonyposix as posix
+else:
+  import std/unittest
+  import std/posix
+  import lame/private/errors
+
+import std/[options]
+
 import lame/transport
 
-proc peers(): tuple[sender, receiver: Transport] =
-  var sockets: array[2, cint]
-  doAssert socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0
+when defined(nimony):
+  include ../src/lame/private/errorpragmas
+else:
+  {.pragma: lameRaises.}
+
+proc peers(): tuple[sender, receiver: Transport] {.lameRaises.} =
+  var sockets = [0.cint, 0.cint]
+  assert socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0
   (newTransport(sockets[0]), newTransport(sockets[1]))
 
 proc wireFrame(id: uint32, size = 8): seq[byte] =
@@ -14,11 +28,12 @@ proc wireFrame(id: uint32, size = 8): seq[byte] =
     result[i] = byte((i + int(id)) mod 251)
 
 proc newPipe(): array[2, cint] =
-  doAssert posix.pipe(result) == 0
-  doAssert fcntl(result[0], F_SETFL, fcntl(result[0], F_GETFL) or O_NONBLOCK) == 0
+  result = [0.cint, 0.cint]
+  assert posix.pipe(result) == 0
+  assert fcntl(result[0], F_SETFL, fcntl(result[0], F_GETFL) or O_NONBLOCK) == 0
 
 proc readByte(fd: cint): int =
-  var value: byte
+  var value = 0'u8
   let count = posix.read(fd, addr value, 1)
   if count == 0:
     -1 # EOF
@@ -28,7 +43,7 @@ proc readByte(fd: cint): int =
     -2 # would block, so another writer still owns a descriptor
 
 proc sendByte(fd: cint, value: byte) =
-  doAssert posix.write(fd, addr value, 1) == 1
+  assert posix.write(fd, addr value, 1) == 1
 
 suite "nonblocking Wayland transport":
   test "consumes the socket on both success and constructor failure":
@@ -45,7 +60,7 @@ suite "nonblocking Wayland transport":
     let fds = newPipe()
     defer:
       discard posix.close(fds[0])
-    expect OSError:
+    expect LameOsError:
       discard newTransport(fds[1])
     check readByte(fds[0]) == -1
 
@@ -176,7 +191,7 @@ suite "nonblocking Wayland transport":
       defer:
         discard posix.close(pipe[0])
       if stage == 0:
-        expect OSError:
+        expect LameOsError:
           sender.enqueue(frame, [pipe[1], -1.cint])
         check not sender.wantsWrite
         check posix.close(pipe[1]) == 0
@@ -201,16 +216,16 @@ suite "nonblocking Wayland transport":
     defer:
       sender.close()
       receiver.close()
-    expect ValueError:
+    expect WireError:
       sender.enqueue(newSeq[byte](1024 * 1024 + 1))
-    expect ValueError:
+    expect WireError:
       sender.enqueue([], [0.cint])
     check not sender.wantsWrite
     sender.enqueue(wireFrame(7))
     sender.flush()
     sender.close()
     check not receiver.readAvailable()
-    expect ValueError:
+    expect WireError:
       discard receiver.popMessage(1)
     for size in [3, 10]:
       let (writer, reader) = peers()
@@ -221,7 +236,7 @@ suite "nonblocking Wayland transport":
       writer.flush()
       writer.close()
       check not reader.readAvailable()
-      expect ValueError:
+      expect WireError:
         discard reader.popMessage(0)
 
   test "an input overflow closes both queued and newly received descriptors":
@@ -245,7 +260,7 @@ suite "nonblocking Wayland transport":
     sender.enqueue([0'u8], [second[1]])
     check posix.close(second[1]) == 0
     sender.flush()
-    expect ValueError:
+    expect WireError:
       discard receiver.readAvailable()
     check receiver.socketFd == -1
     check readByte(first[0]) == -1
@@ -267,6 +282,6 @@ suite "nonblocking Wayland transport":
     check fastReader.readAvailable()
     check fastReader.popMessage(0).get.bytes == wireFrame(9)
     slowReader.close()
-    expect OSError:
+    expect LameOsError:
       stalled.flush()
     check stalled.socketFd == -1

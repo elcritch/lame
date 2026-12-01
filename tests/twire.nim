@@ -1,4 +1,15 @@
-import std/[options, unittest]
+when defined(nimony):
+  include ./fixtures/nimonytest
+else:
+  import std/unittest
+
+when defined(nimony):
+  const nativeLittleEndian = not defined(bigEndian)
+else:
+  const nativeLittleEndian = cpuEndian == littleEndian
+
+import std/options
+
 import lame
 
 suite "Wayland message header":
@@ -8,7 +19,7 @@ suite "Wayland message header":
 
   test "recognizes get_registry before its payload arrives":
     const header =
-      when cpuEndian == littleEndian:
+      when nativeLittleEndian:
         [1'u8, 0, 0, 0, 1, 0, 12, 0]
       else:
         [0'u8, 0, 0, 1, 0, 12, 0, 1]
@@ -17,7 +28,7 @@ suite "Wayland message header":
   test "rejects undersized and unaligned messages":
     for size in [0'u32, 4, 9, 65535]:
       let words = [1'u32, size shl 16]
-      var header: array[HeaderSize, byte]
+      var header = default(array[HeaderSize, byte])
       copyMem(addr header[0], addr words[0], header.len)
-      expect ValueError:
+      expect WireError:
         discard peekHeader(header)
