@@ -922,3 +922,48 @@ suite "xdg-shell version 6 and decorations":
       peer.request(11, 1, [3'u32])
       peer.exchange(display)
       peer.expectProtocolError(11, 3)
+
+suite "xdg-dialog v1":
+  test "a toplevel may have only one dialog object":
+    withToplevel(peer, display):
+      peer.bindGlobal(globalId(globals, "xdg_wm_dialog_v1"), "xdg_wm_dialog_v1", 10)
+      peer.request(10, 1, [11'u32, toplevel])
+      peer.request(10, 1, [12'u32, toplevel])
+      peer.exchange(display)
+      peer.expectProtocolError(10, 0)
+
+  test "manager destruction preserves dialogs and role destruction makes a dialog inert":
+    withToplevel(peer, display):
+      const manager = 10'u32
+      const oldDialog = 11'u32
+      const newDialog = 12'u32
+      peer.bindGlobal(
+        globalId(globals, "xdg_wm_dialog_v1"), "xdg_wm_dialog_v1", manager
+      )
+      peer.request(manager, 1, [oldDialog, toplevel])
+      peer.request(manager, 0)
+      peer.request(oldDialog, 1)
+      peer.request(toplevel, 0)
+      peer.exchange(display)
+      var pos = HeaderSize
+      check peer.event(1, 1).readUint(pos) == manager
+      pos = HeaderSize
+      check peer.event(1, 1).readUint(pos) == toplevel
+
+      peer.request(shell, 1, [toplevel])
+      peer.bindGlobal(
+        globalId(globals, "xdg_wm_dialog_v1"), "xdg_wm_dialog_v1", manager
+      )
+      peer.request(manager, 1, [newDialog, toplevel])
+      peer.request(oldDialog, 2)
+      peer.request(oldDialog, 1)
+      peer.request(oldDialog, 0)
+      peer.request(newDialog, 1)
+      peer.request(newDialog, 0)
+      peer.request(toplevel, 0)
+      peer.exchange(display)
+      for id in [oldDialog, newDialog, toplevel]:
+        pos = HeaderSize
+        check peer.event(1, 1).readUint(pos) == id
+      check peer.peekHeader().isNone
+      check display.clientCount == 1

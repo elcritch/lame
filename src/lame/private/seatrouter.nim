@@ -71,6 +71,10 @@ proc finishDrag(seat: Seat, clients: openArray[Client], drop: bool) =
     owner.hideDragIcon(drag.icon)
   seat.drag = nil
 
+func pointerTarget(scene: Scene, seat: Seat): Layer =
+  let hit = scene.hitTest(seat.pointerX, seat.pointerY)
+  if scene.modalTarget(hit) == nil: hit else: nil
+
 proc refreshDrag(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let drag = seat.drag
   if drag == nil:
@@ -79,7 +83,7 @@ proc refreshDrag(scene: Scene, seat: Seat, clients: openArray[Client]) =
       (drag.source != nil and drag.source.transport == nil):
     seat.finishDrag(clients, false)
     return
-  let hit = scene.hitTest(seat.pointerX, seat.pointerY)
+  let hit = scene.pointerTarget(seat)
   let target =
     if hit != nil and
         (drag.source != nil or hit.identity.clientId == drag.origin.identity.clientId):
@@ -98,19 +102,23 @@ proc refreshDrag(scene: Scene, seat: Seat, clients: openArray[Client]) =
 
 proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let previous = seat.pointerFocus
-  if seat.windowGrab.target != nil and not seat.windowGrab.target.visible():
+  if seat.windowGrab.target != nil and (
+    not seat.windowGrab.target.visible() or
+    scene.modalTarget(seat.windowGrab.target) != nil
+  ):
     seat.windowGrab = WindowGrab()
     seat.buttons.setLen(0)
     seat.buttonSerial = 0
-  if previous != nil and not previous.visible() and not seat.discardDragButtons:
+  let previousActive = previous.visible() and scene.modalTarget(previous) == nil
+  if previous != nil and not previousActive and not seat.discardDragButtons:
     seat.buttons.setLen(0)
     seat.buttonSerial = 0
   var target =
     if seat.pointerInside and seat.windowGrab.target == nil and seat.drag == nil:
-      if seat.buttons.len > 0 and previous.visible() and not seat.discardDragButtons:
+      if seat.buttons.len > 0 and previousActive and not seat.discardDragButtons:
         previous
       else:
-        scene.hitTest(seat.pointerX, seat.pointerY)
+        scene.pointerTarget(seat)
     else:
       nil
   if seat.popupGrabs.len > 0 and target != nil and
@@ -135,9 +143,13 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
       seat.selected = scene.topLayer().keyboardLayer()
   var target = if active: seat.selected else: nil
   if active:
+    let modal = scene.modalTarget(target)
+    if modal != nil:
+      target = modal
     for i in countdown(seat.popupGrabs.high, 0):
-      if seat.popupGrabs[i].layer.visible():
-        target = seat.popupGrabs[i].layer
+      let layer = seat.popupGrabs[i].layer
+      if layer.visible() and scene.modalTarget(layer) == nil:
+        target = layer
         break
   let previous = seat.keyboardFocus
   for i in 0 ..< clients.len:
@@ -200,7 +212,8 @@ proc switchWindow(
         return false
       seat.switchingWindow = true
       dismissPopups(clients, seat)
-      let next = scene.nextWindow(seat.selected)
+      let modal = scene.modalTarget(seat.selected)
+      let next = scene.nextWindow(if modal == nil: seat.selected else: modal)
       if next != nil:
         scene.restore(next)
         for i in 0 ..< clients.len:
@@ -234,6 +247,13 @@ proc pointerButton(
     refreshKeyboard(scene, seat, clients)
     return
   if not changingWindow and not seat.discardDragButtons and not target.visible():
+    if event.state == 1 and seat.pointerInside:
+      let hit = scene.hitTest(seat.pointerX, seat.pointerY)
+      if scene.modalTarget(hit) != nil:
+        if scene.manageWindows:
+          scene.raiseWindow(hit)
+        seat.selected = hit.keyboardLayer()
+        refreshKeyboard(scene, seat, clients)
     return
   var index = -1
   for i in 0 ..< seat.buttons.len:
@@ -365,6 +385,8 @@ proc routeInput*(
     clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
 
 proc refreshInput*(scene: Scene, seat: Seat, clients: openArray[Client]) =
+  if seat.popupGrabs.len > 0 and scene.modalTarget(seat.popupGrabs[0].layer) != nil:
+    dismissPopups(clients, seat)
   refreshPointer(scene, seat, clients)
   if seat.drag != nil:
     refreshDrag(scene, seat, clients)

@@ -51,6 +51,8 @@ type
     xdgPopup = "xdg_popup"
     xdgDecorationManager = "zxdg_decoration_manager_v1"
     xdgDecoration = "zxdg_toplevel_decoration_v1"
+    xdgDialogManager = "xdg_wm_dialog_v1"
+    xdgDialog = "xdg_dialog_v1"
     subcompositor = "wl_subcompositor"
     subsurface = "wl_subsurface"
     dmaBufGlobal = "zwp_linux_dmabuf_v1"
@@ -162,7 +164,8 @@ type
       normalBounds: Rect
       wantsMaximized, wantsFullscreen, suspended: bool
       boundsWidth, boundsHeight: int32
-      decorationId: uint32
+      decorationId, dialogId: uint32
+      modal: bool
       transientParent: Resource
       limits, pendingLimits: SizeLimits
       popupParent, popupRoot: Resource
@@ -174,6 +177,8 @@ type
     of xdgDecoration:
       decoratedToplevel: Resource
       sentDecoration: bool
+    of xdgDialog:
+      dialogToplevel: Resource
     of xdgPositioner:
       positioner: XdgPositioner
     of activationToken:
@@ -221,7 +226,7 @@ const
     compositor, shmGlobal, output, xdgWmBase, inputSeat, dataManager, subcompositor,
     dmaBufGlobal, activationGlobal, singlePixelManager, xdgDecorationManager,
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
-    shortcutManager, presentationManager, idleInhibitManager,
+    shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -401,7 +406,7 @@ proc retire(c: Client, id: uint32) {.lameRaises.} =
 
 func advertises(c: Client, kind: Kind): bool =
   case kind
-  of xdgWmBase, xdgDecorationManager:
+  of xdgWmBase, xdgDecorationManager, xdgDialogManager:
     c.experimentalXdgShell
   of activationGlobal:
     c.experimentalXdgShell and c.seat != nil and c.scene.manageWindows
@@ -638,6 +643,7 @@ proc showSurface(
     c.mappedSurfaces.add(core)
     if core.role == toplevelRole:
       let role = c.objects.getOrDefault(core.roleId)
+      c.scene.setModal(core.layer, role.modal)
       if role.transientParent != nil:
         let parent = role.transientParent.shellSurface.coreSurface.layer
         c.scene.setTransient(core.layer, parent)
@@ -1532,6 +1538,8 @@ proc handleXdgToplevel(
         resource.decorationId, DecorationOrphaned,
         "destroy the decoration before its toplevel",
       )
+    if resource.dialogId != 0:
+      c.objects.getOrDefault(resource.dialogId).dialogToplevel = nil
     c.destroyRole(resource)
   of "set_title":
     discard packet.decode(decodeXdgToplevelSetTitle)
@@ -1652,6 +1660,44 @@ proc handleDecoration(
       c.sendToplevelConfigure(role, configureDecoration = true)
   else:
     fail(1, 1, "unknown toplevel decoration request")
+
+proc handleDialogManager(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeXdgWmDialogV1Destroy)
+    c.retire(resource.id)
+  else:
+    let req = packet.decode(decodeXdgWmDialogV1GetXdgDialog)
+    let toplevel = c.nullable(req.toplevel, xdgToplevel)
+    if toplevel.dialogId != 0:
+      fail(resource.id, 0, "toplevel already has an xdg_dialog_v1")
+    let dialog = c.register(req.id, xdgDialog, resource.version)
+    dialog.dialogToplevel = toplevel
+    toplevel.dialogId = dialog.id
+
+proc setModal(c: Client, role: Resource, modal: bool) =
+  if role != nil:
+    role.modal = modal
+    c.scene.setModal(role.shellSurface.coreSurface.layer, modal)
+
+proc handleDialog(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let toplevel = resource.dialogToplevel
+  case name
+  of "destroy":
+    discard packet.decode(decodeXdgDialogV1Destroy)
+    if toplevel != nil:
+      c.setModal(toplevel, false)
+      toplevel.dialogId = 0
+    c.retire(resource.id)
+  of "set_modal":
+    discard packet.decode(decodeXdgDialogV1SetModal)
+    c.setModal(toplevel, true)
+  else:
+    discard packet.decode(decodeXdgDialogV1UnsetModal)
+    c.setModal(toplevel, false)
 
 func owns*(c: Client, target: Layer): bool =
   target != nil and target.identity != nil and target.identity.alive and
@@ -3241,6 +3287,10 @@ proc dispatch(
     c.handleDecorationManager(resource, name, packet)
   of xdgDecoration:
     c.handleDecoration(resource, name, packet)
+  of xdgDialogManager:
+    c.handleDialogManager(resource, name, packet)
+  of xdgDialog:
+    c.handleDialog(resource, name, packet)
   of inputSeat:
     c.handleSeat(resource, name, packet)
   of inputPointer:

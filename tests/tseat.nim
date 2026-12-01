@@ -70,6 +70,8 @@ proc mapWindow(
     bindActivation = false,
     bindShortcutInhibit = false,
     xdgVersion = 1'u32,
+    bindKeyboard = false,
+    bindDialogManager = false,
     bindPrimarySelection = false,
     bindIdleInhibit = false,
 ) {.lameRaises.} =
@@ -137,8 +139,13 @@ proc mapWindow(
   if outputId != 0:
     peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", outputId, version = 2)
     peer.exchange(display)
-  if clipboardVersion != 0:
+  if clipboardVersion != 0 or bindKeyboard or bindDialogManager:
     peer.request(seatId, 1, [keyboardId])
+  if bindDialogManager:
+    peer.bindGlobal(
+      globalId(globals, "xdg_wm_dialog_v1"), "xdg_wm_dialog_v1", managerId
+    )
+  if clipboardVersion != 0:
     peer.bindGlobal(
       globalId(globals, "wl_data_device_manager"),
       "wl_data_device_manager",
@@ -146,11 +153,13 @@ proc mapWindow(
       version = clipboardVersion,
     )
     peer.request(managerId, 1, [dataDeviceId, seatId])
+  if clipboardVersion != 0 or bindKeyboard or bindDialogManager:
     peer.exchange(display)
   if bindPrimarySelection:
     const iface = "zwp_primary_selection_device_manager_v1"
     peer.bindGlobal(globalId(globals, iface), iface, primaryManagerId)
     peer.request(primaryManagerId, 1, [primaryDeviceId, seatId])
+  if clipboardVersion != 0 or bindKeyboard or bindDialogManager:
     peer.exchange(display)
   if bindIdleInhibit:
     const iface = "zwp_idle_inhibit_manager_v1"
@@ -423,6 +432,40 @@ proc pixel(display: DisplayServer, x, y: int): uint32 {.lameRaises.} =
   let frame = display.compose()
   frame.pixels[y * frame.width + x]
 
+proc seatEvents(
+    peer: Transport
+): tuple[
+  pointerEnter, pointerLeave, keyboardEnter, keyboardLeave: uint32, buttons, keys: int
+] {.lameRaises.} =
+  result = (0'u32, 0'u32, 0'u32, 0'u32, 0, 0)
+  while peer.peekHeader().isSome:
+    let header = peer.peekHeader().get()
+    let event = peer.event(header.objectId, header.opcode)
+    var pos = HeaderSize + 4
+    case header.objectId
+    of pointerId:
+      case header.opcode
+      of 0:
+        result.pointerEnter = event.readUint(pos)
+      of 1:
+        result.pointerLeave = event.readUint(pos)
+      of 3:
+        inc result.buttons
+      else:
+        discard
+    of keyboardId:
+      case header.opcode
+      of 1:
+        result.keyboardEnter = event.readUint(pos)
+      of 2:
+        result.keyboardLeave = event.readUint(pos)
+      of 3:
+        inc result.keys
+      else:
+        discard
+    else:
+      discard
+
 suite "nested window management":
   test "maximize, enter and exit fullscreen, then restore the window bounds":
     withSeatOutput(display, path, 240, 180, true):
@@ -508,6 +551,103 @@ suite "nested window management":
       discard upper.expectConfigure(0, 0, [])
       discard upper.expectConfigure(0, 0, [4'u32])
       check display.pixel(48, 32) == blue
+
+  test "a modal dialog blocks its parent but leaves other windows interactive":
+    withSeatOutput(display, path, 240, 180, true):
+      let caps = SeatPointer or SeatKeyboard
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
+      let parent = connectClient(path)
+      defer:
+        parent.close()
+      let other = connectClient(path)
+      defer:
+        other.close()
+      parent.mapWindow(display, 100, caps, 90, bindDialogManager = true)
+      other.mapWindow(display, 95, caps, 55, bindKeyboard = true)
+      display.installKeymap()
+      parent.receive(display)
+      parent.readKeymap()
+      other.receive(display)
+      other.readKeymap()
+      display.sendInput(point(pointerEnter, 10, 10))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      parent.receive(display)
+      let initial = parent.seatEvents()
+      check initial.pointerEnter == core
+      check initial.keyboardEnter == core
+
+      const dialogCore = 16'u32
+      const dialogShell = 17'u32
+      const dialogToplevel = 18'u32
+      const dialog = 19'u32
+      const dialogBuffer = 20'u32
+      parent.request(compositor, 0, [dialogCore])
+      parent.request(wmBase, 2, [dialogShell, dialogCore])
+      parent.request(dialogShell, 1, [dialogToplevel])
+      parent.request(dialogToplevel, 1, [toplevel])
+      parent.request(managerId, 1, [dialog, dialogToplevel])
+      parent.request(dialog, 1) # set_modal before mapping
+      parent.request(dialogCore, 6)
+      parent.exchange(display)
+      discard parent.event(dialogToplevel, 0)
+      var pos = HeaderSize
+      parent.request(dialogShell, 4, [parent.event(dialogShell, 0).readUint(pos)])
+      parent.request(pool, 0, [dialogBuffer, 0, 30, 20, 120, ShmArgb8888])
+      parent.request(dialogCore, 1, [dialogBuffer, 0, 0])
+      parent.request(dialogCore, 6)
+      parent.exchange(display)
+      discard parent.event(dialogBuffer, 0)
+      let modalMapped = parent.seatEvents()
+      check modalMapped.pointerLeave == core
+      check modalMapped.keyboardLeave == core
+      check modalMapped.keyboardEnter == dialogCore
+      display.click(1)
+      display.click(0)
+      display.sendInput(InputEvent(kind: keyboardKey, code: 30, state: 1))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 30, state: 0))
+      parent.receive(display)
+      let modalInput = parent.seatEvents()
+      check modalInput.buttons == 0
+      check modalInput.keys == 2
+
+      display.sendInput(point(pointerMotion, 120, 45))
+      display.click(1)
+      display.click(0)
+      display.sendInput(InputEvent(kind: keyboardKey, code: 30, state: 1))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 30, state: 0))
+      other.receive(display)
+      let unrelatedInput = other.seatEvents()
+      check unrelatedInput.pointerEnter == core
+      check unrelatedInput.keyboardEnter == core
+      check unrelatedInput.buttons == 2
+      check unrelatedInput.keys == 2
+      parent.receive(display)
+      check parent.seatEvents().keyboardLeave == dialogCore
+
+      display.sendInput(point(pointerMotion, 10, 10))
+      display.click(1)
+      display.click(0)
+      parent.receive(display)
+      let parentClick = parent.seatEvents()
+      check parentClick.pointerEnter == 0
+      check parentClick.buttons == 0
+      check parentClick.keyboardEnter == dialogCore
+
+      parent.request(dialog, 2) # unset_modal
+      parent.exchange(display)
+      let nonmodal = parent.seatEvents()
+      check nonmodal.pointerEnter == core
+      check nonmodal.keyboardEnter == core
+      parent.request(dialog, 1)
+      parent.exchange(display)
+      let modalAgain = parent.seatEvents()
+      check modalAgain.pointerLeave == core
+      check modalAgain.keyboardEnter == dialogCore
+      parent.request(dialog, 0)
+      parent.exchange(display)
+      let dialogDestroyed = parent.seatEvents()
+      check dialogDestroyed.pointerEnter == core
+      check dialogDestroyed.keyboardEnter == core
 
   test "nested popup grabs follow submenu focus and dismiss when clicking another client":
     withSeatOutput(display, path, 240, 180, true):

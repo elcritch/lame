@@ -45,6 +45,7 @@ type
     windowMode*: WindowMode
     minimized*: bool
     shortcutsInhibited*: bool
+    modal: bool
     inputRegion*: InputRegion
     idleInhibition*: IdleInhibition
     mapped*: bool
@@ -59,7 +60,7 @@ type
     presentationClock*: uint32
     renderer*: Renderer
     pendingDmaBufPlanes*: int
-    nextWindow: int
+    nextWindow, modalSurfaces: int
     bytes: int
     layers, dragLayers: seq[Layer]
 
@@ -334,13 +335,31 @@ proc positionWindow*(scene: Scene, root: Layer, x, y: int64) =
   if left != root.bounds.x or top != root.bounds.y:
     scene.moveWindow(root, left, top)
 
+proc setModal*(scene: Scene, layer: Layer, modal: bool) =
+  if layer != nil and layer.mapped and layer.modal != modal:
+    layer.modal = modal
+    scene.modalSurfaces += (if modal: 1 else: -1)
+
+func modalTarget*(scene: Scene, layer: Layer): Layer =
+  let root = layer.rootLayer()
+  if root != nil and scene.modalSurfaces != 0:
+    for i in countdown(scene.layers.high, 0):
+      let dialog = scene.layers[i]
+      if dialog.modal and dialog.visible():
+        var parent = dialog.transientFor
+        while parent != nil:
+          if parent == root:
+            return dialog
+          parent = parent.transientFor
+  nil
+
 func nextWindow*(scene: Scene, current: Layer): Layer =
   let root = current.rootLayer()
   var first: Layer = nil
   var found = root == nil
   for i in countdown(scene.layers.high, 0):
     let layer = scene.layers[i]
-    if layer == layer.rootLayer():
+    if layer == layer.rootLayer() and scene.modalTarget(layer) == nil:
       if first == nil:
         first = layer
       if found:
@@ -369,6 +388,7 @@ proc removeLayer(layers: var seq[Layer], layer: Layer) =
 
 proc hide*(scene: Scene, layer: Layer) =
   if layer != nil and layer.mapped:
+    scene.setModal(layer, false)
     if layer.dragIcon:
       scene.dragLayers.removeLayer(layer)
     else:
