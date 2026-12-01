@@ -16,8 +16,16 @@ type
   ReadImage* = proc(
     context, image: pointer, pixels: ptr uint32, width, height: int32
   ): cint {.nimcall, raises: [].}
+  TextureRegion* = object
+    ## A normalized rectangle in the transformed texture. Zero width selects
+    ## ordinary buffer-scale sampling.
+    x*, y*, width*, height*: float64
+
   DrawImage* = proc(
-    context, image: pointer, x, y: int64, width, height, scale, transform: int32
+    context, image: pointer,
+    x, y: int64,
+    width, height, scale, transform: int32,
+    source: TextureRegion,
   ) {.nimcall, raises: [].}
 
   DmaBufPlane* = object
@@ -103,8 +111,11 @@ proc drawImage*(
     image: RenderImage,
     x, y: int64,
     width, height, scale, transform: int32,
+    source: TextureRegion,
 ) =
-  renderer.draw(renderer.context, image.image, x, y, width, height, scale, transform)
+  renderer.draw(
+    renderer.context, image.image, x, y, width, height, scale, transform, source
+  )
 
 proc readFrame*(renderer: Renderer, image: RenderImage): ShmFrame {.lameRaises.} =
   let (width, height) = image.dimensions()

@@ -103,13 +103,17 @@ int main(int argc, char **argv) {
     lame_renderer_draw(renderer, image, 2, 1, 2, 4, 1, 1);
     lame_renderer_draw(renderer, image, -1, 0, 2, 1, 2, 0);
     lame_renderer_draw(renderer, overlay, 3, 1, 1, 1, 1, 0);
+    lame_renderer_draw_viewport(renderer, image, -1, 10, 4, 4, 1, 0.125, 0.0625, 0.75, 0.375);
     if (lame_gpu_target_end(second, 20, 20) < 0) {
       perror("finish target");
     } else {
       failed = sample(0, 0, 0xff00ff00) |
                sample(2, 1, 0xff0000ff) | sample(3, 1, 0xff7f8000) |
                sample(2, 4, 0xffffffff) | sample(3, 4, 0xff00ff00) |
-               sample(4, 4, 0xff000000) | sample(20, 20, 0xff202020);
+               sample(4, 4, 0xff000000) | sample(20, 20, 0xff202020) |
+               sample(0, 10, 0xff0000ff) | sample(1, 10, 0xffff0000) |
+               sample(0, 12, 0xffffffff) | sample(2, 13, 0xff00ff00) |
+               sample(3, 13, 0xff000000) | sample(0, 14, 0xff000000);
     }
   }
 

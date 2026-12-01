@@ -953,6 +953,51 @@ const interfaces* = [
         ArgumentInfo(name: "description", kind: akString),
       ]),
     ]),
+  InterfaceInfo(name: "wp_viewporter", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_viewport", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "wp_viewport"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "wp_viewport", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_source", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akFixed),
+        ArgumentInfo(name: "y", kind: akFixed),
+        ArgumentInfo(name: "width", kind: akFixed),
+        ArgumentInfo(name: "height", kind: akFixed),
+      ]),
+      MessageInfo(name: "set_destination", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "wp_fractional_scale_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_fractional_scale", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "wp_fractional_scale_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "wp_fractional_scale_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "preferred_scale", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "scale", kind: akUint),
+      ]),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -999,6 +1044,10 @@ func interfaceIndex(name: string): int =
   of "zwp_primary_selection_source_v1": 39
   of "zxdg_output_manager_v1": 40
   of "zxdg_output_v1": 41
+  of "wp_viewporter": 42
+  of "wp_viewport": 43
+  of "wp_fractional_scale_manager_v1": 44
+  of "wp_fractional_scale_v1": 45
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -3219,4 +3268,88 @@ proc encodeZxdgOutputV1Description*(
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 4)
   result.addString(description)
+  result.finishMessage()
+
+type WpViewporterDestroyRequest* = object
+
+proc decodeWpViewporterDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WpViewporterDestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = WpViewporterDestroyRequest()
+  finishRequest(bytes, pos)
+
+type WpViewporterGetViewportRequest* = object
+  id*: uint32
+  surface*: uint32
+
+proc decodeWpViewporterGetViewport*(bytes: openArray[byte], fds: openArray[cint] = []): WpViewporterGetViewportRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = WpViewporterGetViewportRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type WpViewportDestroyRequest* = object
+
+proc decodeWpViewportDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WpViewportDestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = WpViewportDestroyRequest()
+  finishRequest(bytes, pos)
+
+type WpViewportSetSourceRequest* = object
+  x*: WireFixed
+  y*: WireFixed
+  width*: WireFixed
+  height*: WireFixed
+
+proc decodeWpViewportSetSource*(bytes: openArray[byte], fds: openArray[cint] = []): WpViewportSetSourceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = WpViewportSetSourceRequest()
+  result.x = WireFixed(cast[int32](readUint(bytes, pos)))
+  result.y = WireFixed(cast[int32](readUint(bytes, pos)))
+  result.width = WireFixed(cast[int32](readUint(bytes, pos)))
+  result.height = WireFixed(cast[int32](readUint(bytes, pos)))
+  finishRequest(bytes, pos)
+
+type WpViewportSetDestinationRequest* = object
+  width*: int32
+  height*: int32
+
+proc decodeWpViewportSetDestination*(bytes: openArray[byte], fds: openArray[cint] = []): WpViewportSetDestinationRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = WpViewportSetDestinationRequest()
+  result.width = cast[int32](readUint(bytes, pos))
+  result.height = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type WpFractionalScaleManagerV1DestroyRequest* = object
+
+proc decodeWpFractionalScaleManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): WpFractionalScaleManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = WpFractionalScaleManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type WpFractionalScaleManagerV1GetFractionalScaleRequest* = object
+  id*: uint32
+  surface*: uint32
+
+proc decodeWpFractionalScaleManagerV1GetFractionalScale*(bytes: openArray[byte], fds: openArray[cint] = []): WpFractionalScaleManagerV1GetFractionalScaleRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = WpFractionalScaleManagerV1GetFractionalScaleRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type WpFractionalScaleV1DestroyRequest* = object
+
+proc decodeWpFractionalScaleV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): WpFractionalScaleV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = WpFractionalScaleV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeWpFractionalScaleV1PreferredScale*(
+  objectId: uint32,
+  scale: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(scale)
   result.finishMessage()

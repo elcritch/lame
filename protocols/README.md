@@ -12,6 +12,8 @@ Lame builds its server bindings from these unmodified protocol descriptions. Eac
 | `xdg-decoration-unstable-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml) | `73101094eedd2295ac48972a2562d6f99881fee68f3d4d403675837434ab7c70` |
 | `primary-selection-unstable-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/unstable/primary-selection/primary-selection-unstable-v1.xml) | `d568482ba84df6e531698b1f531810860995ca24d69495427fe43aee6017f52c` |
 | `xdg-output-unstable-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/unstable/xdg-output/xdg-output-unstable-v1.xml) | `363d547c3eefe8959160cac903ff90b311d4b183005557d73640d9df2cfd7f79` |
+| `viewporter.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/stable/viewporter/viewporter.xml) | `dcb12279a03746301fe490aaed4b38a403485a925abfce2ccfceb644e104fe71` |
+| `fractional-scale-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/staging/fractional-scale/fractional-scale-v1.xml) | `5941de5d28f427ecdadddc8623a6f6af0a30b0ab4726847236ba7a7652b81316` |
 
 Run `nim r --outdir:build tools/waylandscan.nim` from the repository root to regenerate the checked-in Nim source. Add `--check` after the scanner filename to compare it with a fresh generation. The scanner uses the Nim standard library and runs offline.
 

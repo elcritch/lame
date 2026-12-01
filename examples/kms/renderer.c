@@ -668,9 +668,12 @@ static void transform_uv(int32_t transform, double x, double y, double *u, doubl
   }
 }
 
-void lame_renderer_draw(struct lame_renderer *renderer, const struct lame_image *image,
+static void draw_region(struct lame_renderer *renderer, const struct lame_image *image,
                         int64_t x, int64_t y, int32_t width, int32_t height,
-                        int32_t scale, int32_t transform) {
+                        int32_t transform, double adjust,
+                        double source_x, double source_y, double source_width, double source_height) {
+  if (width <= 0 || height <= 0)
+    return;
   int64_t right = x + width, bottom = y + height;
   if (right <= 0 || bottom <= 0 || x >= renderer->width || y >= renderer->height)
     return;
@@ -682,10 +685,10 @@ void lame_renderer_draw(struct lame_renderer *renderer, const struct lame_image 
   GLfloat vertices[4][4];
   for (int i = 0; i < 4; i++) {
     double sx = corners[i][0], sy = corners[i][1];
-    // Match the CPU renderer's first source pixel in each scale-by-scale block.
-    double adjust = 0.5 / scale - 0.5;
     double u, v;
-    transform_uv(transform, (sx - x + adjust) / width, (sy - y + adjust) / height, &u, &v);
+    double source_s = source_x + (sx - x + adjust) * source_width / width;
+    double source_t = source_y + (sy - y + adjust) * source_height / height;
+    transform_uv(transform, source_s, source_t, &u, &v);
     vertices[i][0] = sx * 2 / renderer->width - 1;
     vertices[i][1] = sy * 2 / renderer->height - 1;
     vertices[i][2] = u;
@@ -696,6 +699,22 @@ void lame_renderer_draw(struct lame_renderer *renderer, const struct lame_image 
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(vertices[0]), &vertices[0][0]);
   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(vertices[0]), &vertices[0][2]);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+void lame_renderer_draw(struct lame_renderer *renderer, const struct lame_image *image,
+                        int64_t x, int64_t y, int32_t width, int32_t height,
+                        int32_t scale, int32_t transform) {
+  // Match the CPU renderer's first source pixel in each scale-by-scale block.
+  double adjust = 0.5 / scale - 0.5;
+  draw_region(renderer, image, x, y, width, height, transform, adjust, 0, 0, 1, 1);
+}
+
+void lame_renderer_draw_viewport(struct lame_renderer *renderer, const struct lame_image *image,
+                                int64_t x, int64_t y, int32_t width, int32_t height,
+                                int32_t transform, double source_x, double source_y,
+                                double source_width, double source_height) {
+  draw_region(renderer, image, x, y, width, height, transform, 0,
+              source_x, source_y, source_width, source_height);
 }
 
 int lame_gpu_target_end(struct lame_gpu_target *target, int cursor_x, int cursor_y) {

@@ -65,6 +65,10 @@ type
     primaryOffer = "zwp_primary_selection_offer_v1"
     xdgOutputManager = "zxdg_output_manager_v1"
     xdgOutput = "zxdg_output_v1"
+    viewporter = "wp_viewporter"
+    viewport = "wp_viewport"
+    fractionalScaleManager = "wp_fractional_scale_manager_v1"
+    fractionalScale = "wp_fractional_scale_v1"
 
   SurfaceRole = enum
     noRole
@@ -82,6 +86,7 @@ type
     buffer: Resource
     inputRegion: InputRegion
     x, y, scale, transform: int32
+    viewportState: BufferViewport
     dx, dy: int64
     frames: seq[uint32]
 
@@ -125,6 +130,8 @@ type
       pendingInputRegion, activeInputRegion: InputRegion
       inputRegionChanged: bool
       pendingScale, pendingTransform: int32
+      viewportId, fractionalScaleId: uint32
+      pendingViewport: BufferViewport
       subsurfaceId, parentId: uint32
       synchronized, cachedCommit: bool
       cachedState: SurfaceState
@@ -132,6 +139,8 @@ type
       childX, childY, pendingChildX, pendingChildY: int32
     of subsurface:
       subsurfaceCore: Resource
+    of viewport, fractionalScale:
+      extensionCore: Resource
     of xdgWmBase:
       shellSurfaces: int
     of xdgSurface:
@@ -195,7 +204,7 @@ const
   globals = [
     compositor, shmGlobal, output, xdgWmBase, inputSeat, dataManager, subcompositor,
     dmaBufGlobal, activationGlobal, singlePixelManager, xdgDecorationManager,
-    primaryManager, xdgOutputManager,
+    primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -211,6 +220,14 @@ const
   WlInvalidTransform = 1'u32
   WlInvalidSize = 2'u32
   WlDefunctRole = 4'u32
+  ViewportExists = 0'u32
+  ViewportBadValue = 0'u32
+  ViewportBadSize = 1'u32
+  ViewportOutOfBuffer = 2'u32
+  ViewportNoSurface = 3'u32
+  FractionalScaleExists = 0'u32
+  OutputScale = 1'i32
+  FractionalScaleUnit = 120'u32
   DataDeviceRole = 0'u32
   DataDeviceUsedSource = 1'u32
   DataSourceInvalidMask = 0'u32
@@ -465,7 +482,7 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
     c.outputs.add(bound)
     c.send encodeWlOutputGeometry(id, 0, 0, 0, 0, 0, "Lame", "Virtual output", 0)
     if bound.version >= 2:
-      c.send encodeWlOutputScale(id, 1)
+      c.send encodeWlOutputScale(id, OutputScale)
     c.sendOutputMode(bound)
     for i in 0 ..< c.mappedSurfaces.len:
       let core = c.mappedSurfaces[i]
@@ -627,7 +644,7 @@ proc releaseBuffer(c: Client, attached: Resource) {.lameRaises.} =
   if attached != nil and c.objects.getOrDefault(attached.id) == attached:
     c.send encodeWlBufferRelease(attached.id)
 
-proc validateScale(c: Client, core: Resource) {.lameRaises.} =
+proc validateSurfaceSize(core: Resource) {.lameRaises.} =
   let attached = if core.attaching: core.pendingBuffer else: core.cachedState.buffer
   let (width, height) =
     if attached != nil:
@@ -645,6 +662,25 @@ proc validateScale(c: Client, core: Resource) {.lameRaises.} =
   if width mod scale != 0 or height mod scale != 0:
     fail(core.id, WlInvalidSize, "buffer dimensions must be multiples of the scale")
 
+  let viewport = core.pendingViewport
+  let source = viewport.source
+  if source.width > 0:
+    if width > 0:
+      let (transformedWidth, transformedHeight) =
+        transformedDimensions(width, height, core.pendingTransform)
+      if source.x + source.width > int64(transformedWidth div scale) * FixedUnit or
+          source.y + source.height > int64(transformedHeight div scale) * FixedUnit:
+        fail(
+          core.viewportId, ViewportOutOfBuffer,
+          "viewport source extends beyond the buffer",
+        )
+    if viewport.width == 0 and
+        (source.width mod FixedUnit != 0 or source.height mod FixedUnit != 0):
+      fail(
+        core.viewportId, ViewportBadSize,
+        "viewport source size must be an integer without a destination",
+      )
+
 proc takePending(core: Resource): SurfaceState =
   result = SurfaceState(
     attaching: core.attaching,
@@ -655,6 +691,7 @@ proc takePending(core: Resource): SurfaceState =
     dy: core.y,
     scale: core.pendingScale,
     transform: core.pendingTransform,
+    viewportState: core.pendingViewport,
     inputRegionChanged: core.inputRegionChanged,
     inputRegion: core.pendingInputRegion,
     frames: move(core.pendingFrames),
@@ -685,6 +722,7 @@ proc cacheSurface(c: Client, core: Resource) {.lameRaises.} =
     core.cachedState.inputRegion = pending.inputRegion
   core.cachedState.scale = pending.scale
   core.cachedState.transform = pending.transform
+  core.cachedState.viewportState = pending.viewportState
   for i in 0 ..< pending.frames.len:
     core.cachedState.frames.add(pending.frames[i])
   core.cachedCommit = true
@@ -742,11 +780,14 @@ proc applySurfaceState(
     c.scene.remove(core.layer)
     core.content = Rect()
   if core.layer != nil:
-    if core.layer.visible() and
-        (core.layer.scale != state.scale or core.layer.transform != state.transform):
+    if core.layer.visible() and (
+      core.layer.scale != state.scale or core.layer.transform != state.transform or
+      core.layer.viewport != state.viewportState
+    ):
       c.scene.markChanged()
     core.layer.scale = state.scale
     core.layer.transform = state.transform
+    core.layer.viewport = state.viewportState
     let (width, height) = core.layer.surfaceDimensions()
     core.content.width = width
     core.content.height = height
@@ -1135,7 +1176,7 @@ proc commitSizeLimits(role: Resource) {.lameRaises.} =
 proc commitSurface(
     c: Client, resource: Resource, onCommit: CommitHandler
 ) {.lameRaises.} =
-  c.validateScale(resource)
+  resource.validateSurfaceSize()
   if c.isSynchronized(resource):
     c.cacheSurface(resource)
     return
@@ -2557,6 +2598,76 @@ proc handleSubsurface(
   else:
     fail(resource.id, 1, "unsupported wl_subsurface request")
 
+proc handleViewporter(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeWpViewporterDestroy)
+    c.retire(resource.id)
+  else:
+    let req = packet.decode(decodeWpViewporterGetViewport)
+    let core = c.nullable(req.surface, surface)
+    if core.viewportId != 0:
+      fail(resource.id, ViewportExists, "surface already has a viewport")
+    let bound = c.register(req.id, viewport)
+    bound.extensionCore = core
+    core.viewportId = bound.id
+
+proc handleViewport(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let core = resource.extensionCore
+  if name == "destroy":
+    discard packet.decode(decodeWpViewportDestroy)
+    if core != nil:
+      core.viewportId = 0
+      core.pendingViewport = BufferViewport()
+    c.retire(resource.id)
+    return
+  if core == nil:
+    fail(resource.id, ViewportNoSurface, "viewport surface was destroyed")
+  if name == "set_source":
+    let req = packet.decode(decodeWpViewportSetSource)
+    let x = int32(req.x)
+    let y = int32(req.y)
+    let width = int32(req.width)
+    let height = int32(req.height)
+    if x == -FixedUnit and y == -FixedUnit and width == -FixedUnit and
+        height == -FixedUnit:
+      core.pendingViewport.source = Rect()
+    elif x < 0 or y < 0 or width <= 0 or height <= 0:
+      fail(resource.id, ViewportBadValue, "invalid viewport source rectangle")
+    else:
+      core.pendingViewport.source = Rect(x: x, y: y, width: width, height: height)
+  else:
+    let req = packet.decode(decodeWpViewportSetDestination)
+    if req.width == -1 and req.height == -1:
+      core.pendingViewport.width = 0
+      core.pendingViewport.height = 0
+    elif req.width <= 0 or req.height <= 0:
+      fail(resource.id, ViewportBadValue, "invalid viewport destination size")
+    else:
+      core.pendingViewport.width = req.width
+      core.pendingViewport.height = req.height
+
+proc handleFractionalScaleManager(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeWpFractionalScaleManagerV1Destroy)
+    c.retire(resource.id)
+  else:
+    let req = packet.decode(decodeWpFractionalScaleManagerV1GetFractionalScale)
+    let core = c.nullable(req.surface, surface)
+    if core.fractionalScaleId != 0:
+      fail(resource.id, FractionalScaleExists, "surface already has a fractional scale")
+    let bound = c.register(req.id, fractionalScale)
+    bound.extensionCore = core
+    core.fractionalScaleId = bound.id
+    c.send encodeWpFractionalScaleV1PreferredScale(
+      bound.id, uint32(OutputScale) * FractionalScaleUnit
+    )
+
 proc handleSurface(
     c: Client,
     resource: Resource,
@@ -2631,6 +2742,10 @@ proc handleSurface(
         c.forgetSubsurfaceParent(c.objects.getOrDefault(childId))
     c.scene.remove(resource.layer)
     c.retireFrameCallbacks(resource)
+    if resource.viewportId != 0:
+      c.objects.getOrDefault(resource.viewportId).extensionCore = nil
+    if resource.fractionalScaleId != 0:
+      c.objects.getOrDefault(resource.fractionalScaleId).extensionCore = nil
     if resource.identity != nil:
       resource.identity.alive = false
     c.retire(resource.id)
@@ -2892,6 +3007,18 @@ proc dispatch(
         bounds.inputBounds = InputRegion()
   of surface:
     c.handleSurface(resource, name, packet, onCommit)
+  of viewporter:
+    c.handleViewporter(resource, name, packet)
+  of viewport:
+    c.handleViewport(resource, name, packet)
+  of fractionalScaleManager:
+    c.handleFractionalScaleManager(resource, name, packet)
+  of fractionalScale:
+    discard packet.decode(decodeWpFractionalScaleV1Destroy)
+    let core = resource.extensionCore
+    if core != nil:
+      core.fractionalScaleId = 0
+    c.retire(resource.id)
   of subcompositor:
     c.handleSubcompositor(resource, name, packet)
   of subsurface:

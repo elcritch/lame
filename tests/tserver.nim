@@ -33,11 +33,17 @@ suite "Wayland display over a Unix socket":
       b.close()
     for peer in [a, b]:
       let globals = peer.discover(display)
-      check globalId(globals, "wl_compositor") != 0
-      check globalId(globals, "wl_subcompositor") != 0
-      check globalId(globals, "wl_shm") != 0
-      check "wl_seat" notin globals
-      check "zwp_primary_selection_device_manager_v1" notin globals
+      for iface in [
+        "wl_compositor", "wl_shm", "wl_output", "wl_subcompositor", "wp_viewporter",
+        "wp_fractional_scale_manager_v1", "wp_single_pixel_buffer_manager_v1",
+        "zxdg_output_manager_v1",
+      ]:
+        check iface in globals
+      for iface in [
+        "xdg_wm_base", "wl_seat", "zwp_linux_dmabuf_v1", "xdg_activation_v1",
+        "zwp_primary_selection_device_manager_v1",
+      ]:
+        check iface notin globals
       peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", 3)
       peer.exchange(display)
       discard peer.event(3, 0) # geometry

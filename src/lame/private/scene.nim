@@ -22,6 +22,10 @@ type
     surfaceId*: uint32
     alive*: bool
 
+  BufferViewport* = object
+    source*: Rect # In 24.8 fixed-point units after buffer transform and scale.
+    width*, height*: int32
+
   Layer* = ref object
     toplevel, subsurfaceRoot, transientFor: Layer
     x*, y*: int64
@@ -29,6 +33,7 @@ type
     image: RenderImage
     scale*: int32 = 1
     transform*: int32
+    viewport*: BufferViewport
     identity*: SurfaceIdentity
     originX*, originY*: int64
     bounds*: Rect
@@ -50,7 +55,9 @@ type
     bytes: int
     layers, dragLayers: seq[Layer]
 
-const maxSceneBytes = 2 * MaxShmFrameBytes
+const
+  maxSceneBytes = 2 * MaxShmFrameBytes
+  FixedUnit* = 256
 
 proc markChanged*(scene: Scene) =
   inc scene.revision
@@ -77,13 +84,44 @@ func bufferDimensions*(layer: Layer): tuple[width, height: int] =
   else:
     (layer.frame.width, layer.frame.height)
 
+func transformedDimensions*(
+    width, height: int, transform: int32
+): tuple[width, height: int] =
+  if (transform and 1) != 0:
+    (height, width)
+  else:
+    (width, height)
+
 func surfaceDimensions*(layer: Layer): tuple[width, height: int] =
   let (width, height) = layer.bufferDimensions()
+  if width == 0:
+    return (0, 0)
+  let viewport = layer.viewport
+  if viewport.width > 0:
+    return (int(viewport.width), int(viewport.height))
+  if viewport.source.width > 0:
+    return (
+      int(viewport.source.width div FixedUnit),
+      int(viewport.source.height div FixedUnit),
+    )
+  let (transformedWidth, transformedHeight) =
+    transformedDimensions(width, height, layer.transform)
   let scale = int(layer.scale)
-  if (layer.transform and 1) != 0:
-    (height div scale, width div scale)
+  (transformedWidth div scale, transformedHeight div scale)
+
+func sourcePixels(layer: Layer, width, height: int): Rect =
+  # Keep crop coordinates precise in transformed buffer pixels, before normalizing for GLES.
+  let source = layer.viewport.source
+  if source.width > 0:
+    let scale = int64(layer.scale)
+    Rect(
+      x: source.x * scale,
+      y: source.y * scale,
+      width: source.width * scale,
+      height: source.height * scale,
+    )
   else:
-    (width div scale, height div scale)
+    Rect(width: int64(width) * FixedUnit, height: int64(height) * FixedUnit)
 
 func frameBytes(width, height: int): int =
   width * height * sizeof(uint32)
@@ -432,6 +470,34 @@ proc draw(destination: var ShmFrame, layer: Layer, frame: ShmFrame) =
       (lastRow + stride - 1, -stride, -1)
     else:
       (0, 1, stride)
+  if layer.viewport.width > 0 or layer.viewport.source.width > 0:
+    let (sourceWidth, sourceHeight) =
+      transformedDimensions(frame.width, frame.height, layer.transform)
+    let source = layer.sourcePixels(sourceWidth, sourceHeight)
+    # Map output pixel centers to the nearest texel of the transformed source.
+    let xDivisor = 2 * int64(width) * FixedUnit
+    let yDivisor = 2 * int64(height) * FixedUnit
+    # GLES nearest sampling breaks ties toward the higher buffer index, including
+    # when a transformed axis runs in reverse.
+    let xBias = int64(columnStep < 0)
+    let yBias = int64(rowStep < 0)
+    let xFirst =
+      source.x * (2 * int64(width)) + (2 * (left - layer.x) + 1) * source.width - xBias
+    var ySample =
+      source.y * (2 * int64(height)) + (2 * (top - layer.y) + 1) * source.height - yBias
+    for y in int(top) ..< int(bottom):
+      var outputIndex = y * destination.width + int(left)
+      let inputRow = start + int(ySample div yDivisor) * rowStep
+      var xSample = xFirst
+      for x in int(left) ..< int(right):
+        let inputIndex = inputRow + int(xSample div xDivisor) * columnStep
+        destination.pixels[outputIndex] =
+          over(frame.pixels[inputIndex], destination.pixels[outputIndex])
+        inc outputIndex
+        xSample += 2 * source.width
+      ySample += 2 * source.height
+    return
+
   let dx = columnStep * int(layer.scale)
   let dy = rowStep * int(layer.scale)
   let startColumn = int(left - layer.x) * dx
@@ -470,6 +536,20 @@ proc compose*(scene: Scene): ShmFrame {.lameRaises.} =
 proc drawTexture(renderer: Renderer, layer: Layer) =
   if layer.image != nil:
     let (width, height) = layer.surfaceDimensions()
+    var source = TextureRegion()
+    if layer.viewport.width > 0 or layer.viewport.source.width > 0:
+      let (bufferWidth, bufferHeight) = layer.bufferDimensions()
+      let (sourceWidth, sourceHeight) =
+        transformedDimensions(bufferWidth, bufferHeight, layer.transform)
+      let pixels = layer.sourcePixels(sourceWidth, sourceHeight)
+      let fixedWidth = float64(sourceWidth * FixedUnit)
+      let fixedHeight = float64(sourceHeight * FixedUnit)
+      source = TextureRegion(
+        x: float64(pixels.x) / fixedWidth,
+        y: float64(pixels.y) / fixedHeight,
+        width: float64(pixels.width) / fixedWidth,
+        height: float64(pixels.height) / fixedHeight,
+      )
     renderer.drawImage(
       layer.image,
       layer.x,
@@ -478,6 +558,7 @@ proc drawTexture(renderer: Renderer, layer: Layer) =
       int32(height),
       layer.scale,
       layer.transform,
+      source,
     )
 
 proc drawTextures*(scene: Scene) =
