@@ -1395,6 +1395,64 @@ const interfaces* = [
         ArgumentInfo(name: "cancelled", kind: akInt),
       ]),
     ]),
+  InterfaceInfo(name: "zwp_text_input_v3", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "enable", opcode: 1, since: 1),
+      MessageInfo(name: "disable", opcode: 2, since: 1),
+      MessageInfo(name: "set_surrounding_text", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "text", kind: akString),
+        ArgumentInfo(name: "cursor", kind: akInt),
+        ArgumentInfo(name: "anchor", kind: akInt),
+      ]),
+      MessageInfo(name: "set_text_change_cause", opcode: 4, since: 1, args: @[
+        ArgumentInfo(name: "cause", kind: akUint, enumName: "change_cause"),
+      ]),
+      MessageInfo(name: "set_content_type", opcode: 5, since: 1, args: @[
+        ArgumentInfo(name: "hint", kind: akUint, enumName: "content_hint"),
+        ArgumentInfo(name: "purpose", kind: akUint, enumName: "content_purpose"),
+      ]),
+      MessageInfo(name: "set_cursor_rectangle", opcode: 6, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+      ]),
+      MessageInfo(name: "commit", opcode: 7, since: 1),
+    ],
+    events: @[
+      MessageInfo(name: "enter", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+      MessageInfo(name: "leave", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+      MessageInfo(name: "preedit_string", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "text", kind: akString, nullable: true),
+        ArgumentInfo(name: "cursor_begin", kind: akInt),
+        ArgumentInfo(name: "cursor_end", kind: akInt),
+      ]),
+      MessageInfo(name: "commit_string", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "text", kind: akString, nullable: true),
+      ]),
+      MessageInfo(name: "delete_surrounding_text", opcode: 4, since: 1, args: @[
+        ArgumentInfo(name: "before_length", kind: akUint),
+        ArgumentInfo(name: "after_length", kind: akUint),
+      ]),
+      MessageInfo(name: "done", opcode: 5, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+      ]),
+    ]),
+  InterfaceInfo(name: "zwp_text_input_manager_v3", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_text_input", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_text_input_v3"),
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "wl_seat"),
+      ]),
+    ],
+    events: @[
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1474,6 +1532,8 @@ func interfaceIndex(name: string): int =
   of "zwp_pointer_gesture_swipe_v1": 72
   of "zwp_pointer_gesture_pinch_v1": 73
   of "zwp_pointer_gesture_hold_v1": 74
+  of "zwp_text_input_v3": 75
+  of "zwp_text_input_manager_v3": 76
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -4604,3 +4664,151 @@ proc encodeZwpPointerGestureHoldV1End*(
   result.addUint(time)
   result.addUint(cast[uint32](cancelled))
   result.finishMessage()
+
+type ZwpTextInputV3DestroyRequest* = object
+
+proc decodeZwpTextInputV3Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpTextInputV3DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpTextInputV3DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpTextInputV3EnableRequest* = object
+
+proc decodeZwpTextInputV3Enable*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpTextInputV3EnableRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpTextInputV3EnableRequest()
+  finishRequest(bytes, pos)
+
+type ZwpTextInputV3DisableRequest* = object
+
+proc decodeZwpTextInputV3Disable*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpTextInputV3DisableRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = ZwpTextInputV3DisableRequest()
+  finishRequest(bytes, pos)
+
+type ZwpTextInputV3SetSurroundingTextRequest* = object
+  text*: string
+  cursor*: int32
+  anchor*: int32
+
+proc decodeZwpTextInputV3SetSurroundingText*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpTextInputV3SetSurroundingTextRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 3, 0)
+  result = ZwpTextInputV3SetSurroundingTextRequest()
+  result.text = readString(bytes, pos)
+  result.cursor = cast[int32](readUint(bytes, pos))
+  result.anchor = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type ZwpTextInputV3SetTextChangeCauseRequest* = object
+  cause*: uint32
+
+proc decodeZwpTextInputV3SetTextChangeCause*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpTextInputV3SetTextChangeCauseRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 4, 0)
+  result = ZwpTextInputV3SetTextChangeCauseRequest()
+  result.cause = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpTextInputV3SetContentTypeRequest* = object
+  hint*: uint32
+  purpose*: uint32
+
+proc decodeZwpTextInputV3SetContentType*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpTextInputV3SetContentTypeRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 5, 0)
+  result = ZwpTextInputV3SetContentTypeRequest()
+  result.hint = readUint(bytes, pos)
+  result.purpose = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpTextInputV3SetCursorRectangleRequest* = object
+  x*: int32
+  y*: int32
+  width*: int32
+  height*: int32
+
+proc decodeZwpTextInputV3SetCursorRectangle*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpTextInputV3SetCursorRectangleRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 6, 0)
+  result = ZwpTextInputV3SetCursorRectangleRequest()
+  result.x = cast[int32](readUint(bytes, pos))
+  result.y = cast[int32](readUint(bytes, pos))
+  result.width = cast[int32](readUint(bytes, pos))
+  result.height = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type ZwpTextInputV3CommitRequest* = object
+
+proc decodeZwpTextInputV3Commit*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpTextInputV3CommitRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 7, 0)
+  result = ZwpTextInputV3CommitRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpTextInputV3Enter*(
+  objectId: uint32,
+  surface: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addObjectId(surface)
+  result.finishMessage()
+
+proc encodeZwpTextInputV3Leave*(
+  objectId: uint32,
+  surface: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addObjectId(surface)
+  result.finishMessage()
+
+proc encodeZwpTextInputV3PreeditString*(
+  objectId: uint32,
+  text: Option[string],
+  cursorBegin: int32,
+  cursorEnd: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addNullableString(text)
+  result.addUint(cast[uint32](cursorBegin))
+  result.addUint(cast[uint32](cursorEnd))
+  result.finishMessage()
+
+proc encodeZwpTextInputV3CommitString*(
+  objectId: uint32,
+  text: Option[string]
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.addNullableString(text)
+  result.finishMessage()
+
+proc encodeZwpTextInputV3DeleteSurroundingText*(
+  objectId: uint32,
+  beforeLength: uint32,
+  afterLength: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 4)
+  result.addUint(beforeLength)
+  result.addUint(afterLength)
+  result.finishMessage()
+
+proc encodeZwpTextInputV3Done*(
+  objectId: uint32,
+  serial: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 5)
+  result.addUint(serial)
+  result.finishMessage()
+
+type ZwpTextInputManagerV3DestroyRequest* = object
+
+proc decodeZwpTextInputManagerV3Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpTextInputManagerV3DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpTextInputManagerV3DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpTextInputManagerV3GetTextInputRequest* = object
+  id*: uint32
+  seat*: uint32
+
+proc decodeZwpTextInputManagerV3GetTextInput*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpTextInputManagerV3GetTextInputRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpTextInputManagerV3GetTextInputRequest()
+  result.id = readObjectId(bytes, pos)
+  result.seat = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)

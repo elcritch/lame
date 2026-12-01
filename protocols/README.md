@@ -26,6 +26,7 @@ Lame builds its server bindings from these unmodified protocol descriptions. Eac
 | `xdg-foreign-unstable-v2.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml) | `625d83fbb068f48e69e739eafde507f10cdfe7480146f3ac10af9a2ddf551c80` |
 | `wlr-layer-shell-unstable-v1.xml` | [wlroots 0.20.0](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/c1d38536c926134698ff2615843e0d4103e84ac4/protocol/wlr-layer-shell-unstable-v1.xml) | `87e0b9c837aecd6977f76f3c47d73088b7159871f5d979dc1840f6cadb5e2ed8` |
 | `pointer-gestures-unstable-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/unstable/pointer-gestures/pointer-gestures-unstable-v1.xml) | `5cf5adedae4397b8aebf4d41c8c626112daf87aa689e86316b756e095ecda109` |
+| `text-input-unstable-v3.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/unstable/text-input/text-input-unstable-v3.xml) | `2d08f2cddb463e169c23f1c34769de12ae255540e51ee8f515b54667d60b90ba` |
 
 Run `nim r --outdir:build tools/waylandscan.nim` from the repository root to regenerate the checked-in Nim source. Add `--check` after the scanner filename to compare it with a fresh generation. The scanner uses the Nim standard library and runs offline.
 
