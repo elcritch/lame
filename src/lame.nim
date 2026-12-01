@@ -3,6 +3,8 @@
 import lame/[protocol, wire]
 export protocol, wire
 
-when defined(posix):
-  import lame/[server, shm]
-  export server, shm
+when not defined(posix):
+  {.error: "Lame only works on POSIX".}
+
+import lame/[server, shm]
+export server, shm
