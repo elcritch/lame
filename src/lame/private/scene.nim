@@ -324,6 +324,7 @@ proc setTransient*(scene: Scene, child, parent: Layer) =
     scene.raiseWindow(parent)
     scene.raiseWindow(child)
     child.transientFor = parent
+  scene.markChanged()
 
 proc moveWindow*(scene: Scene, root: Layer, x, y: int64) =
   let dx = x - root.bounds.x

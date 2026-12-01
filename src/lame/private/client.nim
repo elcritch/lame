@@ -8,8 +8,8 @@ import std/[monotimes, options, tables, times]
 import ../[input, protocol, shm, transport, wire]
 import
   ./[
-    activation, dmabuf, pointerconstraint, presentation, rendering, scene, seat,
-    xdgshell,
+    activation, dmabuf, opaquehandle, pointerconstraint, presentation, rendering, scene,
+    seat, xdgshell,
   ]
 when not defined(nimony):
   import ./errors
@@ -92,6 +92,10 @@ type
     cursorShapeDevice = "wp_cursor_shape_device_v1"
     idleNotifier = "ext_idle_notifier_v1"
     idleNotification = "ext_idle_notification_v1"
+    xdgExporter = "zxdg_exporter_v2"
+    xdgExported = "zxdg_exported_v2"
+    xdgImporter = "zxdg_importer_v2"
+    xdgImported = "zxdg_imported_v2"
 
   SurfaceRole = enum
     noRole
@@ -151,6 +155,11 @@ type
       idleDeadline: MonoTime
       idleTimeout: uint32
       inputIdleOnly, idled, idleInhibited: bool
+    of xdgExported, xdgImported:
+      foreignHandle: string
+      exportedToplevel: Resource
+      imports: seq[Resource]
+      importTransport: Transport
     of region:
       inputBounds: InputRegion
       inputBoundsShared: bool
@@ -196,7 +205,10 @@ type
       boundsWidth, boundsHeight: int32
       decorationId, dialogId: uint32
       modal: bool
-      transientParent: Resource
+      toplevelKey: uint64
+      transientParent, parentImport: Resource
+      transientChildren: seq[uint64]
+      exportedHandles: seq[string]
       limits, pendingLimits: SizeLimits
       popupParent, popupRoot: Resource
       popupRules: XdgPositioner
@@ -221,6 +233,13 @@ type
     else:
       discard
 
+  ToplevelRegistry* = ref object
+    ## Roles and export handles shared by all connections to one display.
+    nextKey: uint64
+    roles: Table[uint64, Resource]
+    exports: Table[string, Resource]
+    suspensionChanged*: bool
+
   Client* = ref object
     id: uint64
     nextObject, nextServerObject, configureSerial: uint32
@@ -233,6 +252,7 @@ type
     mappedSurfaces, popupStack: seq[Resource]
     scene: Scene
     seat: Seat
+    toplevels: ToplevelRegistry
     activationTriggers: array[16, ActivationTrigger]
     nextActivationTrigger: int
     outputs, seats, pointers, keyboards, dataDevices, primaryDevices: seq[Resource]
@@ -260,7 +280,7 @@ const
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
     shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
     relativePointerManager, alphaModifier, cursorShapeManager, idleNotifier,
-    pointerConstraints,
+    pointerConstraints, xdgExporter, xdgImporter,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -355,6 +375,7 @@ proc newClient*(
     id: uint64,
     transport: Transport,
     scene: Scene,
+    toplevels: ToplevelRegistry,
     experimentalXdgShell: bool,
     seat: Seat = nil,
 ): Client {.lameRaises.} =
@@ -364,6 +385,7 @@ proc newClient*(
     nextServerObject: FirstServerId,
     transport: transport,
     scene: scene,
+    toplevels: toplevels,
     experimentalXdgShell: experimentalXdgShell,
     seat: seat,
   )
@@ -443,7 +465,7 @@ proc retire(c: Client, id: uint32) {.lameRaises.} =
 
 func advertises(c: Client, kind: Kind): bool =
   case kind
-  of xdgWmBase, xdgDecorationManager, xdgDialogManager:
+  of xdgWmBase, xdgDecorationManager, xdgDialogManager, xdgExporter, xdgImporter:
     c.experimentalXdgShell
   of activationGlobal:
     c.experimentalXdgShell and c.seat != nil and c.scene.manageWindows
@@ -926,20 +948,95 @@ proc applySurfaceState(
   if state.attaching and changes.observer != nil:
     changes.attachments.add(move(commit))
 
+proc setToplevelParent(c: Client, child, parent: Resource, imported: Resource = nil) =
+  let previous = child.transientParent
+  if previous != parent:
+    if previous != nil:
+      let index = previous.transientChildren.find(child.toplevelKey)
+      assert index >= 0
+      previous.transientChildren.delete(index)
+    if parent != nil:
+      parent.transientChildren.add(child.toplevelKey)
+    child.transientParent = parent
+    let parentLayer = if parent != nil: parent.shellSurface.coreSurface.layer else: nil
+    c.scene.setTransient(child.shellSurface.coreSurface.layer, parentLayer)
+    c.toplevels.suspensionChanged = true
+  child.parentImport = imported
+
+proc requestToplevelParent(
+    c: Client, child, parent: Resource, imported: Resource = nil
+) {.lameRaises.} =
+  var ancestor = parent
+  while ancestor != nil:
+    if ancestor == child:
+      fail(child.id, XdgInvalidToplevelParent, "a toplevel cannot be its own ancestor")
+    ancestor = ancestor.transientParent
+  if parent != nil and parent.shellSurface.coreSurface.mapping.isMapped:
+    c.setToplevelParent(child, parent, imported)
+  else:
+    c.setToplevelParent(child, nil)
+
+proc detachToplevel(c: Client, role: Resource) =
+  while role.transientChildren.len != 0:
+    let child = c.toplevels.roles.getOrDefault(role.transientChildren[^1])
+    c.setToplevelParent(child, role.transientParent)
+  c.setToplevelParent(role, nil)
+
+proc detachImportedChildren(c: Client, exported, imported: Resource) =
+  let parent = exported.exportedToplevel
+  for i in countdown(parent.transientChildren.high, 0):
+    let child = c.toplevels.roles.getOrDefault(parent.transientChildren[i])
+    let link = child.parentImport
+    if link != nil and (
+      link == imported or
+      (imported == nil and link.foreignHandle == exported.foreignHandle)
+    ):
+      c.setToplevelParent(child, nil)
+
+proc releaseImport(c: Client, imported: Resource) =
+  if imported.foreignHandle.len != 0:
+    let exported = c.toplevels.exports.getOrDefault(imported.foreignHandle)
+    c.detachImportedChildren(exported, imported)
+    let index = exported.imports.find(imported)
+    assert index >= 0
+    exported.imports.delete(index)
+    imported.foreignHandle = ""
+    imported.importTransport = nil
+
+proc revokeExport(c: Client, exported: Resource) =
+  let handle = exported.foreignHandle
+  if handle.len == 0:
+    return
+  c.detachImportedChildren(exported, nil)
+  for i in 0 ..< exported.imports.len:
+    let imported = exported.imports[i]
+    try:
+      let event = encodeZxdgImportedV2Destroyed(imported.id)
+      imported.importTransport.enqueue(event.bytes)
+    except LameError:
+      discard # A stalled importer must not interrupt exporter teardown.
+    imported.foreignHandle = ""
+    imported.importTransport = nil
+  exported.imports.setLen(0)
+  c.toplevels.exports.del(handle)
+  let role = exported.exportedToplevel
+  let index = role.exportedHandles.find(handle)
+  assert index >= 0
+  role.exportedHandles.delete(index)
+  exported.foreignHandle = ""
+  exported.exportedToplevel = nil
+
+proc forgetToplevel(c: Client, role: Resource) =
+  if role.toplevelKey != 0:
+    while role.exportedHandles.len != 0:
+      c.revokeExport(c.toplevels.exports.getOrDefault(role.exportedHandles[^1]))
+    c.detachToplevel(role)
+    c.toplevels.roles.del(role.toplevelKey)
+    role.toplevelKey = 0
+
 proc unmap(c: Client, resource: Resource) {.lameRaises.} =
   if resource.role == toplevelRole and resource.roleId != 0:
-    let role = c.objects.getOrDefault(resource.roleId)
-    let objects = c.objects
-    for _, child in objects:
-      if child.kind == xdgToplevel and child.transientParent == role:
-        child.transientParent = role.transientParent
-        let parent =
-          if role.transientParent != nil:
-            role.transientParent.shellSurface.coreSurface.layer
-          else:
-            nil
-        c.scene.setTransient(child.shellSurface.coreSurface.layer, parent)
-    role.transientParent = nil
+    c.detachToplevel(c.objects.getOrDefault(resource.roleId))
   c.hideSubsurfaces(resource)
   c.hideSurface(resource)
   c.scene.remove(resource.layer)
@@ -1414,6 +1511,65 @@ proc handleXdgWmBase(
   else:
     fail(resource.id, 1, "unsupported xdg_wm_base request")
 
+proc foreignToplevel(
+    c: Client, surfaceId, errorObject: uint32
+): Resource {.lameRaises.} =
+  let core = c.lookup(surfaceId)
+  if core.kind != surface or core.role != toplevelRole or core.roleId == 0:
+    fail(errorObject, 0, "xdg-foreign requires a wl_surface with an xdg_toplevel role")
+  c.objects.getOrDefault(core.roleId)
+
+proc handleXdgExporter(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "export_toplevel":
+    let req = packet.decode(decodeZxdgExporterV2ExportToplevel)
+    let role = c.foreignToplevel(req.surface, resource.id)
+    let handle = newOpaqueHandle()
+    if handle.len == 0 or handle in c.toplevels.exports:
+      fail(1, 2, "unable to allocate an xdg-foreign handle")
+    let exported = c.register(req.id, xdgExported)
+    exported.foreignHandle = handle
+    exported.exportedToplevel = role
+    c.toplevels.exports[handle] = exported
+    role.exportedHandles.add(handle)
+    c.send encodeZxdgExportedV2Handle(exported.id, handle)
+  else:
+    discard packet.decode(decodeZxdgExporterV2Destroy)
+    c.retire(resource.id)
+
+proc handleXdgImporter(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "import_toplevel":
+    let req = packet.decode(decodeZxdgImporterV2ImportToplevel)
+    let imported = c.register(req.id, xdgImported)
+    let exported = c.toplevels.exports.getOrDefault(req.handle)
+    if exported == nil:
+      c.send encodeZxdgImportedV2Destroyed(imported.id)
+    else:
+      imported.foreignHandle = req.handle
+      imported.importTransport = c.transport
+      exported.imports.add(imported)
+  else:
+    discard packet.decode(decodeZxdgImporterV2Destroy)
+    c.retire(resource.id)
+
+proc handleXdgImported(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "set_parent_of":
+    let req = packet.decode(decodeZxdgImportedV2SetParentOf)
+    if resource.foreignHandle.len != 0:
+      let child = c.foreignToplevel(req.surface, resource.id)
+      let exported = c.toplevels.exports.getOrDefault(resource.foreignHandle)
+      c.requestToplevelParent(child, exported.exportedToplevel, resource)
+      c.syncSuspension()
+  else:
+    discard packet.decode(decodeZxdgImportedV2Destroy)
+    c.releaseImport(resource)
+    c.retire(resource.id)
+
 proc handlePositioner(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
@@ -1522,6 +1678,9 @@ proc handleXdgSurface(
       fail(resource.id, XdgAlreadyConstructed, "xdg_surface already has a role")
     let toplevel = c.register(req.id, xdgToplevel, resource.version)
     toplevel.shellSurface = resource
+    inc c.toplevels.nextKey
+    toplevel.toplevelKey = c.toplevels.nextKey
+    c.toplevels.roles[toplevel.toplevelKey] = toplevel
     core.roleId = toplevel.id
     core.role = toplevelRole
   of "get_popup":
@@ -1552,6 +1711,8 @@ proc handleXdgSurface(
 
 proc destroyRole(c: Client, resource: Resource) {.lameRaises.} =
   let core = resource.shellSurface.coreSurface
+  if resource.kind == xdgToplevel:
+    c.forgetToplevel(resource)
   c.dismissChildren(core)
   c.unmap(core)
   if core.role == toplevelRole:
@@ -1620,20 +1781,7 @@ proc handleXdgToplevel(
     discard packet.decode(decodeXdgToplevelSetAppId)
   of "set_parent":
     let req = packet.decode(decodeXdgToplevelSetParent)
-    var parent = c.nullable(req.parent, xdgToplevel)
-    var ancestor = parent
-    while ancestor != nil:
-      if ancestor == resource:
-        fail(
-          resource.id, XdgInvalidToplevelParent, "a toplevel cannot be its own ancestor"
-        )
-      ancestor = ancestor.transientParent
-    if parent != nil and not parent.shellSurface.coreSurface.mapping.isMapped:
-      parent = nil
-    resource.transientParent = parent
-    let layer = resource.shellSurface.coreSurface.layer
-    let parentLayer = if parent != nil: parent.shellSurface.coreSurface.layer else: nil
-    c.scene.setTransient(layer, parentLayer)
+    c.requestToplevelParent(resource, c.nullable(req.parent, xdgToplevel))
     c.syncSuspension()
   of "show_window_menu":
     let req = packet.decode(decodeXdgToplevelShowWindowMenu)
@@ -1663,6 +1811,8 @@ proc handleXdgToplevel(
       c.dismissChildren(core)
       c.scene.minimize(core.layer)
       c.syncSuspension()
+      if resource.transientChildren.len != 0:
+        c.toplevels.suspensionChanged = true
   of "set_min_size":
     let req = packet.decode(decodeXdgToplevelSetMinSize)
     if req.width < 0 or req.height < 0:
@@ -1861,6 +2011,12 @@ proc clearOwnedResources(c: Client) =
       if c.seat.popupGrabs[i].clientId == c.id:
         c.seat.popupGrabs.delete(i)
   let objects = c.objects
+  for _, resource in objects:
+    if resource.kind == xdgImported:
+      c.releaseImport(resource)
+  for _, resource in objects:
+    if resource.kind == xdgToplevel:
+      c.forgetToplevel(resource)
   for _, resource in objects:
     case resource.kind
     of surface:
@@ -3655,6 +3811,16 @@ proc dispatch(
     c.retire(resource.id)
   of xdgWmBase:
     c.handleXdgWmBase(resource, name, packet)
+  of xdgExporter:
+    c.handleXdgExporter(resource, name, packet)
+  of xdgExported:
+    discard packet.decode(decodeZxdgExportedV2Destroy)
+    c.revokeExport(resource)
+    c.retire(resource.id)
+  of xdgImporter:
+    c.handleXdgImporter(resource, name, packet)
+  of xdgImported:
+    c.handleXdgImported(resource, name, packet)
   of xdgSurface:
     c.handleXdgSurface(resource, name, packet)
   of xdgToplevel:

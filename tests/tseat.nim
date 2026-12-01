@@ -32,6 +32,8 @@ const
   primaryDeviceId = 18'u32
   primarySourceId = 19'u32
   idleManagerId = 14'u32
+  exporterId = 14'u32
+  importerId = 15'u32
 
 template withSeatOutput(
     display, path, width, height, manage, body: untyped
@@ -76,6 +78,7 @@ proc mapWindow(
     bindDialogManager = false,
     bindPrimarySelection = false,
     bindIdleInhibit = false,
+    bindForeign = false,
 ) {.lameRaises.} =
   let globals = peer.discover(display)
   if bindSubcompositor:
@@ -180,6 +183,13 @@ proc mapWindow(
   if bindIdleInhibit:
     const iface = "zwp_idle_inhibit_manager_v1"
     peer.bindGlobal(globalId(globals, iface), iface, idleManagerId)
+    peer.exchange(display)
+  if bindForeign:
+    const
+      exporter = "zxdg_exporter_v2"
+      importer = "zxdg_importer_v2"
+    peer.bindGlobal(globalId(globals, exporter), exporter, exporterId)
+    peer.bindGlobal(globalId(globals, importer), importer, importerId)
     peer.exchange(display)
 
 proc receive(peer: Transport, display: DisplayServer) {.lameRaises.} =
@@ -2095,6 +2105,166 @@ proc expectError(peer: Transport, id, code: uint32) {.lameRaises.} =
   var pos = HeaderSize
   check event.readUint(pos) == id
   check event.readUint(pos) == code
+
+proc exportHandle(
+    peer: Transport, display: DisplayServer, id: uint32
+): string {.lameRaises.} =
+  peer.request(exporterId, 1, [id, core])
+  peer.exchange(display)
+  let event = peer.event(id, 0)
+  var pos = HeaderSize
+  result = event.readString(pos)
+  check result.len == 32
+
+proc importHandle(peer: Transport, id: uint32, handle: string) {.lameRaises.} =
+  var request = initWireMessage(importerId, 1)
+  request.addUint(id)
+  request.addString(handle)
+  request.finishMessage()
+  peer.enqueue(request.bytes)
+
+suite "Wayland foreign toplevels":
+  test "stack cross-client children and revoke only the relationship using the handle":
+    withSeatOutput(display, path, 240, 180, true):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let parent = connectClient(path)
+      defer:
+        parent.close()
+      let child = connectClient(path)
+      defer:
+        child.close()
+      let other = connectClient(path)
+      defer:
+        other.close()
+      const
+        red = 0xffaa0000'u32
+        blue = 0xff0000aa'u32
+        green = 0xff00aa00'u32
+        first = 16'u32
+        second = 17'u32
+      parent.mapWindow(display, 160, SeatPointer, 110, red, bindForeign = true)
+      child.mapWindow(
+        display, 130, SeatPointer, 80, blue, xdgVersion = 6, bindForeign = true
+      )
+      other.mapWindow(display, 130, SeatPointer, 90, green)
+      check display.pixel(110, 82) == green
+
+      let handle = parent.exportHandle(display, first)
+      let unused = parent.exportHandle(display, second)
+      check handle != unused
+      parent.request(exporterId, 0)
+      parent.exchange(display)
+      check parent.expectWord(1, 1) == exporterId
+      child.importHandle(first, handle)
+      child.importHandle(second, handle)
+      child.request(first, 1, [core])
+      child.request(second, 1, [core])
+      child.exchange(display)
+      check child.peekHeader().isNone
+      check display.pixel(110, 82) == blue
+
+      parent.request(toplevel, 13) # set_minimized
+      parent.exchange(display)
+      child.receive(display)
+      discard child.expectConfigure(0, 0, [9'u32])
+      check display.pixel(60, 50) == 0
+      child.request(first, 0)
+      child.exchange(display)
+      check child.expectWord(1, 1) == first
+      check display.pixel(60, 50) == 0
+      child.request(second, 0)
+      child.exchange(display)
+      check child.expectWord(1, 1) == second
+      discard child.expectConfigure(0, 0, [])
+      check display.pixel(60, 50) == blue
+      child.importHandle(second, handle)
+      child.request(second, 1, [core])
+      child.exchange(display)
+      discard child.expectConfigure(0, 0, [9'u32])
+      check display.pixel(60, 50) == 0
+
+      parent.request(first, 0)
+      parent.exchange(display)
+      check parent.expectWord(1, 1) == first
+      child.receive(display)
+      discard child.event(second, 0) # destroyed
+      discard child.expectConfigure(0, 0, [])
+      check display.pixel(60, 50) == blue
+      child.request(second, 1, [core]) # A revoked import is inert.
+      child.request(second, 0)
+      child.importHandle(first, handle)
+      child.exchange(display)
+      check child.expectWord(1, 1) == second
+      discard child.event(first, 0)
+      child.request(first, 0)
+      child.exchange(display)
+      check child.expectWord(1, 1) == first
+      check child.peekHeader().isNone
+
+  test "revoke imported handles on toplevel destruction and exporter disconnect":
+    for disconnect in [false, true]:
+      withSeat(display, path):
+        display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+        let parent = connectClient(path)
+        defer:
+          parent.close()
+        let child = connectClient(path)
+        defer:
+          child.close()
+        const handleId = 16'u32
+        parent.mapWindow(display, 6, SeatPointer, bindForeign = true)
+        child.mapWindow(display, 4, SeatPointer, bindForeign = true)
+        let handle = parent.exportHandle(display, handleId)
+        child.importHandle(handleId, handle)
+        child.request(importerId, 0)
+        child.request(handleId, 1, [core])
+        child.exchange(display)
+        check child.expectWord(1, 1) == importerId
+        check child.peekHeader().isNone
+        if disconnect:
+          parent.close()
+          display.step(0)
+        else:
+          parent.request(toplevel, 0)
+          parent.exchange(display)
+          check parent.expectWord(1, 1) == toplevel
+          parent.request(handleId, 0)
+          parent.exchange(display)
+          check parent.expectWord(1, 1) == handleId
+        child.receive(display)
+        discard child.event(handleId, 0)
+        child.request(handleId, 0)
+        child.exchange(display)
+        check child.expectWord(1, 1) == handleId
+        check child.peekHeader().isNone
+
+  test "reject a parent cycle spanning two Wayland connections":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let left = connectClient(path)
+      defer:
+        left.close()
+      let right = connectClient(path)
+      defer:
+        right.close()
+      const
+        exportId = 16'u32
+        importId = 17'u32
+      left.mapWindow(display, 6, SeatPointer, bindForeign = true)
+      right.mapWindow(display, 4, SeatPointer, bindForeign = true)
+      let leftHandle = left.exportHandle(display, exportId)
+      let rightHandle = right.exportHandle(display, exportId)
+      right.importHandle(importId, leftHandle)
+      right.request(importId, 1, [core])
+      right.exchange(display)
+      check right.peekHeader().isNone
+      left.importHandle(importId, rightHandle)
+      left.request(importId, 1, [core])
+      left.exchange(display)
+      left.expectError(toplevel, 1)
+      right.receive(display)
+      discard right.event(importId, 0)
+      check display.clientCount == 1
 
 suite "Wayland drag-and-drop":
   test "negotiate and finish an ask drop across clients while drawing the icon":

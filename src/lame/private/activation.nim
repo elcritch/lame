@@ -1,10 +1,7 @@
 ## One-use activation tokens and the seat events that authorize their creation.
 
 import std/[monotimes, times]
-when defined(nimony):
-  import std/crypto/sysrand
-else:
-  import std/sysrand
+import ./opaquehandle
 
 type
   ActivationTrigger* = object
@@ -24,16 +21,8 @@ proc newTrigger*(serial: uint32): ActivationTrigger =
   ActivationTrigger(serial: serial, deadline: getMonoTime() + initDuration(seconds = 5))
 
 proc issueToken*(store: var ActivationTokens, authorized: bool): string =
-  var entropy = default(array[16, byte])
-  if not urandom(entropy):
-    return ""
-  const hex = "0123456789abcdef"
-  result = newString(entropy.len * 2)
-  for i in 0 ..< entropy.len:
-    let value = int(entropy[i])
-    result[2 * i] = hex[value shr 4]
-    result[2 * i + 1] = hex[value and 15]
-  if authorized:
+  result = newOpaqueHandle()
+  if authorized and result.len != 0:
     let now = getMonoTime()
     for i in countdown(store.tokens.high, 0):
       if store.tokens[i].deadline <= now:

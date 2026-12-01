@@ -26,6 +26,7 @@ type DisplayServer* = ref object
   endpoint: DisplaySocket
   scene: Scene
   seat: Seat
+  toplevels: ToplevelRegistry
   clients: seq[Client]
   nextClient: uint64
   onCommit: CommitHandler
@@ -56,6 +57,7 @@ proc newDisplayServer*(
     endpoint: openDisplaySocket(socketPath),
     scene:
       Scene(width: int32(width), height: int32(height), manageWindows: manageWindows),
+    toplevels: ToplevelRegistry(),
     onCommit: onCommit,
     experimentalXdgShell: experimentalXdgShell,
   )
@@ -116,7 +118,8 @@ proc acceptClients(server: DisplayServer) {.lameRaises.} =
         continue
       inc server.nextClient
       server.clients.add newClient(
-        server.nextClient, peer, server.scene, server.experimentalXdgShell, server.seat
+        server.nextClient, peer, server.scene, server.toplevels,
+        server.experimentalXdgShell, server.seat,
       )
 
 proc enableRelativePointer*(server: DisplayServer) {.lameRaises.} =
@@ -235,6 +238,10 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
       server.clients.delete(i)
   if (polls[0].revents and POLLIN) != 0:
     server.acceptClients()
+  if server.toplevels.suspensionChanged:
+    server.toplevels.suspensionChanged = false
+    for i in 0 ..< server.clients.len:
+      server.clients[i].updateSuspension()
   if server.seat != nil:
     refreshInput(server.scene, server.seat, server.clients)
   server.updateIdleNotifications(false)
