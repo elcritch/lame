@@ -1475,10 +1475,10 @@ suite "Wayland idle inhibition":
       experimentalXdgShell = true,
       enableInput = true,
       manageWindows = true,
-      enableIdleInhibit = true,
     )
     defer:
       display.close()
+    display.setIdleInhibitAvailable(true)
     display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
     let lower = connectClient(path)
     defer:
@@ -1512,6 +1512,35 @@ suite "Wayland idle inhibition":
     lower.request(core, 6)
     lower.exchange(display)
     discard lower.event(buffer, 0)
+    check display.idleInhibited()
+
+    display.setIdleInhibitAvailable(false)
+    lower.receive(display)
+    let withdrawnName = lower.expectWord(2, 1)
+    check not display.idleInhibited()
+    const idleInterface = "zwp_idle_inhibit_manager_v1"
+    lower.bindGlobal(withdrawnName, idleInterface, idleManagerId)
+    lower.request(idleManagerId, 1, [firstInhibitor, core])
+    lower.exchange(display)
+    check lower.peekHeader().isNone
+    display.setIdleInhibitAvailable(true)
+    lower.receive(display)
+    let announced = lower.event(2, 0)
+    var pos = HeaderSize
+    let availableName = announced.readUint(pos)
+    check announced.readString(pos) == idleInterface
+    check announced.readUint(pos) == 1
+    check display.idleInhibited()
+    lower.request(secondInhibitor, 0)
+    lower.exchange(display)
+    check lower.expectWord(1, 1) == secondInhibitor
+    check not display.idleInhibited()
+    lower.request(idleManagerId, 0)
+    lower.exchange(display)
+    check lower.expectWord(1, 1) == idleManagerId
+    lower.bindGlobal(availableName, idleInterface, idleManagerId)
+    lower.request(idleManagerId, 1, [secondInhibitor, core])
+    lower.exchange(display)
     check display.idleInhibited()
 
     let upper = connectClient(path)

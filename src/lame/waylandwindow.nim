@@ -138,6 +138,10 @@ proc bindGlobal(
   client.peer.send(msg)
   id
 
+func supportsIdleInhibit*(client: WaylandWindow): bool =
+  ## Whether the host currently offers idle inhibition.
+  client.idleInhibitName != 0 and not client.closed
+
 proc setIdleInhibited*(client: WaylandWindow, inhibited: bool) {.lameRaises.} =
   ## Requests upstream idle inhibition while this window is visible.
   if client.closed:

@@ -118,6 +118,8 @@ type
       outputBase: Resource
     of idleInhibitor:
       inhibition: IdleInhibition
+    of idleInhibitManager:
+      idleManagerActive: bool
     of region:
       inputBounds: InputRegion
       inputBoundsShared: bool
@@ -192,7 +194,7 @@ type
     freeServerIds: seq[uint32]
     submittedFeedback: seq[uint32]
     bufferedWork*, closing*: bool
-    eof, experimentalXdgShell: bool
+    eof, experimentalXdgShell, idleInhibitAdvertised: bool
     mappedSurfaces, popupStack: seq[Resource]
     scene: Scene
     seat: Seat
@@ -493,7 +495,8 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
   if request.name == 0 or request.name > uint32(globals.len):
     fail(resource.id, 0, "unknown registry global " & $request.name)
   let kind = globals[int(request.name) - 1]
-  if not c.advertises(kind):
+  if not c.advertises(kind) and
+      not (kind == idleInhibitManager and c.idleInhibitAdvertised):
     fail(resource.id, 0, "unknown registry global " & $request.name)
   if request.id.interfaceName != $kind or request.id.version == 0 or
       request.id.version > c.globalVersion(kind):
@@ -523,6 +526,8 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
     c.send encodeWlSeatCapabilities(id, c.seat.capabilities)
     if bound.version >= 2:
       c.send encodeWlSeatName(id, "seat0")
+  of idleInhibitManager:
+    bound.idleManagerActive = c.scene.enableIdleInhibit
   else:
     discard
 
@@ -1782,6 +1787,36 @@ proc dropClient(c: Client) =
   c.closing = true
   c.clearOwnedSelections()
   c.clearOwnedResources()
+
+proc announceGlobal(c: Client, registryId: uint32, index: int) {.lameRaises.} =
+  let kind = globals[index]
+  c.send encodeWlRegistryGlobal(
+    registryId, uint32(index + 1), $kind, c.globalVersion(kind)
+  )
+  if kind == idleInhibitManager:
+    c.idleInhibitAdvertised = true
+
+proc idleInhibitAvailabilityChanged*(c: Client) =
+  if c.closing:
+    return
+  let index = globals.find(idleInhibitManager)
+  let available = c.scene.enableIdleInhibit
+  let objects = c.objects
+  try:
+    for _, resource in objects:
+      case resource.kind
+      of registry:
+        if available:
+          c.announceGlobal(resource.id, index)
+        else:
+          c.send encodeWlRegistryGlobalRemove(resource.id, uint32(index + 1))
+      of idleInhibitManager:
+        if not available:
+          resource.idleManagerActive = false
+      else:
+        discard
+  except LameError:
+    c.dropClient()
 
 proc dismissPopupGrab*(c: Client, grab: PopupGrab) =
   try:
@@ -3105,10 +3140,7 @@ proc dispatch(
       discard c.register(id, registry)
       for index in 0 ..< globals.len:
         if c.advertises(globals[index]):
-          let kind = globals[index]
-          c.send encodeWlRegistryGlobal(
-            id, uint32(index + 1), $kind, c.globalVersion(kind)
-          )
+          c.announceGlobal(id, index)
   of registry:
     c.bindGlobal(packet, resource)
   of presentationManager:
@@ -3268,22 +3300,24 @@ proc dispatch(
   of idleInhibitManager:
     if name == "create_inhibitor":
       let req = packet.decode(decodeZwpIdleInhibitManagerV1CreateInhibitor)
-      let core = c.lookup(req.surface)
-      if core.kind != surface:
-        fail(1, 1, "idle inhibitor requires a wl_surface")
       let inhibitor = c.register(req.id, idleInhibitor)
-      if core.idleInhibition == nil:
-        core.idleInhibition = IdleInhibition()
-        if core.layer != nil:
-          core.layer.idleInhibition = core.idleInhibition
-      inhibitor.inhibition = core.idleInhibition
-      inc inhibitor.inhibition.count
+      if resource.idleManagerActive:
+        let core = c.lookup(req.surface)
+        if core.kind != surface:
+          fail(1, 1, "idle inhibitor requires a wl_surface")
+        if core.idleInhibition == nil:
+          core.idleInhibition = IdleInhibition()
+          if core.layer != nil:
+            core.layer.idleInhibition = core.idleInhibition
+        inhibitor.inhibition = core.idleInhibition
+        inc inhibitor.inhibition.count
     else:
       discard packet.decode(decodeZwpIdleInhibitManagerV1Destroy)
       c.retire(resource.id)
   of idleInhibitor:
     discard packet.decode(decodeZwpIdleInhibitorV1Destroy)
-    dec resource.inhibition.count
+    if resource.inhibition != nil:
+      dec resource.inhibition.count
     c.retire(resource.id)
   of callback, output, presentationFeedback:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
