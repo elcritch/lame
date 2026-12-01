@@ -1,0 +1,49 @@
+name: Nimony
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl xz-utils pkg-config \
+            libseat-dev libdrm-dev libinput-dev libxkbcommon-dev
+      - name: Install Nimony
+        run: sh tools/install-ci-nimony.sh "$RUNNER_TEMP/nimony-toolchain"
+      - name: Build and test
+        run: NIMONY="$RUNNER_TEMP/nimony-toolchain/nimony/bin/nimony" sh tools/check-nimony.sh
+
+  freebsd:
+    name: FreeBSD amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build and test in FreeBSD 15.1
+        uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
+        with:
+          release: '15.1'
+          copyback: false
+          prepare: pkg install -y curl git pkgconf seatd libdrm libinput libxkbcommon
+          run: |
+            set -eu
+            toolchain=$(mktemp -d /tmp/lame-toolchain.XXXXXX)
+            sh tools/install-ci-nimony.sh "$toolchain"
+            NIMONY="$toolchain/nimony/bin/nimony" sh tools/check-nimony.sh
