@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 struct lame_session;
+struct lame_renderer;
 
 enum lame_input_kind {
   LAME_CAPABILITIES = 1,
@@ -37,6 +38,11 @@ int lame_session_request_output(struct lame_session *session, const char *reques
 int lame_session_event(struct lame_session *session, struct lame_input_event *event);
 int lame_session_keymap(const struct lame_session *session, uint32_t *size);
 int lame_session_can_present(const struct lame_session *session);
+#ifdef LAME_GPU
+struct lame_renderer *lame_session_renderer(const struct lame_session *session);
+int lame_session_begin_gpu(struct lame_session *session);
+int lame_session_present_gpu(struct lame_session *session, int cursor_x, int cursor_y);
+#endif
 int lame_session_present(struct lame_session *session, const uint32_t *pixels,
                          int cursor_x, int cursor_y);
 

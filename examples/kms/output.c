@@ -1,4 +1,7 @@
 #include "output.h"
+#ifdef LAME_GPU
+#include "renderer.h"
+#endif
 
 #include <drm_fourcc.h>
 #include <errno.h>
@@ -17,6 +20,9 @@ struct scanout {
   uint32_t handle, fb, pitch;
   size_t size;
   void *map;
+#ifdef LAME_GPU
+  struct lame_gpu_target *gpu;
+#endif
 };
 
 struct lame_output {
@@ -28,12 +34,19 @@ struct lame_output {
   uint32_t *saved_connectors;
   int saved_count;
   struct scanout buffers[2];
+  struct lame_renderer *renderer;
   unsigned front;
   uint64_t flips;
   bool modeset, powered, pending, presented;
 };
 
 static void destroy_buffer(int fd, struct scanout *buffer) {
+#ifdef LAME_GPU
+  if (buffer->gpu) {
+    lame_gpu_target_destroy(buffer->gpu, 0);
+    return;
+  }
+#endif
   if (buffer->fb)
     drmModeRmFB(fd, buffer->fb);
   if (buffer->map)
@@ -44,7 +57,18 @@ static void destroy_buffer(int fd, struct scanout *buffer) {
   }
 }
 
-static int create_buffer(int fd, const drmModeModeInfo *mode, struct scanout *buffer) {
+static int create_buffer(const struct lame_output *output, const drmModeModeInfo *mode,
+                         struct scanout *buffer) {
+  int fd = output->fd;
+#ifdef LAME_GPU
+  if (output->renderer) {
+    buffer->gpu = lame_gpu_target_create(output->renderer, fd, mode->hdisplay, mode->vdisplay);
+    if (!buffer->gpu)
+      return -1;
+    buffer->fb = lame_gpu_target_fb(buffer->gpu);
+    return 0;
+  }
+#endif
   struct drm_mode_create_dumb request = {
     .width = mode->hdisplay,
     .height = mode->vdisplay,
@@ -253,7 +277,7 @@ static int install_mode(struct lame_output *output, drmModeModeInfo *mode, bool 
   }
   struct scanout candidate[2] = {0};
   for (unsigned i = 0; i < 2; i++)
-    if (create_buffer(output->fd, mode, &candidate[i]) < 0)
+    if (create_buffer(output, mode, &candidate[i]) < 0)
       goto failed;
   // Keep the old scanout and mode available until the candidate modeset commits.
   if (power && set_crtc(output, candidate[0].fb, mode) < 0)
@@ -290,20 +314,23 @@ static int choose_reconnect_mode(const drmModeConnector *connector,
   return choose_mode(connector, "", mode);
 }
 
-struct lame_output *lame_output_open(int fd, const char *connector_name,
-                                    const char *mode_name, const struct lame_output *previous,
-                                    bool power, bool probe) {
-  uint64_t dumb = 0;
-  if (drmGetCap(fd, DRM_CAP_DUMB_BUFFER, &dumb) < 0)
-    return NULL;
-  if (!dumb) {
-    errno = ENOTSUP;
-    return NULL;
+static struct lame_output *open_output(int fd, const char *connector_name, const char *mode_name,
+                                       const struct lame_output *previous, bool power, bool probe,
+                                       struct lame_renderer *renderer) {
+  if (!renderer) {
+    uint64_t dumb = 0;
+    if (drmGetCap(fd, DRM_CAP_DUMB_BUFFER, &dumb) < 0)
+      return NULL;
+    if (!dumb) {
+      errno = ENOTSUP;
+      return NULL;
+    }
   }
   struct lame_output *output = calloc(1, sizeof(*output));
   if (!output)
     return NULL;
   output->fd = fd;
+  output->renderer = renderer;
 
   drmModeRes *resources = drmModeGetResources(fd);
   if (!resources)
@@ -349,6 +376,19 @@ failed:
     return NULL;
   }
 }
+
+struct lame_output *lame_output_open(int fd, const char *connector, const char *mode,
+                                    const struct lame_output *previous, bool power, bool probe) {
+  return open_output(fd, connector, mode, previous, power, probe, NULL);
+}
+
+#ifdef LAME_GPU
+struct lame_output *lame_output_open_gpu(int fd, const char *connector, const char *mode,
+                                        const struct lame_output *previous, bool power, bool probe,
+                                        struct lame_renderer *renderer) {
+  return open_output(fd, connector, mode, previous, power, probe, renderer);
+}
+#endif
 
 static void preserve_scanout(const struct lame_output *output, unsigned index) {
   const struct scanout *buffer = &output->buffers[index];
@@ -399,9 +439,16 @@ int lame_output_release(struct lame_output *output, bool restore, bool drain_fli
   for (unsigned i = 0; i < 2; i++) {
     struct scanout *buffer = &output->buffers[i];
     if (error && output->powered && (i == output->front || output->pending)) {
-      preserve_scanout(output, i);
-      if (buffer->map)
-        munmap(buffer->map, buffer->size);
+#ifdef LAME_GPU
+      if (buffer->gpu) {
+        lame_gpu_target_destroy(buffer->gpu, 1);
+      } else
+#endif
+      {
+        preserve_scanout(output, i);
+        if (buffer->map)
+          munmap(buffer->map, buffer->size);
+      }
     } else {
       destroy_buffer(output->fd, buffer);
     }
@@ -588,9 +635,33 @@ static void paint_cursor(const struct lame_output *output, struct scanout *buffe
   }
 }
 
+static int flip(struct lame_output *output, const struct scanout *buffer) {
+  if (drmModePageFlip(output->fd, output->crtc, buffer->fb, DRM_MODE_PAGE_FLIP_EVENT, output) < 0)
+    return -1;
+  output->pending = true;
+  return 0;
+}
+
+#ifdef LAME_GPU
+int lame_output_begin_gpu(struct lame_output *output) {
+  if (!lame_output_can_present(output) || !output->renderer) {
+    errno = EBUSY;
+    return -1;
+  }
+  return lame_gpu_target_begin(output->buffers[output->front ^ 1].gpu);
+}
+
+int lame_output_present_gpu(struct lame_output *output, int cursor_x, int cursor_y) {
+  struct scanout *buffer = &output->buffers[output->front ^ 1];
+  if (lame_gpu_target_end(buffer->gpu, cursor_x, cursor_y) < 0)
+    return -1;
+  return flip(output, buffer);
+}
+#endif
+
 int lame_output_present(struct lame_output *output, const uint32_t *pixels,
                         int cursor_x, int cursor_y) {
-  if (!lame_output_can_present(output)) {
+  if (!lame_output_can_present(output) || output->renderer) {
     errno = EBUSY;
     return -1;
   }
@@ -611,8 +682,5 @@ int lame_output_present(struct lame_output *output, const uint32_t *pixels,
 #endif
   }
   paint_cursor(output, buffer, cursor_x, cursor_y);
-  if (drmModePageFlip(output->fd, output->crtc, buffer->fb, DRM_MODE_PAGE_FLIP_EVENT, output) < 0)
-    return -1;
-  output->pending = true;
-  return 0;
+  return flip(output, buffer);
 }

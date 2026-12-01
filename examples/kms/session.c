@@ -1,5 +1,8 @@
 #include "session.h"
 #include "output.h"
+#ifdef LAME_GPU
+#include "renderer.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -45,6 +48,10 @@ struct input_path {
 struct lame_session {
   struct libseat *seat;
   struct lame_output *output;
+#ifdef LAME_GPU
+  struct lame_renderer *renderer;
+  bool renderer_attempted;
+#endif
   struct libinput *input;
   struct xkb_state *keyboard;
   struct input_fd inputs[max_devices];
@@ -440,8 +447,28 @@ static int open_output(struct lame_session *session, bool probe) {
     return fail(session, "open DRM device through libseat");
   const char *connector =
     session->selected_connector[0] ? session->selected_connector : session->connector;
-  struct lame_output *output = lame_output_open(
-    session->drm_fd, connector, session->mode, session->output, session->power_requested, probe);
+  struct lame_output *output = NULL;
+#ifdef LAME_GPU
+  bool first = !session->renderer_attempted;
+  session->renderer_attempted = true;
+  if (first) {
+    session->renderer = lame_renderer_create(session->drm_fd);
+    if (!session->renderer)
+      fprintf(stderr, "KMS using CPU rendering: %s\n", strerror(errno));
+  }
+  if (session->renderer) {
+    output = lame_output_open_gpu(session->drm_fd, connector, session->mode, session->output,
+                                  session->power_requested, probe, session->renderer);
+    if (!output && first) {
+      fprintf(stderr, "KMS GPU scanout unavailable, using CPU rendering: %s\n", strerror(errno));
+      lame_renderer_destroy(session->renderer);
+      session->renderer = NULL;
+    }
+  }
+  if (!session->renderer)
+#endif
+    output = lame_output_open(session->drm_fd, connector, session->mode, session->output,
+                              session->power_requested, probe);
   if (!output) {
     int error = errno;
     close_drm(session);
@@ -558,6 +585,9 @@ int lame_session_close(struct lame_session *session) {
   stop_input(session);
   int error = release_output(session, true) < 0 ? errno : 0;
   lame_output_destroy(session->output);
+#ifdef LAME_GPU
+  lame_renderer_destroy(session->renderer);
+#endif
 #if defined(__FreeBSD__)
   if (session->devd >= 0)
     close(session->devd);
@@ -948,15 +978,36 @@ int lame_session_can_present(const struct lame_session *session) {
     !session->resume_pending && lame_output_can_present(session->output);
 }
 
+static int presentation_error(struct lame_session *session) {
+  int error = errno;
+  uint64_t now;
+  if (monotonic_time(&now) < 0)
+    return fail(session, "read the KMS presentation clock");
+  errno = error;
+  return handle_display_error(session, now, "submit KMS page flip");
+}
+
 int lame_session_present(struct lame_session *session, const uint32_t *pixels,
                          int cursor_x, int cursor_y) {
-  if (lame_output_present(session->output, pixels, cursor_x, cursor_y) < 0) {
-    int error = errno;
-    uint64_t now;
-    if (monotonic_time(&now) < 0)
-      return fail(session, "read the KMS presentation clock");
-    errno = error;
-    return handle_display_error(session, now, "submit KMS page flip");
-  }
+  if (lame_output_present(session->output, pixels, cursor_x, cursor_y) < 0)
+    return presentation_error(session);
   return 0;
 }
+
+#ifdef LAME_GPU
+struct lame_renderer *lame_session_renderer(const struct lame_session *session) {
+  return session->renderer;
+}
+
+int lame_session_begin_gpu(struct lame_session *session) {
+  if (lame_output_begin_gpu(session->output) < 0)
+    return fail(session, "begin GPU rendering");
+  return 0;
+}
+
+int lame_session_present_gpu(struct lame_session *session, int cursor_x, int cursor_y) {
+  if (lame_output_present_gpu(session->output, cursor_x, cursor_y) < 0)
+    return presentation_error(session);
+  return 0;
+}
+#endif

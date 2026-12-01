@@ -5,9 +5,17 @@
 #include <stdint.h>
 
 struct lame_output;
+struct lame_renderer;
 
 struct lame_output *lame_output_open(int fd, const char *connector, const char *mode,
                                     const struct lame_output *previous, bool power, bool probe);
+#ifdef LAME_GPU
+struct lame_output *lame_output_open_gpu(int fd, const char *connector, const char *mode,
+                                        const struct lame_output *previous, bool power, bool probe,
+                                        struct lame_renderer *renderer);
+int lame_output_begin_gpu(struct lame_output *output);
+int lame_output_present_gpu(struct lame_output *output, int cursor_x, int cursor_y);
+#endif
 int lame_output_release(struct lame_output *output, bool restore, bool drain_flip);
 void lame_output_destroy(struct lame_output *output);
 void lame_output_inherit_restore(struct lame_output *output, struct lame_output *previous);
