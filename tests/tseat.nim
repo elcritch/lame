@@ -1081,6 +1081,10 @@ suite "Wayland pointer constraints":
     withSeat(display, path):
       display.enableRelativePointer()
       display.enablePointerConstraints()
+      var theme = default(CursorTheme)
+      theme[0] =
+        CursorImage(frame: ShmFrame(width: 1, height: 1, pixels: @[0xffffffff'u32]))
+      display.setCursorTheme(theme)
       display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
       let peer = connectClient(path)
       defer:
@@ -1104,10 +1108,12 @@ suite "Wayland pointer constraints":
       discard peer.event(pointerId, 0)
       check peer.peekHeader().isNone
       check display.pointerState().visible
+      check display.composeCursor().frame.pixels == @[0xffffffff'u32]
       display.sendInput(point(pointerMotion, 2, 2))
       peer.receive(display)
       discard peer.event(lock, 0)
       check not display.pointerState().visible
+      check display.composeCursor().frame.pixels.len == 0
       display.sendInput(point(pointerMotion, 7, 7))
       display.sendInput InputEvent(
         kind: pointerRelativeMotion,
@@ -1144,6 +1150,9 @@ suite "Wayland pointer constraints":
       check cursor.visible
       check int32(cursor.x) == 3 * 256
       check int32(cursor.y) == 4 * 256
+      let overlay = display.composeCursor()
+      check overlay.x == 3 and overlay.y == 4
+      check overlay.frame.pixels == @[0xffffffff'u32]
 
   test "confinement intersects the input region and cannot skip a subtracted hole":
     withSeat(display, path):
