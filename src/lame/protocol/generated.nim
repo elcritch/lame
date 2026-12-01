@@ -1106,6 +1106,25 @@ const interfaces* = [
         ArgumentInfo(name: "dy_unaccel", kind: akFixed),
       ]),
     ]),
+  InterfaceInfo(name: "wp_alpha_modifier_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_surface", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "wp_alpha_modifier_surface_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "wp_alpha_modifier_surface_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_multiplier", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "factor", kind: akUint),
+      ]),
+    ],
+    events: @[
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1166,6 +1185,8 @@ func interfaceIndex(name: string): int =
   of "xdg_dialog_v1": 53
   of "zwp_relative_pointer_manager_v1": 54
   of "zwp_relative_pointer_v1": 55
+  of "wp_alpha_modifier_v1": 56
+  of "wp_alpha_modifier_surface_v1": 57
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -3677,3 +3698,37 @@ proc encodeZwpRelativePointerV1RelativeMotion*(
   result.addUint(cast[uint32](int32(dxUnaccel)))
   result.addUint(cast[uint32](int32(dyUnaccel)))
   result.finishMessage()
+
+type WpAlphaModifierV1DestroyRequest* = object
+
+proc decodeWpAlphaModifierV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): WpAlphaModifierV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = WpAlphaModifierV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type WpAlphaModifierV1GetSurfaceRequest* = object
+  id*: uint32
+  surface*: uint32
+
+proc decodeWpAlphaModifierV1GetSurface*(bytes: openArray[byte], fds: openArray[cint] = []): WpAlphaModifierV1GetSurfaceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = WpAlphaModifierV1GetSurfaceRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type WpAlphaModifierSurfaceV1DestroyRequest* = object
+
+proc decodeWpAlphaModifierSurfaceV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): WpAlphaModifierSurfaceV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = WpAlphaModifierSurfaceV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type WpAlphaModifierSurfaceV1SetMultiplierRequest* = object
+  factor*: uint32
+
+proc decodeWpAlphaModifierSurfaceV1SetMultiplier*(bytes: openArray[byte], fds: openArray[cint] = []): WpAlphaModifierSurfaceV1SetMultiplierRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = WpAlphaModifierSurfaceV1SetMultiplierRequest()
+  result.factor = readUint(bytes, pos)
+  finishRequest(bytes, pos)
