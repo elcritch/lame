@@ -22,7 +22,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential ca-certificates curl xz-utils pkg-config \
-            libseat-dev libdrm-dev libinput-dev libxkbcommon-dev
+            libseat-dev libdrm-dev libinput-dev libxkbcommon-dev \
+            libgbm-dev libegl-dev libgles-dev
       - name: Install Nimony
         run: sh tools/install-ci-nimony.sh "$RUNNER_TEMP/nimony-toolchain"
       - name: Build and test
@@ -41,7 +42,7 @@ jobs:
         with:
           release: '15.1'
           copyback: false
-          prepare: pkg install -y curl git pkgconf seatd libdrm libinput libxkbcommon
+          prepare: pkg install -y curl git pkgconf seatd libdrm libinput libxkbcommon mesa-libs libglvnd
           run: |
             set -eu
             toolchain=$(mktemp -d /tmp/lame-toolchain.XXXXXX)

@@ -21,8 +21,8 @@ for example in headless nested simple_shm; do
     -o:"$build/$example" "examples/$example.nim"
 done
 
-kms_cflags=$(pkg-config --cflags libseat libdrm libinput xkbcommon)
-kms_libs=$(pkg-config --libs libseat libdrm libinput xkbcommon)
+kms_cflags=$(pkg-config --cflags libseat libdrm libinput xkbcommon gbm egl glesv2)
+kms_libs=$(pkg-config --libs libseat libdrm libinput xkbcommon gbm egl glesv2)
 printf '\nBuilding standalone\n'
 "$nimony" c -d:release --path:src --nimcache:"$build/cache" \
   --passC:"$kms_cflags" --passL:"$kms_libs" \
@@ -32,7 +32,14 @@ printf '\nRunning the KMS lifecycle test\n'
 # pkg-config emits separate compiler and linker arguments.
 # shellcheck disable=SC2086
 "$cc" -std=gnu17 -Wall -Wextra -Werror $kms_cflags -Iexamples/kms \
-  examples/kms/output.c examples/kms/session.c \
+  examples/kms/output.c examples/kms/session.c examples/kms/renderer.c \
   tests/kms/mock_drm.c tests/kms/test_live_output.c \
   $kms_libs -o "$build/test-kms-output"
 "$build/test-kms-output"
+
+printf '\nBuilding the GPU renderer test\n'
+# Running this test requires access to a DRM device with a GBM/EGL renderer.
+# shellcheck disable=SC2086
+"$cc" -std=gnu17 -Wall -Wextra -Werror $kms_cflags -Iexamples \
+  examples/kms/renderer.c tests/kms/test_gpu_renderer.c \
+  $kms_libs -o "$build/test-gpu-renderer"
