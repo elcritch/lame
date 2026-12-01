@@ -64,6 +64,7 @@ proc mapWindow(
     clipboardVersion = 0'u32,
     bindSubcompositor = false,
     bindActivation = false,
+    xdgVersion = 1'u32,
 ) {.lameRaises.} =
   let globals = peer.discover(display)
   if bindSubcompositor:
@@ -72,7 +73,7 @@ proc mapWindow(
     )
   peer.bindGlobal(globalId(globals, "wl_compositor"), "wl_compositor", compositor)
   peer.bindGlobal(globalId(globals, "wl_shm"), "wl_shm", shmId)
-  peer.bindGlobal(globalId(globals, "xdg_wm_base"), "xdg_wm_base", wmBase)
+  peer.bindGlobal(globalId(globals, "xdg_wm_base"), "xdg_wm_base", wmBase, xdgVersion)
   peer.bindGlobal(
     globalId(globals, "wl_seat"), "wl_seat", seatId, version = seatVersion
   )
@@ -90,6 +91,10 @@ proc mapWindow(
     let name = peer.event(seatId, 1)
     pos = HeaderSize
     check name.readString(pos) == "seat0"
+  if xdgVersion >= 5:
+    discard peer.event(toplevel, 3) # wm_capabilities
+  if xdgVersion >= 4:
+    discard peer.event(toplevel, 2) # configure_bounds
   discard peer.event(toplevel, 0)
   let config = peer.event(shell, 0)
   pos = HeaderSize
@@ -445,7 +450,7 @@ suite "nested window management":
       check display.pixel(48, 32) == blue
       check display.pixel(108, 72) == 0
 
-  test "minimize hides the window until Alt+Tab restores it":
+  test "minimize suspends a version 6 window until Alt+Tab restores it":
     withSeatOutput(display, path, 240, 180, true):
       const red = 0xffaa0000'u32
       const blue = 0xff0000aa'u32
@@ -458,14 +463,15 @@ suite "nested window management":
       defer:
         upper.close()
       lower.mapWindow(display, 80, caps, 75, red)
-      upper.mapWindow(display, 60, caps, 40, blue)
+      upper.mapWindow(display, 60, caps, 40, blue, xdgVersion = 6)
       display.installKeymap()
       display.sendInput(InputEvent(kind: keyboardEnter))
       upper.receive(display)
       discard upper.expectConfigure(0, 0, [4'u32])
       upper.request(toplevel, 13) # set_minimized
       upper.exchange(display)
-      discard upper.expectConfigure(0, 0, [])
+      discard upper.expectConfigure(0, 0, [4'u32, 9])
+      discard upper.expectConfigure(0, 0, [9'u32])
       lower.receive(display)
       discard lower.expectConfigure(0, 0, [4'u32])
       check display.pixel(48, 32) == red
@@ -475,10 +481,11 @@ suite "nested window management":
       display.sendInput(InputEvent(kind: keyboardKey, code: 15, state: 0))
       display.sendInput(InputEvent(kind: keyboardKey, code: 56, state: 0))
       upper.receive(display)
+      discard upper.expectConfigure(0, 0, [])
       discard upper.expectConfigure(0, 0, [4'u32])
       check display.pixel(48, 32) == blue
 
-  test "a popup grabs keyboard focus and closes when the user clicks another client":
+  test "nested popup grabs follow submenu focus and dismiss when clicking another client":
     withSeatOutput(display, path, 240, 180, true):
       let caps = SeatPointer or SeatKeyboard
       display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
@@ -489,7 +496,7 @@ suite "nested window management":
       defer:
         upper.close()
       lower.mapWindow(display, 80, caps, 75)
-      upper.mapWindow(display, 60, caps, 40)
+      upper.mapWindow(display, 60, caps, 40, xdgVersion = 3)
       display.installKeymap()
       upper.request(seatId, 1, [keyboardId])
       upper.exchange(display)
@@ -537,6 +544,36 @@ suite "nested window management":
       display.click(0)
       upper.receive(display)
       discard upper.event(pointerId, 3)
+
+      const submenuCore = 19'u32
+      const submenuShell = 20'u32
+      const submenu = 21'u32
+      upper.request(positioner, 2, [1'u32, 1, 1, 1])
+      upper.request(compositor, 0, [submenuCore])
+      upper.request(wmBase, 2, [submenuShell, submenuCore])
+      upper.request(submenuShell, 2, [submenu, popupShell, positioner])
+      upper.request(submenu, 1, [seatId, serial]) # same grab, after button release
+      upper.request(submenuCore, 6)
+      upper.exchange(display)
+      discard upper.event(submenu, 0)
+      pos = HeaderSize
+      upper.request(submenuShell, 4, [upper.event(submenuShell, 0).readUint(pos)])
+      upper.request(submenuCore, 1, [buffer, 0, 0])
+      upper.request(submenuCore, 6)
+      upper.exchange(display)
+      discard upper.event(buffer, 0)
+      discard upper.event(keyboardId, 2)
+      pos = HeaderSize + 4
+      check upper.event(keyboardId, 1).readUint(pos) == submenuCore
+      discard upper.event(keyboardId, 4)
+      upper.request(submenu, 0)
+      upper.exchange(display)
+      discard upper.event(1, 1)
+      discard upper.event(keyboardId, 2)
+      pos = HeaderSize + 4
+      check upper.event(keyboardId, 1).readUint(pos) == popupCore
+      discard upper.event(keyboardId, 4)
+
       display.sendInput(point(pointerMotion, 20, 20))
       upper.receive(display)
       discard upper.event(pointerId, 1)

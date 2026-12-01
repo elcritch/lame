@@ -198,6 +198,8 @@ proc switchWindow(
       let next = scene.nextWindow(seat.selected)
       if next != nil:
         scene.restore(next)
+        for i in 0 ..< clients.len:
+          clients[i].updateSuspension()
         seat.selected = next
         scene.raiseWindow(next)
       refreshPointer(scene, seat, clients)

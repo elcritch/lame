@@ -258,7 +258,7 @@ proc moveWindow*(scene: Scene, root: Layer, x, y: int64) =
     return
   for i in 0 ..< scene.layers.len:
     let layer = scene.layers[i]
-    if layer.rootLayer() == root:
+    if layer == root or layer.subsurfaceRoot == root or layer.toplevel == root:
       layer.bounds.x += dx
       layer.bounds.y += dy
       layer.x += dx

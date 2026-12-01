@@ -24,6 +24,7 @@ type
     anchorRight*, anchorBottom*: bool
     right*, bottom*: int64
     positionGeneration*: uint32
+    popupBounds*: Rect
 
   Configure = object
     serial: uint32
@@ -32,7 +33,7 @@ type
   XdgMapping* = object
     phase: MappingPhase
     pending: seq[Configure]
-    acknowledged: WindowConfigure
+    acknowledged: Configure
 
 const
   XdgRole* = 0'u32
@@ -51,6 +52,7 @@ const
   XdgStateFullscreen* = 2'u32
   XdgStateResizing* = 3'u32
   XdgStateActivated* = 4'u32
+  XdgStateSuspended* = 9'u32
   MaxPendingConfigures* = 256
 
 func needsConfigure*(mapping: XdgMapping): bool {.inline.} =
@@ -75,8 +77,8 @@ proc sentConfigure*(
 proc acknowledge*(mapping: var XdgMapping, serial: uint32): bool =
   for i in 0 ..< mapping.pending.len:
     if mapping.pending[i].serial == serial:
-      mapping.acknowledged = mapping.pending[i].window
-      mapping.acknowledged.acknowledged = true
+      mapping.acknowledged = mapping.pending[i]
+      mapping.acknowledged.window.acknowledged = true
       for j in i + 1 ..< mapping.pending.len:
         mapping.pending[j - i - 1] = mapping.pending[j]
       mapping.pending.setLen(mapping.pending.len - i - 1)
@@ -85,9 +87,18 @@ proc acknowledge*(mapping: var XdgMapping, serial: uint32): bool =
       return true
   false
 
+func upcomingConfigure*(mapping: XdgMapping, serial: uint32): WindowConfigure =
+  if serial != 0:
+    if mapping.acknowledged.serial == serial:
+      return mapping.acknowledged.window
+    for i in 0 ..< mapping.pending.len:
+      if mapping.pending[i].serial == serial:
+        return mapping.pending[i].window
+  WindowConfigure()
+
 proc takeConfigure*(mapping: var XdgMapping): WindowConfigure =
-  result = mapping.acknowledged
-  mapping.acknowledged = WindowConfigure()
+  result = mapping.acknowledged.window
+  mapping.acknowledged = Configure()
 
 proc commitBuffer*(mapping: var XdgMapping, hasBuffer: bool) =
   if hasBuffer:
@@ -110,6 +121,9 @@ type XdgPositioner* = object
   anchorRect*: Rect
   anchor*, gravity*, adjustments*: uint32
   offsetX*, offsetY*: int64
+  reactive*: bool
+  parentWidth*, parentHeight*: int64
+  parentSerial*: uint32
 
 const
   XdgNotTopmostPopup* = 2'u32
@@ -126,6 +140,17 @@ func anchorFits*(rules: XdgPositioner, parent: Rect): bool =
   let anchor = rules.anchorRect
   anchor.x >= 0 and anchor.y >= 0 and anchor.x + anchor.width <= parent.width and
     anchor.y + anchor.height <= parent.height
+
+func clampAnchor*(rules: var XdgPositioner, parent: Rect) =
+  let anchor = rules.anchorRect
+  let x = clamp(anchor.x, 0'i64, parent.width - 1)
+  let y = clamp(anchor.y, 0'i64, parent.height - 1)
+  rules.anchorRect = Rect(
+    x: x,
+    y: y,
+    width: clamp(anchor.x + anchor.width - x, 1'i64, parent.width - x),
+    height: clamp(anchor.y + anchor.height - y, 1'i64, parent.height - y),
+  )
 
 func anchored(start, size, direction: int64): int64 =
   start + (direction + 1) * size div 2

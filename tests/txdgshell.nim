@@ -22,7 +22,9 @@ const
   pool = 10'u32
   buffer = 11'u32
 
-template withShellClient(peer, display, body: untyped) {.untypedTemplate.} =
+template withShellClientVersion(
+    peer, display, xdgVersion, body: untyped
+) {.untypedTemplate.} =
   block:
     let dir = createTempDir("lame-xdg-", "")
     defer:
@@ -35,25 +37,35 @@ template withShellClient(peer, display, body: untyped) {.untypedTemplate.} =
     defer:
       peer.close()
 
-    let globals = peer.discover(display)
+    let globals {.inject.} = peer.discover(display)
     peer.bindGlobal(
       globalId(globals, "wl_subcompositor"), "wl_subcompositor", subcompositorId
     )
     peer.bindGlobal(globalId(globals, "wl_compositor"), "wl_compositor", 4, version = 4)
     peer.bindGlobal(globalId(globals, "wl_shm"), "wl_shm", shmId)
-    peer.bindGlobal(globalId(globals, "xdg_wm_base"), "xdg_wm_base", wmBase)
+    peer.bindGlobal(globalId(globals, "xdg_wm_base"), "xdg_wm_base", wmBase, xdgVersion)
     peer.request(4, 0, [core])
     peer.exchange(display)
     discard peer.event(shmId, 0)
     discard peer.event(shmId, 0)
     body
 
-template withToplevel(peer, display, body: untyped) {.untypedTemplate.} =
-  withShellClient(peer, display):
+template withShellClient(peer, display, body: untyped) {.untypedTemplate.} =
+  withShellClientVersion(peer, display, 1'u32):
+    body
+
+template withToplevelVersion(
+    peer, display, xdgVersion, body: untyped
+) {.untypedTemplate.} =
+  withShellClientVersion(peer, display, xdgVersion):
     peer.request(wmBase, 2, [shell, core])
     peer.request(shell, 1, [toplevel])
     peer.exchange(display)
     check peer.peekHeader().isNone
+    body
+
+template withToplevel(peer, display, body: untyped) {.untypedTemplate.} =
+  withToplevelVersion(peer, display, 1'u32):
     body
 
 proc configure(
@@ -117,7 +129,7 @@ proc mapParent(peer: Transport, display: DisplayServer) {.lameRaises.} =
   discard peer.event(buffer, 0)
 
 proc requestPopup(
-    peer: Transport, surface, parent, x, y, width, height: uint32
+    peer: Transport, surface, parent, x, y, width, height: uint32, reactive = false
 ) {.lameRaises.} =
   let shell = surface + 1
   let positioner = surface + 2
@@ -129,12 +141,16 @@ proc requestPopup(
   peer.request(positioner, 2, [x, y, 1'u32, 1'u32])
   peer.request(positioner, 3, [5'u32]) # top-left anchor
   peer.request(positioner, 4, [8'u32]) # bottom-right gravity
+  if reactive:
+    peer.request(positioner, 5, [1'u32]) # slide horizontally
+    peer.request(positioner, 7) # set_reactive
   peer.request(shell, 2, [popup, parent, positioner])
   peer.request(positioner, 0) # the role must retain a snapshot of the rules
   peer.request(surface, 6)
 
-proc ackPopup(peer: Transport, surface, x, y, width, height: uint32) {.lameRaises.} =
-  discard peer.event(1, 1) # delete_id for the positioner
+proc expectPopupConfigure(
+    peer: Transport, surface, x, y, width, height: uint32
+): uint32 {.lameRaises.} =
   let bounds = peer.event(surface + 3, 0)
   var pos = HeaderSize
   check readUint(bounds, pos) == x
@@ -143,7 +159,13 @@ proc ackPopup(peer: Transport, surface, x, y, width, height: uint32) {.lameRaise
   check readUint(bounds, pos) == height
   let configureEvent = peer.event(surface + 1, 0)
   pos = HeaderSize
-  peer.request(surface + 1, 4, [readUint(configureEvent, pos)])
+  readUint(configureEvent, pos)
+
+proc ackPopup(peer: Transport, surface, x, y, width, height: uint32) {.lameRaises.} =
+  discard peer.event(1, 1) # delete_id for the positioner
+  peer.request(
+    surface + 1, 4, [peer.expectPopupConfigure(surface, x, y, width, height)]
+  )
 
 proc expectFrame(peer: Transport, id, time: uint32) {.lameRaises.} =
   let done = peer.event(id, 0)
@@ -674,3 +696,229 @@ suite "xdg popups and framebuffer composition":
     rules.anchor = 3
     let cropped = rules.placePopup(0, 0, 4, 4)
     check cropped.x == 3 and cropped.width == 1
+
+suite "xdg-shell version 3 popup positioning":
+  test "multiple reposition events preserve geometry until each acknowledged commit":
+    withToplevelVersion(peer, display, 3'u32):
+      peer.mapParent(display)
+      peer.requestPopup(12, shell, 0, 0, 2, 2)
+      peer.exchange(display)
+      peer.ackPopup(12, 0, 0, 2, 2)
+      const green = 0xff00ff00'u32
+      const red = 0xffff0000'u32
+      peer.createBuffer(16, 17, 2, 2, green)
+      peer.request(12, 1, [17'u32, 0, 0])
+      peer.request(12, 6)
+      peer.exchange(display)
+      discard peer.event(17, 0)
+
+      peer.requestPopup(18, 13, 1, 1, 1, 1)
+      peer.exchange(display)
+      peer.ackPopup(18, 1, 1, 1, 1)
+      peer.createBuffer(22, 23, color = red)
+      peer.request(18, 1, [23'u32, 0, 0])
+      peer.request(18, 6)
+      peer.exchange(display)
+      discard peer.event(23, 0)
+      let initial = display.compose()
+      check initial.pixels[0] == green
+      check initial.pixels[7] == red
+
+      peer.request(wmBase, 1, [24'u32])
+      peer.request(24, 1, [2'u32, 2])
+      peer.request(24, 2, [1'u32, 0, 1, 1])
+      peer.request(24, 3, [5'u32])
+      peer.request(24, 4, [8'u32])
+      peer.request(15, 2, [24'u32, 0])
+      peer.request(24, 2, [2'u32, 1, 1, 1])
+      peer.request(15, 2, [24'u32, 914])
+      peer.request(24, 0)
+      peer.exchange(display)
+      var pos = HeaderSize
+      check peer.event(15, 2).readUint(pos) == 0
+      let first = peer.expectPopupConfigure(12, 1, 0, 2, 2)
+      pos = HeaderSize
+      check peer.event(15, 2).readUint(pos) == 914
+      let second = peer.expectPopupConfigure(12, 2, 1, 2, 2)
+      discard peer.event(1, 1)
+      check first != second
+      check display.compose().pixels == initial.pixels
+      peer.request(13, 4, [first])
+      peer.exchange(display)
+      check display.compose().pixels == initial.pixels
+      peer.request(12, 6)
+      peer.exchange(display)
+      let moved = display.compose()
+      check moved.pixels[1] == green
+      check moved.pixels[8] == red
+      peer.request(13, 4, [second])
+      peer.request(12, 6)
+      peer.exchange(display)
+      let movedAgain = display.compose()
+      check movedAgain.pixels[8] == green
+      check movedAgain.pixels[15] == red
+      check peer.peekHeader().isNone
+
+  test "reactive popups reconstrain to a changed output and to a smaller parent":
+    withToplevelVersion(peer, display, 3'u32):
+      peer.mapParent(display)
+      peer.requestPopup(12, shell, 3, 1, 3, 1, reactive = true)
+      peer.exchange(display)
+      peer.ackPopup(12, 3, 1, 3, 1)
+      const green = 0xff00ff00'u32
+      peer.createBuffer(16, 17, 3, 1, green)
+      peer.request(12, 1, [17'u32, 0, 0])
+      peer.request(12, 6)
+      peer.exchange(display)
+      discard peer.event(17, 0)
+
+      display.setOutputMode(5, 4)
+      peer.exchange(display)
+      let outputChange = peer.expectPopupConfigure(12, 2, 1, 3, 1)
+      check display.compose().pixels[7] == 0xff0000ff'u32
+      peer.request(13, 4, [outputChange])
+      peer.request(12, 6)
+      peer.exchange(display)
+      check display.compose().pixels[7] == green
+
+      peer.request(shell, 3, [0'u32, 0, 2, 3]) # shrink the parent's geometry
+      peer.request(core, 6)
+      peer.exchange(display)
+      let parentChange = peer.expectPopupConfigure(12, 1, 1, 3, 1)
+      peer.request(13, 4, [parentChange])
+      peer.request(12, 6)
+      peer.exchange(display)
+      check display.compose().pixels[6] == green
+      check peer.peekHeader().isNone
+
+  test "a reposition uses the parent size and outstanding parent configure":
+    withToplevelVersion(peer, display, 3'u32):
+      peer.mapParent(display)
+      peer.requestPopup(12, shell, 1, 1, 1, 1)
+      peer.exchange(display)
+      peer.ackPopup(12, 1, 1, 1, 1)
+      const green = 0xff00ff00'u32
+      peer.createBuffer(16, 17, color = green)
+      peer.request(12, 1, [17'u32, 0, 0])
+      peer.request(12, 6)
+      peer.exchange(display)
+      discard peer.event(17, 0)
+
+      peer.request(toplevel, 11, [0'u32]) # fullscreen
+      peer.exchange(display)
+      discard peer.event(toplevel, 0)
+      var pos = HeaderSize
+      let parentChange = peer.event(shell, 0).readUint(pos)
+      peer.request(shell, 4, [parentChange])
+      peer.request(wmBase, 1, [18'u32])
+      peer.request(18, 1, [1'u32, 1])
+      peer.request(18, 2, [4'u32, 1, 1, 1])
+      peer.request(18, 3, [5'u32])
+      peer.request(18, 4, [8'u32])
+      peer.request(18, 8, [5'u32, 3])
+        # future window geometry, smaller than the configure
+      peer.request(18, 9, [parentChange])
+      peer.request(15, 2, [18'u32, 99])
+      peer.exchange(display)
+      pos = HeaderSize
+      check peer.event(15, 2).readUint(pos) == 99
+      let popupChange = peer.expectPopupConfigure(12, 4, 1, 1, 1)
+      peer.createBuffer(19, 20, 5, 2, 0xff0000ff'u32)
+      peer.request(core, 1, [20'u32, 0, 0])
+      peer.request(core, 6)
+      peer.request(13, 4, [popupChange])
+      peer.request(12, 6)
+      peer.exchange(display)
+      discard peer.event(20, 0)
+      check display.compose().pixels[16] == green
+      check peer.peekHeader().isNone
+
+  test "version 2 rejects version 3 positioner requests":
+    withToplevelVersion(peer, display, 2'u32):
+      peer.request(wmBase, 1, [10'u32])
+      peer.request(10, 7)
+      peer.exchange(display)
+      peer.expectProtocolError(1, 1)
+
+suite "xdg-shell version 6 and decorations":
+  test "initial configure reports capabilities, size bounds and client-side decorations":
+    withToplevelVersion(peer, display, 6'u32):
+      const manager = 10'u32
+      const decoration = 11'u32
+      peer.bindGlobal(
+        globalId(globals, "zxdg_decoration_manager_v1"),
+        "zxdg_decoration_manager_v1",
+        manager,
+      )
+      peer.request(manager, 1, [decoration, toplevel])
+      peer.request(decoration, 1, [2'u32]) # server-side preference
+      peer.request(core, 6)
+      peer.exchange(display)
+      var pos = HeaderSize
+      let capabilities = peer.event(toplevel, 3).readArray(pos)
+      check capabilities.len == 8
+      pos = 0
+      check capabilities.readUint(pos) == 2
+      check capabilities.readUint(pos) == 3
+      pos = HeaderSize
+      let bounds = peer.event(toplevel, 2)
+      check bounds.readUint(pos) == 6
+      check bounds.readUint(pos) == 4
+      pos = HeaderSize
+      check peer.event(decoration, 0).readUint(pos) == 1
+      discard peer.event(toplevel, 0)
+      pos = HeaderSize
+      peer.request(shell, 4, [peer.event(shell, 0).readUint(pos)])
+      peer.createBuffer(12, 13, 4, 3)
+      peer.request(core, 1, [13'u32, 0, 0])
+      peer.request(core, 6)
+      peer.request(manager, 0)
+      peer.request(decoration, 2) # unset mode after destroying the manager
+      peer.exchange(display)
+      discard peer.event(13, 0)
+      discard peer.event(1, 1)
+      pos = HeaderSize
+      check peer.event(decoration, 0).readUint(pos) == 1
+      discard peer.event(toplevel, 0)
+      pos = HeaderSize
+      peer.request(shell, 4, [peer.event(shell, 0).readUint(pos)])
+      peer.request(core, 6)
+
+      display.setOutputMode(5, 4)
+      peer.exchange(display)
+      pos = HeaderSize
+      let resized = peer.event(toplevel, 2)
+      check resized.readUint(pos) == 5
+      check resized.readUint(pos) == 4
+      discard peer.event(toplevel, 0)
+      discard peer.event(shell, 0)
+      peer.request(decoration, 0)
+      peer.request(toplevel, 0)
+      peer.exchange(display)
+      discard peer.event(1, 1)
+      discard peer.event(1, 1)
+      check peer.peekHeader().isNone
+
+  test "the decoration must be destroyed before its toplevel":
+    withToplevel(peer, display):
+      peer.bindGlobal(
+        globalId(globals, "zxdg_decoration_manager_v1"),
+        "zxdg_decoration_manager_v1",
+        10,
+      )
+      peer.request(10, 1, [11'u32, toplevel])
+      peer.request(toplevel, 0)
+      peer.exchange(display)
+      peer.expectProtocolError(11, 2)
+
+  test "invalid decoration mode is rejected":
+    withToplevel(peer, display):
+      peer.bindGlobal(
+        globalId(globals, "zxdg_decoration_manager_v1"),
+        "zxdg_decoration_manager_v1",
+        10,
+      )
+      peer.request(10, 1, [11'u32, toplevel])
+      peer.request(11, 1, [3'u32])
+      peer.exchange(display)
+      peer.expectProtocolError(11, 3)
