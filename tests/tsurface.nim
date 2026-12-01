@@ -71,6 +71,28 @@ proc checkProtocolError(peer: Transport, objectId, code: uint32) {.lameRaises.} 
   check readString(event, pos).len > 0
 
 suite "core surface attachments and resource lifetime":
+  test "surface version 6 applies the committed buffer offset":
+    withSurfaceVersion(peer, server, commits, 6'u32):
+      peer.request(5, 10, [2'u32, cast[uint32](-3'i32)])
+      peer.request(5, 6)
+      peer.exchange(server)
+      discard peer.event(7, 0)
+      require commits.len == 1
+      check commits[0].x == 2 and commits[0].y == -3
+
+      peer.request(5, 1, [7'u32, 0, 0])
+      peer.request(5, 6)
+      peer.exchange(server)
+      discard peer.event(7, 0)
+      require commits.len == 2
+      check commits[1].x == 0 and commits[1].y == 0
+
+  test "surface version 5 rejects a nonzero offset in attach":
+    withSurfaceVersion(peer, server, commits, 5'u32):
+      peer.request(5, 1, [7'u32, 1, 0])
+      peer.exchange(server)
+      peer.checkProtocolError(5, 3)
+
   test "single-pixel buffers are ordinary releasable Wayland buffers":
     let dir = createTempDir("lame-pixel-", "")
     defer:

@@ -241,6 +241,7 @@ const
   WlInvalidScale = 0'u32
   WlInvalidTransform = 1'u32
   WlInvalidSize = 2'u32
+  WlInvalidOffset = 3'u32
   WlDefunctRole = 4'u32
   ViewportExists = 0'u32
   ViewportBadValue = 0'u32
@@ -426,10 +427,12 @@ func advertises(c: Client, kind: Kind): bool =
 func globalVersion(c: Client, kind: Kind): uint32 =
   case kind
   of compositor:
-    4'u32
+    6'u32
   of xdgWmBase:
     6'u32
   of output:
+    4'u32
+  of shmGlobal:
     2'u32
   of inputSeat:
     5'u32
@@ -514,6 +517,9 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
     c.send encodeWlOutputGeometry(id, 0, 0, 0, 0, 0, "Lame", "Virtual output", 0)
     if bound.version >= 2:
       c.send encodeWlOutputScale(id, OutputScale)
+    if bound.version >= 4:
+      c.send encodeWlOutputName(id, "LAME-1")
+      c.send encodeWlOutputDescription(id, "Lame virtual output")
     c.sendOutputMode(bound)
     for i in 0 ..< c.mappedSurfaces.len:
       let core = c.mappedSurfaces[i]
@@ -747,6 +753,8 @@ proc takePending(core: Resource): SurfaceState =
   )
   core.attaching = false
   core.pendingBuffer = nil
+  core.x = 0
+  core.y = 0
   core.inputRegionChanged = false
   core.pendingInputRegion = nil
 
@@ -768,6 +776,10 @@ proc cacheSurface(c: Client, core: Resource) {.lameRaises.} =
       core.cachedState.dx = 0
       core.cachedState.dy = 0
       core.cachedState.resetOffset = true
+  elif core.version >= 5 and
+      (not core.cachedState.attaching or core.cachedState.buffer != nil):
+    core.cachedState.dx += pending.dx
+    core.cachedState.dy += pending.dy
   if pending.inputRegionChanged:
     core.cachedState.inputRegionChanged = true
     core.cachedState.inputRegion = pending.inputRegion
@@ -832,6 +844,9 @@ proc applySurfaceState(
     c.hideSurface(core)
     c.scene.remove(core.layer)
     core.content = Rect()
+  elif core.version >= 5 and core.hasBuffer:
+    core.content.x += state.dx
+    core.content.y += state.dy
   if core.layer != nil:
     if core.layer.visible() and (
       core.layer.scale != state.scale or core.layer.transform != state.transform or
@@ -2840,6 +2855,11 @@ proc handleSurface(
   case name
   of "attach":
     let req = packet.decode(decodeWlSurfaceAttach)
+    if resource.version >= 5 and (req.x != 0 or req.y != 0):
+      fail(
+        resource.id, WlInvalidOffset,
+        "use wl_surface.offset with surface version 5 or later",
+      )
     let attached = c.nullable(req.buffer, buffer)
     if attached != nil and resource.xdgSurfaceId != 0:
       if resource.role == toplevelRole and resource.roleId != 0:
@@ -2858,9 +2878,14 @@ proc handleSurface(
           resource.xdgSurfaceId, XdgUnconfiguredBuffer, "ack configure before attaching"
         )
     resource.pendingBuffer = attached
+    if resource.version < 5:
+      resource.x = req.x
+      resource.y = req.y
+    resource.attaching = true
+  of "offset":
+    let req = packet.decode(decodeWlSurfaceOffset)
     resource.x = req.x
     resource.y = req.y
-    resource.attaching = true
   of "commit":
     discard packet.decode(decodeWlSurfaceCommit)
     c.commitSurface(resource, onCommit)
@@ -3203,6 +3228,9 @@ proc dispatch(
       let id = packet.decode(decodeWlCompositorCreateSurface).id
       let core = c.register(id, surface, resource.version)
       core.pendingScale = 1
+      if core.version >= 6:
+        c.send encodeWlSurfacePreferredBufferScale(id, OutputScale)
+        c.send encodeWlSurfacePreferredBufferTransform(id, 0)
       if c.seat != nil or c.scene.presentationEnabled:
         core.identity = SurfaceIdentity(clientId: c.id, surfaceId: id, alive: true)
     else:
@@ -3256,8 +3284,12 @@ proc dispatch(
     discard packet.decode(decodeZwpLinuxDmabufFeedbackV1Destroy)
     c.retire(resource.id)
   of shmGlobal:
-    let req = packet.decode(decodeWlShmCreatePool)
-    c.register(req.id, shmPool).pool = initShmPool(req.fd, req.size)
+    if name == "release":
+      discard packet.decode(decodeWlShmRelease)
+      c.retire(resource.id)
+    else:
+      let req = packet.decode(decodeWlShmCreatePool)
+      c.register(req.id, shmPool).pool = initShmPool(req.fd, req.size)
   of shmPool:
     case name
     of "create_buffer":
@@ -3369,7 +3401,11 @@ proc dispatch(
     if resource.inhibition != nil:
       dec resource.inhibition.count
     c.retire(resource.id)
-  of callback, output, presentationFeedback:
+  of output:
+    discard packet.decode(decodeWlOutputRelease)
+    c.outputs.removeDevice(resource.id)
+    c.retire(resource.id)
+  of callback, presentationFeedback:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
 
 proc dispatchAvailable(c: Client, onCommit: CommitHandler) {.lameRaises.} =

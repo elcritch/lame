@@ -17,6 +17,40 @@ import lame/private/oscompat
 import fixtures/localclient
 
 suite "Wayland display over a Unix socket":
+  test "output v4 publishes its name and description and releases cleanly":
+    let dir = createTempDir("lame-output-", "")
+    defer:
+      removeDir(dir)
+    let path = dir / "display"
+    let display = newDisplayServer(path)
+    defer:
+      display.close()
+    let peer = connectClient(path)
+    defer:
+      peer.close()
+    let globals = peer.discover(display)
+    peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", 3, version = 4)
+    peer.exchange(display)
+    discard peer.event(3, 0)
+    discard peer.event(3, 3)
+    let name = peer.event(3, 4)
+    var pos = HeaderSize
+    check name.readString(pos) == "LAME-1"
+    let description = peer.event(3, 5)
+    pos = HeaderSize
+    check description.readString(pos).len > 0
+    discard peer.event(3, 1)
+    discard peer.event(3, 2)
+
+    peer.request(3, 0)
+    peer.exchange(display)
+    let deleted = peer.event(1, 1)
+    pos = HeaderSize
+    check deleted.readUint(pos) == 3
+    display.setOutputMode(800, 600)
+    peer.exchange(display)
+    check peer.peekHeader().isNone
+
   test "two clients can discover globals, bind an output and reuse the same IDs":
     let dir = createTempDir("lame-", "")
     defer:
@@ -166,7 +200,7 @@ suite "Wayland display over a Unix socket":
     defer:
       faulty.close()
     let globals = faulty.discover(display)
-    faulty.bindGlobal(globalId(globals, "wl_output"), "wl_output", 3, version = 3)
+    faulty.bindGlobal(globalId(globals, "wl_output"), "wl_output", 3, version = 5)
     faulty.exchange(display)
     let err = faulty.event(1, 0)
     var offset = HeaderSize

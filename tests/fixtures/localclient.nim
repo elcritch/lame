@@ -77,8 +77,10 @@ proc discover*(
     let version = readUint(bytes, pos)
     case iface
     of "wl_compositor":
-      assert version == 4
+      assert version == 6
     of "wl_output":
+      assert version == 4
+    of "wl_shm":
       assert version == 2
     of "wl_seat":
       assert version == 5
@@ -148,6 +150,9 @@ proc attachFixture*(
   peer.exchange(server)
   discard peer.event(4, 0) # ARGB8888
   discard peer.event(4, 0) # XRGB8888
+  if version >= 6:
+    discard peer.event(5, 2) # preferred_buffer_scale
+    discard peer.event(5, 3) # preferred_buffer_transform
   let deleted = peer.event(1, 1)
   var pos = HeaderSize
   assert readUint(deleted, pos) == 6
