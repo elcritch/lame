@@ -718,6 +718,85 @@ const interfaces* = [
         ArgumentInfo(name: "token", kind: akUint),
       ]),
     ]),
+  InterfaceInfo(name: "zwp_linux_dmabuf_v1", version: 5,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "create_params", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "params_id", kind: akNewId, interfaceName: "zwp_linux_buffer_params_v1"),
+      ]),
+      MessageInfo(name: "get_default_feedback", opcode: 2, since: 4, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_linux_dmabuf_feedback_v1"),
+      ]),
+      MessageInfo(name: "get_surface_feedback", opcode: 3, since: 4, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_linux_dmabuf_feedback_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "format", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "format", kind: akUint),
+      ]),
+      MessageInfo(name: "modifier", opcode: 1, since: 3, args: @[
+        ArgumentInfo(name: "format", kind: akUint),
+        ArgumentInfo(name: "modifier_hi", kind: akUint),
+        ArgumentInfo(name: "modifier_lo", kind: akUint),
+      ]),
+    ]),
+  InterfaceInfo(name: "zwp_linux_buffer_params_v1", version: 5,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "add", opcode: 1, since: 1, fdCount: 1, args: @[
+        ArgumentInfo(name: "fd", kind: akFd),
+        ArgumentInfo(name: "plane_idx", kind: akUint),
+        ArgumentInfo(name: "offset", kind: akUint),
+        ArgumentInfo(name: "stride", kind: akUint),
+        ArgumentInfo(name: "modifier_hi", kind: akUint),
+        ArgumentInfo(name: "modifier_lo", kind: akUint),
+      ]),
+      MessageInfo(name: "create", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+        ArgumentInfo(name: "format", kind: akUint),
+        ArgumentInfo(name: "flags", kind: akUint, enumName: "flags"),
+      ]),
+      MessageInfo(name: "create_immed", opcode: 3, since: 2, args: @[
+        ArgumentInfo(name: "buffer_id", kind: akNewId, interfaceName: "wl_buffer"),
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+        ArgumentInfo(name: "format", kind: akUint),
+        ArgumentInfo(name: "flags", kind: akUint, enumName: "flags"),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "created", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "buffer", kind: akNewId, interfaceName: "wl_buffer"),
+      ]),
+      MessageInfo(name: "failed", opcode: 1, since: 1),
+    ]),
+  InterfaceInfo(name: "zwp_linux_dmabuf_feedback_v1", version: 5,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "done", opcode: 0, since: 1),
+      MessageInfo(name: "format_table", opcode: 1, since: 1, fdCount: 1, args: @[
+        ArgumentInfo(name: "fd", kind: akFd),
+        ArgumentInfo(name: "size", kind: akUint),
+      ]),
+      MessageInfo(name: "main_device", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "device", kind: akArray),
+      ]),
+      MessageInfo(name: "tranche_done", opcode: 3, since: 1),
+      MessageInfo(name: "tranche_target_device", opcode: 4, since: 1, args: @[
+        ArgumentInfo(name: "device", kind: akArray),
+      ]),
+      MessageInfo(name: "tranche_formats", opcode: 5, since: 1, args: @[
+        ArgumentInfo(name: "indices", kind: akArray),
+      ]),
+      MessageInfo(name: "tranche_flags", opcode: 6, since: 1, args: @[
+        ArgumentInfo(name: "flags", kind: akUint, enumName: "tranche_flags"),
+      ]),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -750,6 +829,9 @@ func interfaceIndex(name: string): int =
   of "xdg_surface": 25
   of "xdg_toplevel": 26
   of "xdg_popup": 27
+  of "zwp_linux_dmabuf_v1": 28
+  of "zwp_linux_buffer_params_v1": 29
+  of "zwp_linux_dmabuf_feedback_v1": 30
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -2444,4 +2526,193 @@ proc encodeXdgPopupRepositioned*(
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 2)
   result.addUint(token)
+  result.finishMessage()
+
+type ZwpLinuxDmabufV1DestroyRequest* = object
+
+proc decodeZwpLinuxDmabufV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLinuxDmabufV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpLinuxDmabufV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpLinuxDmabufV1CreateParamsRequest* = object
+  paramsId*: uint32
+
+proc decodeZwpLinuxDmabufV1CreateParams*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLinuxDmabufV1CreateParamsRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpLinuxDmabufV1CreateParamsRequest()
+  result.paramsId = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpLinuxDmabufV1GetDefaultFeedbackRequest* = object
+  id*: uint32
+
+proc decodeZwpLinuxDmabufV1GetDefaultFeedback*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLinuxDmabufV1GetDefaultFeedbackRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = ZwpLinuxDmabufV1GetDefaultFeedbackRequest()
+  result.id = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpLinuxDmabufV1GetSurfaceFeedbackRequest* = object
+  id*: uint32
+  surface*: uint32
+
+proc decodeZwpLinuxDmabufV1GetSurfaceFeedback*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLinuxDmabufV1GetSurfaceFeedbackRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 3, 0)
+  result = ZwpLinuxDmabufV1GetSurfaceFeedbackRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+proc encodeZwpLinuxDmabufV1Format*(
+  objectId: uint32,
+  format: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(format)
+  result.finishMessage()
+
+proc encodeZwpLinuxDmabufV1Modifier*(
+  objectId: uint32,
+  format: uint32,
+  modifierHi: uint32,
+  modifierLo: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(format)
+  result.addUint(modifierHi)
+  result.addUint(modifierLo)
+  result.finishMessage()
+
+type ZwpLinuxBufferParamsV1DestroyRequest* = object
+
+proc decodeZwpLinuxBufferParamsV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLinuxBufferParamsV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpLinuxBufferParamsV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpLinuxBufferParamsV1AddRequest* = object
+  fd*: cint
+  planeIdx*: uint32
+  offset*: uint32
+  stride*: uint32
+  modifierHi*: uint32
+  modifierLo*: uint32
+
+proc decodeZwpLinuxBufferParamsV1Add*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLinuxBufferParamsV1AddRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 1)
+  result = ZwpLinuxBufferParamsV1AddRequest()
+  result.fd = fds[0]
+  result.planeIdx = readUint(bytes, pos)
+  result.offset = readUint(bytes, pos)
+  result.stride = readUint(bytes, pos)
+  result.modifierHi = readUint(bytes, pos)
+  result.modifierLo = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpLinuxBufferParamsV1CreateRequest* = object
+  width*: int32
+  height*: int32
+  format*: uint32
+  flags*: uint32
+
+proc decodeZwpLinuxBufferParamsV1Create*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLinuxBufferParamsV1CreateRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = ZwpLinuxBufferParamsV1CreateRequest()
+  result.width = cast[int32](readUint(bytes, pos))
+  result.height = cast[int32](readUint(bytes, pos))
+  result.format = readUint(bytes, pos)
+  result.flags = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpLinuxBufferParamsV1CreateImmedRequest* = object
+  bufferId*: uint32
+  width*: int32
+  height*: int32
+  format*: uint32
+  flags*: uint32
+
+proc decodeZwpLinuxBufferParamsV1CreateImmed*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLinuxBufferParamsV1CreateImmedRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 3, 0)
+  result = ZwpLinuxBufferParamsV1CreateImmedRequest()
+  result.bufferId = readObjectId(bytes, pos)
+  result.width = cast[int32](readUint(bytes, pos))
+  result.height = cast[int32](readUint(bytes, pos))
+  result.format = readUint(bytes, pos)
+  result.flags = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+proc encodeZwpLinuxBufferParamsV1Created*(
+  objectId: uint32,
+  buffer: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addObjectId(buffer)
+  result.finishMessage()
+
+proc encodeZwpLinuxBufferParamsV1Failed*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+type ZwpLinuxDmabufFeedbackV1DestroyRequest* = object
+
+proc decodeZwpLinuxDmabufFeedbackV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpLinuxDmabufFeedbackV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpLinuxDmabufFeedbackV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpLinuxDmabufFeedbackV1Done*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeZwpLinuxDmabufFeedbackV1FormatTable*(
+  objectId: uint32,
+  fd: cint,
+  size: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addFd(fd)
+  result.addUint(size)
+  result.finishMessage()
+
+proc encodeZwpLinuxDmabufFeedbackV1MainDevice*(
+  objectId: uint32,
+  device: openArray[byte]
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addArray(device)
+  result.finishMessage()
+
+proc encodeZwpLinuxDmabufFeedbackV1TrancheDone*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.finishMessage()
+
+proc encodeZwpLinuxDmabufFeedbackV1TrancheTargetDevice*(
+  objectId: uint32,
+  device: openArray[byte]
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 4)
+  result.addArray(device)
+  result.finishMessage()
+
+proc encodeZwpLinuxDmabufFeedbackV1TrancheFormats*(
+  objectId: uint32,
+  indices: openArray[byte]
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 5)
+  result.addArray(indices)
+  result.finishMessage()
+
+proc encodeZwpLinuxDmabufFeedbackV1TrancheFlags*(
+  objectId: uint32,
+  flags: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 6)
+  result.addUint(flags)
   result.finishMessage()

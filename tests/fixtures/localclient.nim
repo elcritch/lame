@@ -84,6 +84,8 @@ proc discover*(
       assert version == 5
     of "wl_data_device_manager":
       assert version == 3
+    of "zwp_linux_dmabuf_v1":
+      assert version == 3 or version == 5
     else:
       assert version == 1
     result[iface] = name

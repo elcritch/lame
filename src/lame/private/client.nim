@@ -6,7 +6,7 @@ when defined(nimony):
 
 import std/[options, tables]
 import ../[input, protocol, shm, transport, wire]
-import ./[scene, seat, xdgshell]
+import ./[dmabuf, rendering, scene, seat, xdgshell]
 when not defined(nimony):
   import ./errors
 include ./errorpragmas
@@ -51,6 +51,9 @@ type
     xdgPopup = "xdg_popup"
     subcompositor = "wl_subcompositor"
     subsurface = "wl_subsurface"
+    dmaBufGlobal = "zwp_linux_dmabuf_v1"
+    dmaBufParams = "zwp_linux_buffer_params_v1"
+    dmaBufFeedback = "zwp_linux_dmabuf_feedback_v1"
 
   SurfaceRole = enum
     noRole
@@ -78,6 +81,9 @@ type
       pool: ShmPool
     of buffer:
       storage: ShmBuffer
+      dmaImage: RenderImage
+    of dmaBufParams:
+      params: DmaBufParams
     of inputPointer, inputKeyboard:
       listening: bool
     of dataSource, dataOffer:
@@ -145,7 +151,7 @@ type
     clipboardFocused: bool
     advertisedSelection: DataSource
     clipboardSerials: array[64, uint32]
-    nextClipboardSerial: int
+    nextClipboardSerial, pendingDmaBufPlanes: int
 
 when defined(nimony):
   type ProtocolError = ref object of LameError
@@ -156,8 +162,10 @@ else:
     objectId, code: uint32
 
 const
-  globals =
-    [compositor, shmGlobal, output, xdgWmBase, inputSeat, dataManager, subcompositor]
+  globals = [
+    compositor, shmGlobal, output, xdgWmBase, inputSeat, dataManager, subcompositor,
+    dmaBufGlobal,
+  ]
   FirstServerId = 0xff00_0000'u32
   WlInvalidScale = 0'u32
   WlInvalidTransform = 1'u32
@@ -173,6 +181,16 @@ const
   DataOfferInvalid = 3'u32
   MaxDataMimeTypes = 64
   MaxDataMimeBytes = 16 * 1024
+  DmaBufAlreadyUsed = 0'u32
+  DmaBufPlaneIndex = 1'u32
+  DmaBufPlaneSet = 2'u32
+  DmaBufIncomplete = 3'u32
+  DmaBufInvalidFormat = 4'u32
+  DmaBufInvalidDimensions = 5'u32
+  DmaBufOutOfBounds = 6'u32
+  DmaBufInvalidBuffer = 7'u32
+  maxClientDmaBufPlanes = 32
+  maxDisplayDmaBufPlanes = 256
   maxObjects = 4096
   requestsPerStep = 32
 
@@ -202,15 +220,20 @@ proc register(
   if id == c.nextObject:
     inc c.nextObject
 
-proc registerOffer(c: Client, version: uint32): Resource {.lameRaises.} =
+proc registerServerResource(
+    c: Client, kind: Kind, version: uint32
+): Resource {.lameRaises.} =
   if c.freeServerIds.len > 0:
-    result = c.addResource(c.freeServerIds[^1], dataOffer, version)
+    result = c.addResource(c.freeServerIds[^1], kind, version)
     c.freeServerIds.setLen(c.freeServerIds.len - 1)
   else:
     if c.nextServerObject == high(uint32):
       fail(1, 2, "client server object ID limit reached")
-    result = c.addResource(c.nextServerObject, dataOffer, version)
+    result = c.addResource(c.nextServerObject, kind, version)
     inc c.nextServerObject
+
+proc registerOffer(c: Client, version: uint32): Resource {.lameRaises.} =
+  c.registerServerResource(dataOffer, version)
 
 proc newClient*(
     id: uint64,
@@ -308,16 +331,25 @@ func advertises(c: Client, kind: Kind): bool =
     c.experimentalXdgShell
   of inputSeat, dataManager:
     c.seat != nil
+  of dmaBufGlobal:
+    c.scene.renderer.dmaBuf.formats.len > 0
   else:
     true
 
-func globalVersion(kind: Kind): uint32 =
+func globalVersion(c: Client, kind: Kind): uint32 =
   case kind
-  of compositor: 4'u32
-  of output: 2'u32
-  of inputSeat: 5'u32
-  of dataManager: 3'u32
-  else: 1'u32
+  of compositor:
+    4'u32
+  of output:
+    2'u32
+  of inputSeat:
+    5'u32
+  of dataManager:
+    3'u32
+  of dmaBufGlobal:
+    if c.scene.renderer.dmaBuf.tableFd >= 0: 5'u32 else: 3'u32
+  else:
+    1'u32
 
 proc sendOutputMode(c: Client, bound: Resource) {.lameRaises.} =
   c.send encodeWlOutputMode(
@@ -325,6 +357,20 @@ proc sendOutputMode(c: Client, bound: Resource) {.lameRaises.} =
   )
   if bound.version >= 2:
     c.send encodeWlOutputDone(bound.id)
+
+proc advertiseDmaBufFormats(c: Client, resource: Resource) {.lameRaises.} =
+  let renderer = c.scene.renderer.dmaBuf
+  for i in 0 ..< renderer.formats.len:
+    let format = renderer.formats[i]
+    if resource.version >= 3:
+      c.send encodeZwpLinuxDmabufV1Modifier(
+        resource.id,
+        format.fourcc,
+        uint32(format.modifier shr 32),
+        uint32(format.modifier),
+      )
+    elif format.modifier == implicitModifier:
+      c.send encodeZwpLinuxDmabufV1Format(resource.id, format.fourcc)
 
 proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRaises.} =
   let request = decodeWlRegistryBind(packet.bytes, packet.fds)
@@ -334,7 +380,7 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
   if not c.advertises(kind):
     fail(resource.id, 0, "unknown registry global " & $request.name)
   if request.id.interfaceName != $kind or request.id.version == 0 or
-      request.id.version > globalVersion(kind):
+      request.id.version > c.globalVersion(kind):
     fail(resource.id, 0, "invalid interface or version for " & $kind)
   let id = request.id.id
   let bound = c.register(id, kind, request.id.version)
@@ -351,6 +397,9 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
   of shmGlobal:
     c.send encodeWlShmFormat(id, ShmArgb8888)
     c.send encodeWlShmFormat(id, ShmXrgb8888)
+  of dmaBufGlobal:
+    if bound.version < 4:
+      c.advertiseDmaBufFormats(bound)
   of inputSeat:
     c.seats.add(bound)
     c.send encodeWlSeatCapabilities(id, c.seat.capabilities)
@@ -495,7 +544,10 @@ proc validateScale(c: Client, core: Resource) {.lameRaises.} =
   let attached = if core.attaching: core.pendingBuffer else: core.cachedState.buffer
   let (width, height) =
     if attached != nil:
-      attached.storage.bufferDimensions()
+      if attached.dmaImage != nil:
+        attached.dmaImage.dimensions()
+      else:
+        attached.storage.bufferDimensions()
     elif core.attaching or core.cachedState.attaching:
       (0, 0)
     else:
@@ -564,18 +616,26 @@ proc applySurfaceState(
   var commit = SurfaceCommit(clientId: c.id, surfaceId: core.id, x: state.x, y: state.y)
   if state.attaching and attached != nil:
     # A client may destroy a buffer after attach and reuse its numeric ID.
-    let live = c.objects.getOrDefault(attached.id) == attached
-    var frame = ShmFrame()
-    try:
-      frame = readFrame(attached.storage)
-    except ShmError as err:
-      if live:
-        fail(attached.id, err.code, err.msg)
-      fail(1, 3, "unable to read a destroyed buffer: " & err.msg)
-    if changes.observer != nil:
-      commit.frame = some(frame)
-    if not c.scene.storeFrame(core.layer, frame):
-      fail(1, 2, "display surface memory limit reached")
+    if attached.dmaImage != nil:
+      let renderer = c.scene.renderer
+      let image = renderer.snapshotFrame(attached.dmaImage)
+      if image == nil or not c.scene.storeImage(core.layer, image):
+        fail(1, 2, "unable to allocate the committed GPU surface")
+      if changes.observer != nil:
+        commit.frame = some(renderer.readFrame(image))
+    else:
+      let live = c.objects.getOrDefault(attached.id) == attached
+      var frame = ShmFrame()
+      try:
+        frame = readFrame(attached.storage)
+      except ShmError as err:
+        if live:
+          fail(attached.id, err.code, err.msg)
+        fail(1, 3, "unable to read a destroyed buffer: " & err.msg)
+      if changes.observer != nil:
+        commit.frame = some(frame)
+      if not c.scene.storeFrame(core.layer, frame):
+        fail(1, 2, "display surface memory limit reached")
     core.layer.identity = core.identity
     if state.resetOffset:
       core.content = Rect()
@@ -1292,6 +1352,11 @@ proc handlePopup(
   else:
     fail(1, 1, "unknown request at the bound popup version")
 
+proc clearDmaBufPlanes(c: Client, params: DmaBufParams) =
+  let closed = params.closePlanes()
+  c.pendingDmaBufPlanes -= closed
+  c.scene.pendingDmaBufPlanes -= closed
+
 proc clearOwnedResources(c: Client) =
   if c.seat != nil:
     for i in countdown(c.seat.popupGrabs.high, 0):
@@ -1306,6 +1371,8 @@ proc clearOwnedResources(c: Client) =
         resource.identity.alive = false
     of dataSource:
       resource.transferSource.transport = nil
+    of dmaBufParams:
+      c.clearDmaBufPlanes(resource.params)
     of dataOffer:
       let offer = resource.dragOffer
       if offer != nil and offer.state == dragDropped:
@@ -2138,6 +2205,135 @@ proc handleSurface(
   else:
     fail(resource.id, 1, "unsupported wl_surface request")
 
+proc sendDmaBufFeedback(c: Client, id, version: uint32) {.lameRaises.} =
+  discard c.register(id, dmaBufFeedback, version)
+  let renderer = c.scene.renderer.dmaBuf
+  var indices = newSeq[byte](renderer.formats.len * 2)
+  for i in 0 ..< renderer.formats.len:
+    let index = uint16(i)
+    copyMem(addr indices[i * 2], addr index, sizeof(index))
+  c.send encodeZwpLinuxDmabufFeedbackV1FormatTable(
+    id, renderer.tableFd, renderer.tableSize
+  )
+  c.send encodeZwpLinuxDmabufFeedbackV1MainDevice(id, renderer.device)
+  c.send encodeZwpLinuxDmabufFeedbackV1TrancheTargetDevice(id, renderer.device)
+  c.send encodeZwpLinuxDmabufFeedbackV1TrancheFlags(id, 0)
+  c.send encodeZwpLinuxDmabufFeedbackV1TrancheFormats(id, indices)
+  c.send encodeZwpLinuxDmabufFeedbackV1TrancheDone(id)
+  c.send encodeZwpLinuxDmabufFeedbackV1Done(id)
+
+proc handleDmaBufGlobal(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "destroy":
+    discard packet.decode(decodeZwpLinuxDmabufV1Destroy)
+    c.retire(resource.id)
+  of "create_params":
+    let req = packet.decode(decodeZwpLinuxDmabufV1CreateParams)
+    let params = c.register(req.paramsId, dmaBufParams, resource.version)
+    params.params = DmaBufParams()
+  of "get_default_feedback":
+    let req = packet.decode(decodeZwpLinuxDmabufV1GetDefaultFeedback)
+    c.sendDmaBufFeedback(req.id, resource.version)
+  else:
+    let req = packet.decode(decodeZwpLinuxDmabufV1GetSurfaceFeedback)
+    discard c.nullable(req.surface, surface)
+    c.sendDmaBufFeedback(req.id, resource.version)
+
+proc dmaBufImportFailed(
+    c: Client, resource: Resource, bufferId: uint32
+) {.lameRaises.} =
+  if bufferId != 0:
+    fail(resource.id, DmaBufInvalidBuffer, "could not import a DMA-BUF wl_buffer")
+  c.send encodeZwpLinuxBufferParamsV1Failed(resource.id)
+
+proc createDmaBuf(
+    c: Client, resource: Resource, width, height: int32, fourcc, flags, bufferId: uint32
+) {.lameRaises.} =
+  let params = resource.params
+  params.used = true
+  defer:
+    c.clearDmaBufPlanes(params)
+  if width <= 0 or height <= 0 or width > MaxShmDimension or height > MaxShmDimension or
+      int64(width) * height > MaxShmFrameBytes div sizeof(uint32):
+    fail(resource.id, DmaBufInvalidDimensions, "invalid DMA-BUF dimensions")
+  if (params.mask and 1) == 0:
+    fail(resource.id, DmaBufIncomplete, "missing DMA-BUF base plane")
+
+  let renderer = c.scene.renderer
+  let modifier = params.modifiers[0]
+  let count = renderer.dmaBuf.planeCount(fourcc, modifier)
+  if count == 0:
+    if resource.version >= 4:
+      fail(resource.id, DmaBufInvalidFormat, "unadvertised DMA-BUF format or modifier")
+    c.dmaBufImportFailed(resource, bufferId)
+    return
+  if not params.matchesPlanes(count):
+    fail(resource.id, DmaBufIncomplete, "wrong number of DMA-BUF planes")
+  for i in 0 ..< int(count):
+    if params.modifiers[i] != modifier:
+      if resource.version >= 5:
+        fail(resource.id, DmaBufInvalidFormat, "DMA-BUF plane modifiers differ")
+      c.dmaBufImportFailed(resource, bufferId)
+      return
+    if not params.planes[i].validBounds(width, height, modifier, i == 0):
+      fail(resource.id, DmaBufOutOfBounds, "invalid DMA-BUF plane stride or offset")
+  if (flags and not 1'u32) != 0:
+    c.dmaBufImportFailed(resource, bufferId)
+    return
+
+  var bound: Resource = nil
+  if bufferId != 0:
+    bound = c.register(bufferId, buffer)
+  let imported =
+    renderer.importDmaBuf(width, height, fourcc, modifier, params.planes, count, flags)
+  if imported == nil:
+    c.dmaBufImportFailed(resource, bufferId)
+    return
+  if bound == nil:
+    bound = c.registerServerResource(buffer, 1)
+    bound.dmaImage = imported
+    c.send encodeZwpLinuxBufferParamsV1Created(resource.id, bound.id)
+  else:
+    bound.dmaImage = imported
+
+proc handleDmaBufParams(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let params = resource.params
+  if name == "destroy":
+    discard packet.decode(decodeZwpLinuxBufferParamsV1Destroy)
+    c.clearDmaBufPlanes(params)
+    c.retire(resource.id)
+    return
+  if params.used:
+    fail(resource.id, DmaBufAlreadyUsed, "DMA-BUF parameters have already been used")
+  case name
+  of "add":
+    let req = packet.decode(decodeZwpLinuxBufferParamsV1Add)
+    if req.planeIdx >= uint32(params.planes.len):
+      fail(resource.id, DmaBufPlaneIndex, "DMA-BUF plane index is out of bounds")
+    let mask = 1'u32 shl req.planeIdx
+    if (params.mask and mask) != 0:
+      fail(resource.id, DmaBufPlaneSet, "DMA-BUF plane was already set")
+    if c.pendingDmaBufPlanes >= maxClientDmaBufPlanes or
+        c.scene.pendingDmaBufPlanes >= maxDisplayDmaBufPlanes:
+      fail(1, 2, "DMA-BUF pending plane limit reached")
+    let index = int(req.planeIdx)
+    params.planes[index] =
+      DmaBufPlane(fd: packet.takeFd(0), offset: req.offset, stride: req.stride)
+    params.modifiers[index] = (uint64(req.modifierHi) shl 32) or uint64(req.modifierLo)
+    params.mask = params.mask or mask
+    inc c.pendingDmaBufPlanes
+    inc c.scene.pendingDmaBufPlanes
+  of "create":
+    let req = packet.decode(decodeZwpLinuxBufferParamsV1Create)
+    c.createDmaBuf(resource, req.width, req.height, req.format, req.flags, 0)
+  else:
+    let req = packet.decode(decodeZwpLinuxBufferParamsV1CreateImmed)
+    c.createDmaBuf(resource, req.width, req.height, req.format, req.flags, req.bufferId)
+
 proc dispatch(
     c: Client,
     resource: Resource,
@@ -2159,7 +2355,7 @@ proc dispatch(
         if c.advertises(globals[index]):
           let kind = globals[index]
           c.send encodeWlRegistryGlobal(
-            id, uint32(index + 1), $kind, globalVersion(kind)
+            id, uint32(index + 1), $kind, c.globalVersion(kind)
           )
   of registry:
     c.bindGlobal(packet, resource)
@@ -2201,6 +2397,13 @@ proc dispatch(
       resource.inputBounds.operations.add(
         InputRegionOp(bounds: bounds, add: name == "add")
       )
+  of dmaBufGlobal:
+    c.handleDmaBufGlobal(resource, name, packet)
+  of dmaBufParams:
+    c.handleDmaBufParams(resource, name, packet)
+  of dmaBufFeedback:
+    discard packet.decode(decodeZwpLinuxDmabufFeedbackV1Destroy)
+    c.retire(resource.id)
   of shmGlobal:
     let req = packet.decode(decodeWlShmCreatePool)
     c.register(req.id, shmPool).pool = initShmPool(req.fd, req.size)

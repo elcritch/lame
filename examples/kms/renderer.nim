@@ -9,6 +9,15 @@ type
   NativeRenderer* {.importc: "struct lame_renderer", header: "kms/renderer.h".} = object
   NativeImage {.importc: "struct lame_image", header: "kms/renderer.h".} = object
 
+  NativeDmaBufFormat {.importc: "struct lame_dmabuf_format", header: "kms/renderer.h".} = object
+    fourcc: uint32
+    modifier: uint64
+    planes: cint
+
+  NativeDmaBufPlane {.importc: "struct lame_dmabuf_plane", header: "kms/renderer.h".} = object
+    fd: cint
+    offset, stride: uint32
+
 {.push header: "kms/renderer.h", cdecl, raises: [].}
 proc upload(
   renderer: ptr NativeRenderer, pixels: ptr uint32, width, height: int32
@@ -31,6 +40,32 @@ proc draw(
   x, y: int64,
   width, height, scale, transform: int32,
 ) {.importc: "lame_renderer_draw".}
+
+proc formatAt(
+  renderer: ptr NativeRenderer, index: cint, format: var NativeDmaBufFormat
+): cint {.importc: "lame_renderer_dmabuf_format".}
+
+proc deviceBytes(
+  renderer: ptr NativeRenderer, bytes: ptr byte, capacity: cint
+): cint {.importc: "lame_renderer_dmabuf_device".}
+
+proc formatTable(
+  renderer: ptr NativeRenderer, size: var uint32
+): cint {.importc: "lame_renderer_dmabuf_table".}
+
+proc importDmaBuf(
+  renderer: ptr NativeRenderer,
+  width, height: int32,
+  fourcc: uint32,
+  modifier: uint64,
+  planes: ptr NativeDmaBufPlane,
+  count: cint,
+  flags: uint32,
+): nil ptr NativeImage {.importc: "lame_renderer_import".}
+
+proc snapshot(
+  renderer: ptr NativeRenderer, image: ptr NativeImage, width, height: int32
+): nil ptr NativeImage {.importc: "lame_renderer_snapshot".}
 
 {.pop.}
 
@@ -65,6 +100,54 @@ proc drawImage(
     transform,
   )
 
+proc importImage(
+    context: pointer,
+    width, height: int32,
+    fourcc: uint32,
+    modifier: uint64,
+    planes: ptr DmaBufPlane,
+    count: cint,
+    flags: uint32,
+): pointer =
+  let source = cast[ptr UncheckedArray[DmaBufPlane]](planes)
+  var native = default(array[4, NativeDmaBufPlane])
+  for i in 0 ..< int(count):
+    native[i] = NativeDmaBufPlane(
+      fd: source[i].fd, offset: source[i].offset, stride: source[i].stride
+    )
+  cast[pointer](importDmaBuf(
+    cast[ptr NativeRenderer](context),
+    width,
+    height,
+    fourcc,
+    modifier,
+    addr native[0],
+    count,
+    flags,
+  ))
+
+proc snapshotImage(context, source: pointer, width, height: int32): pointer =
+  cast[pointer](snapshot(
+    cast[ptr NativeRenderer](context), cast[ptr NativeImage](source), width, height
+  ))
+
+proc dmaBufBackend(renderer: ptr NativeRenderer): DmaBufRenderer =
+  result = DmaBufRenderer(importImage: importImage, snapshot: snapshotImage)
+  var format = default(NativeDmaBufFormat)
+  while renderer.formatAt(cint(result.formats.len), format) != 0:
+    result.formats.add(
+      DmaBufFormat(
+        fourcc: format.fourcc, modifier: format.modifier, planes: format.planes
+      )
+    )
+  result.tableFd = renderer.formatTable(result.tableSize)
+  if result.tableFd >= 0:
+    result.device = newSeq[byte](16)
+    let size = renderer.deviceBytes(addr result.device[0], cint(result.device.len))
+    result.device.setLen(int(size))
+    if size == 0:
+      result.tableFd = -1
+
 proc backend*(renderer: ptr NativeRenderer): Renderer =
   Renderer(
     context: cast[pointer](renderer),
@@ -72,4 +155,5 @@ proc backend*(renderer: ptr NativeRenderer): Renderer =
     delete: deleteImage,
     read: readImage,
     draw: drawImage,
+    dmaBuf: renderer.dmaBufBackend(),
   )

@@ -20,12 +20,43 @@ type
     context, image: pointer, x, y: int64, width, height, scale, transform: int32
   ) {.nimcall, raises: [].}
 
+  DmaBufPlane* = object
+    fd*: cint
+    offset*, stride*: uint32
+
+  DmaBufFormat* = object
+    fourcc*: uint32
+    modifier*: uint64
+    planes*: cint
+
+  ImportImage* = proc(
+    context: pointer,
+    width, height: int32,
+    fourcc: uint32,
+    modifier: uint64,
+    planes: ptr DmaBufPlane,
+    count: cint,
+    flags: uint32,
+  ): pointer {.nimcall, raises: [].}
+  SnapshotImage* = proc(context, source: pointer, width, height: int32): pointer {.
+    nimcall, raises: []
+  .}
+
+  DmaBufRenderer* = object
+    formats*: seq[DmaBufFormat]
+    device*: seq[byte]
+    tableFd*: cint = -1
+    tableSize*: uint32
+    importImage*: ImportImage
+    snapshot*: SnapshotImage
+
   Renderer* = object
     context*: pointer
     upload*: UploadImage
     delete*: DeleteImage
     read*: ReadImage
     draw*: DrawImage
+    dmaBuf*: DmaBufRenderer
 
   ImageState = object
     context, image: pointer
@@ -83,3 +114,23 @@ proc readFrame*(renderer: Renderer, image: RenderImage): ShmFrame {.lameRaises.}
   ) < 0:
     failWire("unable to copy the GPU surface")
   ShmFrame(width: width, height: height, pixels: move(pixels))
+
+proc importDmaBuf*(
+    renderer: Renderer,
+    width, height: int32,
+    fourcc: uint32,
+    modifier: uint64,
+    planes: var array[4, DmaBufPlane],
+    count: cint,
+    flags: uint32,
+): RenderImage =
+  let image = renderer.dmaBuf.importImage(
+    renderer.context, width, height, fourcc, modifier, addr planes[0], count, flags
+  )
+  renderer.ownImage(image, width, height)
+
+proc snapshotFrame*(renderer: Renderer, source: RenderImage): RenderImage =
+  let image = renderer.dmaBuf.snapshot(
+    renderer.context, source.image, source.width, source.height
+  )
+  renderer.ownImage(image, source.width, source.height)

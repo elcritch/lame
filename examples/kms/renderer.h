@@ -7,8 +7,30 @@ struct lame_renderer;
 struct lame_image;
 struct lame_gpu_target;
 
+struct lame_dmabuf_plane {
+  int fd;
+  uint32_t offset, stride;
+};
+
+struct lame_dmabuf_format {
+  uint32_t fourcc;
+  uint64_t modifier;
+  int planes;
+};
+
 struct lame_renderer *lame_renderer_create(int card);
 void lame_renderer_destroy(struct lame_renderer *renderer);
+
+int lame_renderer_dmabuf_format(const struct lame_renderer *renderer, int index,
+                                struct lame_dmabuf_format *format);
+int lame_renderer_dmabuf_device(const struct lame_renderer *renderer, uint8_t *bytes, int capacity);
+int lame_renderer_dmabuf_table(const struct lame_renderer *renderer, uint32_t *size);
+struct lame_image *lame_renderer_import(struct lame_renderer *renderer, int32_t width,
+                                        int32_t height, uint32_t format, uint64_t modifier,
+                                        const struct lame_dmabuf_plane *planes, int count,
+                                        uint32_t flags);
+struct lame_image *lame_renderer_snapshot(struct lame_renderer *renderer,
+                                          struct lame_image *image, int32_t width, int32_t height);
 
 struct lame_image *lame_renderer_upload(struct lame_renderer *renderer, const uint32_t *pixels,
                                         int32_t width, int32_t height);

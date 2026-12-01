@@ -12,16 +12,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-enum { max_planes = 4 };
+enum { max_planes = 4, max_formats = 256, max_import_bytes = 256 * 1024 * 1024 };
+
+struct feedback_entry {
+  uint32_t fourcc, padding;
+  uint64_t modifier;
+};
+
+_Static_assert(sizeof(struct feedback_entry) == 16, "linux-dmabuf feedback entry size");
 
 struct lame_image {
   GLuint texture;
   int channels;
   bool inverted, holds_renderer;
+  size_t imported_bytes;
 };
 
 struct lame_renderer {
@@ -36,6 +45,10 @@ struct lame_renderer {
   struct lame_image *cursor;
   int width, height;
   unsigned references;
+  struct lame_dmabuf_format formats[max_formats];
+  int format_count, format_table;
+  dev_t device;
+  size_t imported_bytes;
 };
 
 struct lame_gpu_target {
@@ -46,11 +59,6 @@ struct lame_gpu_target {
   int card;
   uint32_t fb, width, height;
   uint32_t handles[max_planes];
-};
-
-struct buffer_plane {
-  int fd;
-  uint32_t offset, stride;
 };
 
 static const char vertex_shader[] =
@@ -68,6 +76,7 @@ static const char fragment_shader[] =
   "  vec4 color = texture2D(image, texcoord);\n"
   "  if (channels == 1) color = color.bgra;\n"
   "  if (channels == 2) color = color.gbar;\n"
+  "  if (channels == 3) color.a = 1.0;\n"
   "  gl_FragColor = color;\n"
   "}\n";
 
@@ -187,12 +196,122 @@ struct lame_image *lame_renderer_upload(struct lame_renderer *renderer, const ui
 void lame_renderer_delete(struct lame_renderer *renderer, struct lame_image *image) {
   if (image) {
     bool release = image->holds_renderer;
+    renderer->imported_bytes -= image->imported_bytes;
     if (make_current(renderer))
       glDeleteTextures(1, &image->texture);
     free(image);
     if (release)
       lame_renderer_destroy(renderer);
   }
+}
+
+static void add_format(struct lame_renderer *renderer, uint32_t fourcc,
+                       uint64_t modifier, int planes) {
+  if (planes < 1 || planes > max_planes || renderer->format_count == max_formats)
+    return;
+  for (int i = 0; i < renderer->format_count; i++)
+    if (renderer->formats[i].fourcc == fourcc && renderer->formats[i].modifier == modifier)
+      return;
+  renderer->formats[renderer->format_count++] = (struct lame_dmabuf_format){
+    .fourcc = fourcc, .modifier = modifier, .planes = planes,
+  };
+}
+
+static int create_format_table(const struct lame_renderer *renderer) {
+  struct feedback_entry entries[max_formats];
+  for (int i = 0; i < renderer->format_count; i++)
+    entries[i] = (struct feedback_entry){
+      .fourcc = renderer->formats[i].fourcc, .modifier = renderer->formats[i].modifier,
+    };
+
+  char path[] = "/tmp/lame-dmabuf.XXXXXX";
+  int writable = mkostemp(path, O_CLOEXEC);
+  if (writable < 0)
+    return -1;
+
+  size_t bytes = renderer->format_count * sizeof(entries[0]), done = 0;
+  while (done < bytes) {
+    ssize_t count = write(writable, (const char *)entries + done, bytes - done);
+    if (count < 0 && errno == EINTR)
+      continue;
+    if (count <= 0)
+      break;
+    done += count;
+  }
+  int fd = done == bytes ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+  unlink(path);
+  close(writable);
+  return fd;
+}
+
+static void query_formats(struct lame_renderer *renderer) {
+  PFNEGLQUERYDMABUFFORMATSEXTPROC query =
+    (PFNEGLQUERYDMABUFFORMATSEXTPROC)eglGetProcAddress("eglQueryDmaBufFormatsEXT");
+  PFNEGLQUERYDMABUFMODIFIERSEXTPROC query_modifiers =
+    (PFNEGLQUERYDMABUFMODIFIERSEXTPROC)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
+  EGLint count = 0, formats[max_formats];
+  if (!query || !query_modifiers ||
+      !query(renderer->display, max_formats, formats, &count))
+    return;
+  const uint32_t supported[] = {DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888,
+                                DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888};
+  for (unsigned i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
+    uint32_t format = supported[i];
+    bool found = false;
+    for (int j = 0; j < count && j < max_formats; j++)
+      if ((uint32_t)formats[j] == format)
+        found = true;
+    if (!found)
+      continue;
+
+    EGLint modifiers_count = 0;
+    EGLuint64KHR modifiers[max_formats];
+    EGLBoolean external_only[max_formats];
+    if (!query_modifiers(renderer->display, format, max_formats,
+                         modifiers, external_only, &modifiers_count))
+      continue;
+
+    int previous = renderer->format_count;
+    for (int j = 0; j < modifiers_count && j < max_formats; j++) {
+      if (!external_only[j] && modifiers[j] != DRM_FORMAT_MOD_INVALID) {
+        int planes = gbm_device_get_format_modifier_plane_count(renderer->gbm, format, modifiers[j]);
+        if (modifiers[j] == DRM_FORMAT_MOD_LINEAR && planes < 1)
+          planes = 1;
+        add_format(renderer, format, modifiers[j], planes);
+      }
+    }
+    if (renderer->format_count > previous)
+      add_format(renderer, format, DRM_FORMAT_MOD_INVALID, 1);
+  }
+  if (renderer->format_count > 0) {
+    struct stat status;
+    if (fstat(renderer->fd, &status) == 0) {
+      renderer->device = status.st_rdev;
+      renderer->format_table = create_format_table(renderer);
+    }
+    fprintf(stderr, "KMS advertised %d DMA-BUF format/modifier pairs\n", renderer->format_count);
+  }
+}
+
+int lame_renderer_dmabuf_format(const struct lame_renderer *renderer, int index,
+                                struct lame_dmabuf_format *format) {
+  if (index < 0 || index >= renderer->format_count)
+    return 0;
+  *format = renderer->formats[index];
+  return 1;
+}
+
+int lame_renderer_dmabuf_device(const struct lame_renderer *renderer, uint8_t *bytes,
+                                int capacity) {
+  if (renderer->format_table < 0 || capacity < (int)sizeof(renderer->device))
+    return 0;
+  memcpy(bytes, &renderer->device, sizeof(renderer->device));
+  return sizeof(renderer->device);
+}
+
+int lame_renderer_dmabuf_table(const struct lame_renderer *renderer, uint32_t *size) {
+  *size = renderer->format_count * sizeof(struct feedback_entry);
+  return renderer->format_table;
 }
 
 struct lame_renderer *lame_renderer_create(int card) {
@@ -216,6 +335,7 @@ struct lame_renderer *lame_renderer_create(int card) {
   }
   renderer->fd = fd;
   renderer->references = 1;
+  renderer->format_table = -1;
   renderer->gbm = gbm_create_device(fd);
   if (!renderer->gbm)
     goto failed;
@@ -259,6 +379,7 @@ struct lame_renderer *lame_renderer_create(int card) {
     goto failed;
   host_channels(renderer->cursor);
   fprintf(stderr, "KMS GLES renderer %s\n", glGetString(GL_RENDERER));
+  query_formats(renderer);
   return renderer;
 
 failed:
@@ -284,13 +405,15 @@ void lame_renderer_destroy(struct lame_renderer *renderer) {
     eglTerminate(renderer->display);
   if (renderer->gbm)
     gbm_device_destroy(renderer->gbm);
+  if (renderer->format_table >= 0)
+    close(renderer->format_table);
   close(renderer->fd);
   free(renderer);
 }
 
 static struct lame_image *import_image(struct lame_renderer *renderer, int32_t width,
                                        int32_t height, uint32_t format, uint64_t modifier,
-                                       const struct buffer_plane *planes, int count) {
+                                       const struct lame_dmabuf_plane *planes, int count) {
   static const EGLAttrib keys[max_planes][5] = {
     {EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT,
      EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT},
@@ -316,6 +439,7 @@ static struct lame_image *import_image(struct lame_renderer *renderer, int32_t w
     if (modifier != DRM_FORMAT_MOD_INVALID) {
       attrs[next++] = keys[i][3];
       attrs[next++] = (uint32_t)modifier;
+      attrs[next++] = keys[i][4];
       attrs[next++] = (uint32_t)(modifier >> 32);
     }
   }
@@ -338,6 +462,26 @@ static struct lame_image *import_image(struct lame_renderer *renderer, int32_t w
   return image;
 }
 
+struct lame_image *lame_renderer_import(struct lame_renderer *renderer, int32_t width,
+                                        int32_t height, uint32_t format, uint64_t modifier,
+                                        const struct lame_dmabuf_plane *planes, int count,
+                                        uint32_t flags) {
+  size_t bytes = (size_t)width * height * 4;
+  if (bytes > max_import_bytes - renderer->imported_bytes) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  struct lame_image *image = import_image(renderer, width, height, format, modifier, planes, count);
+  if (image) {
+    image->inverted = (flags & 1) != 0;
+    if (format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_XBGR8888)
+      image->channels = 3;
+    renderer->imported_bytes += bytes;
+    image->imported_bytes = bytes;
+  }
+  return retain_image(renderer, image);
+}
+
 static bool attach_image(GLuint fbo, const struct lame_image *image) {
   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
@@ -352,6 +496,31 @@ static void begin_draw(struct lame_renderer *renderer, GLuint fbo, int width, in
   glViewport(0, 0, width, height);
   renderer->width = width;
   renderer->height = height;
+}
+
+struct lame_image *lame_renderer_snapshot(struct lame_renderer *renderer,
+                                          struct lame_image *image, int32_t width, int32_t height) {
+  if (!make_current(renderer))
+    return NULL;
+  struct lame_image *copy = allocate_image(NULL, width, height);
+  if (!copy)
+    return NULL;
+  if (!attach_image(renderer->read_fbo, copy)) {
+    lame_renderer_delete(renderer, copy);
+    return NULL;
+  }
+  begin_draw(renderer, renderer->read_fbo, width, height);
+  glDisable(GL_BLEND);
+  lame_renderer_draw(renderer, image, 0, 0, width, height, 1, 0);
+  // A wl_buffer release lets the producer immediately overwrite its DMA-BUF.
+  glFinish();
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+  if (glGetError() != GL_NO_ERROR) {
+    lame_renderer_delete(renderer, copy);
+    errno = EIO;
+    return NULL;
+  }
+  return retain_image(renderer, copy);
 }
 
 struct lame_gpu_target *lame_gpu_target_create(struct lame_renderer *renderer, int card,
@@ -375,7 +544,7 @@ struct lame_gpu_target *lame_gpu_target_create(struct lame_renderer *renderer, i
     goto failed;
   }
   uint64_t modifier = gbm_bo_get_modifier(target->bo);
-  struct buffer_plane planes[max_planes];
+  struct lame_dmabuf_plane planes[max_planes];
   uint32_t pitches[max_planes] = {0}, offsets[max_planes] = {0};
   uint64_t modifiers[max_planes] = {0};
   int exported = 0;
@@ -387,7 +556,7 @@ struct lame_gpu_target *lame_gpu_target_create(struct lame_renderer *renderer, i
     pitches[i] = gbm_bo_get_stride_for_plane(target->bo, i);
     offsets[i] = gbm_bo_get_offset(target->bo, i);
     modifiers[i] = modifier;
-    planes[exported++] = (struct buffer_plane){fd, offsets[i], pitches[i]};
+    planes[exported++] = (struct lame_dmabuf_plane){fd, offsets[i], pitches[i]};
     if (drmPrimeFDToHandle(card, fd, &target->handles[i]) < 0)
       goto close_planes;
   }

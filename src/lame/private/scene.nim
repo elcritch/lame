@@ -45,6 +45,7 @@ type
     refreshMilliHz*: int32 = 60_000
     manageWindows*: bool
     renderer*: Renderer
+    pendingDmaBufPlanes*: int
     nextWindow: int
     bytes: int
     layers, dragLayers: seq[Layer]
@@ -125,6 +126,27 @@ proc addChildLayer(layers: var seq[Layer], layer: Layer) =
     layers.insert([layer], index)
   else:
     layers.insert(layer, index)
+
+proc storeImage*(scene: Scene, current: var Layer, image: RenderImage): bool =
+  let previousBytes =
+    if current == nil:
+      0
+    else:
+      current.frame.frameBytes()
+  let (width, height) = image.dimensions()
+  let bytes = frameBytes(width, height)
+  let retainedBytes = scene.bytes - previousBytes
+  if bytes > maxSceneBytes - retainedBytes:
+    return false
+
+  if current == nil:
+    current = Layer()
+  elif current.visible():
+    scene.markChanged()
+  current.frame = ShmFrame(width: width, height: height)
+  current.image = image
+  scene.bytes = retainedBytes + bytes
+  true
 
 proc show*(
     scene: Scene,
