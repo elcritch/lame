@@ -32,6 +32,11 @@ type
     pointerX*, pointerY*: int64
     bounds*: Rect
 
+  PopupGrab* = object
+    clientId*: uint64
+    id*: uint32
+    layer*: Layer
+
   Seat* = ref object
     capabilities*, supported*: uint32
     pointerInside*, keyboardInside*: bool
@@ -44,6 +49,8 @@ type
     buttonSerial*, serialButton*: uint32
     buttonX*, buttonY*: WireFixed
     windowGrab*: WindowGrab
+    popupGrabs*: seq[PopupGrab]
+    switchingWindow*: bool
     selection*: ClipboardSource
     keymap: Keymap
 

@@ -203,9 +203,10 @@ proc setOutputMode*(
   if width == int(scene.width) and height == int(scene.height) and
       refreshMilliHz == int(scene.refreshMilliHz):
     return
+  let resized = width != int(scene.width) or height != int(scene.height)
   scene.setMode(int32(width), int32(height), int32(refreshMilliHz))
   for i in 0 ..< server.clients.len:
-    server.clients[i].outputModeChanged()
+    server.clients[i].outputModeChanged(resized)
   if server.seat != nil:
     refreshInput(scene, server.seat, server.clients)
 
@@ -219,3 +220,14 @@ proc compose*(server: DisplayServer): ShmFrame {.lameRaises.} =
   if not canCompose(width, height):
     failWire("output exceeds the framebuffer size limit")
   server.scene.compose()
+
+func sceneRevision*(server: DisplayServer): uint64 =
+  ## Changes when the visible scene needs a new frame.
+  server.scene.revision
+
+func hasPendingFrames*(server: DisplayServer): bool =
+  ## True when a visible client awaits a frame callback.
+  for i in 0 ..< server.clients.len:
+    if server.clients[i].hasPendingFrames():
+      return true
+  false

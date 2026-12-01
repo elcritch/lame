@@ -117,10 +117,13 @@ type
     of xdgToplevel, xdgPopup:
       shellSurface: Resource
       window: WindowConfigure
+      normalBounds: Rect
+      wantsMaximized, wantsFullscreen: bool
+      transientParent: Resource
       limits, pendingLimits: SizeLimits
       popupParent, popupRoot: Resource
       popupRules: XdgPositioner
-      dismissed: bool
+      dismissed, grabbed: bool
     of xdgPositioner:
       positioner: XdgPositioner
     else:
@@ -352,6 +355,20 @@ proc applyGeometry(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
       else:
         WindowConfigure()
     let layer = core.layer
+    if configured.acknowledged and
+        configured.positionGeneration == layer.positionGeneration:
+      if layer.windowMode != configured.mode:
+        c.scene.markChanged()
+      layer.windowMode = configured.mode
+      if configured.place:
+        var x = configured.x
+        var y = configured.y
+        if configured.mode == fullscreen:
+          x = (int64(c.scene.width) - bounds.width) div 2
+          y = (int64(c.scene.height) - bounds.height) div 2
+        c.scene.moveWindow(layer, x, y)
+        if configured.mode != windowed:
+          c.scene.raiseWindow(layer)
     if configured.positionGeneration == layer.positionGeneration and
         (configured.anchorRight or configured.anchorBottom):
       let x =
@@ -367,12 +384,16 @@ proc applyGeometry(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
       c.scene.moveWindow(layer, x, y)
     layer.bounds.width = bounds.width
     layer.bounds.height = bounds.height
-    layer.x = layer.bounds.x + core.content.x - bounds.x
-    layer.y = layer.bounds.y + core.content.y - bounds.y
+    let x = layer.bounds.x + core.content.x - bounds.x
+    let y = layer.bounds.y + core.content.y - bounds.y
+    if layer.x != x or layer.y != y:
+      c.scene.markChanged()
+      layer.x = x
+      layer.y = y
     layer.originX = layer.bounds.x - bounds.x
     layer.originY = layer.bounds.y - bounds.y
     layer.inputRegion = core.activeInputRegion
-    if configured.width > 0 and not configured.resizing and
+    if configured.width > 0 and configured.mode == windowed and not configured.resizing and
         configured.positionGeneration == layer.positionGeneration:
       let role = c.objects.getOrDefault(core.roleId)
       if role != nil and role.kind == xdgToplevel and not role.window.resizing:
@@ -384,6 +405,16 @@ proc showSurface(
   if not core.layer.mapped:
     c.scene.show(core.layer, parent, subsurfaceRoot, core.popupX, core.popupY)
     c.mappedSurfaces.add(core)
+    if core.role == toplevelRole:
+      let role = c.objects.getOrDefault(core.roleId)
+      if role.transientParent != nil:
+        let parent = role.transientParent.shellSurface.coreSurface.layer
+        c.scene.setTransient(core.layer, parent)
+    if c.seat != nil and core.role == popupRole:
+      for i in 0 ..< c.seat.popupGrabs.len:
+        if c.seat.popupGrabs[i].clientId == c.id and
+            c.seat.popupGrabs[i].id == core.roleId:
+          c.seat.popupGrabs[i].layer = core.layer
     for i in 0 ..< c.outputs.len:
       c.send encodeWlSurfaceEnter(core.id, c.outputs[i].id)
 
@@ -508,6 +539,9 @@ proc applySurfaceState(
     c.scene.remove(core.layer)
     core.content = Rect()
   if core.layer != nil:
+    if core.layer.visible() and
+        (core.layer.scale != state.scale or core.layer.transform != state.transform):
+      c.scene.markChanged()
     core.layer.scale = state.scale
     core.layer.transform = state.transform
     let (width, height) = core.layer.surfaceDimensions()
@@ -519,6 +553,19 @@ proc applySurfaceState(
     changes.attachments.add(move(commit))
 
 proc unmap(c: Client, resource: Resource) {.lameRaises.} =
+  if resource.role == toplevelRole and resource.roleId != 0:
+    let role = c.objects.getOrDefault(resource.roleId)
+    let objects = c.objects
+    for _, child in objects:
+      if child.kind == xdgToplevel and child.transientParent == role:
+        child.transientParent = role.transientParent
+        let parent =
+          if role.transientParent != nil:
+            role.transientParent.shellSurface.coreSurface.layer
+          else:
+            nil
+        c.scene.setTransient(child.shellSurface.coreSurface.layer, parent)
+    role.transientParent = nil
   c.hideSubsurfaces(resource)
   c.hideSurface(resource)
   c.scene.remove(resource.layer)
@@ -579,8 +626,12 @@ proc gatherSubsurfaceLayers(
         let layer = child.layer
         layer.originX = core.layer.originX + child.childX
         layer.originY = core.layer.originY + child.childY
-        layer.x = layer.originX + child.content.x
-        layer.y = layer.originY + child.content.y
+        let x = layer.originX + child.content.x
+        let y = layer.originY + child.content.y
+        if layer.x != x or layer.y != y:
+          c.scene.markChanged()
+          layer.x = x
+          layer.y = y
         layer.bounds = Rect(
           x: layer.x,
           y: layer.y,
@@ -618,8 +669,17 @@ proc descendsFrom(c: Client, popup, ancestor: Resource): bool =
     parent = role.popupParent
   false
 
+proc retirePopupGrab(c: Client, id: uint32) =
+  if c.seat != nil:
+    for i in countdown(c.seat.popupGrabs.high, 0):
+      let grab = c.seat.popupGrabs[i]
+      if grab.clientId == c.id and grab.id == id:
+        c.seat.popupGrabs.delete(i)
+        break
+
 proc dismissPopup(c: Client, popup: Resource) {.lameRaises.} =
   if not popup.dismissed:
+    c.retirePopupGrab(popup.id)
     let core = popup.shellSurface.coreSurface
     c.unmap(core)
     core.mapping = XdgMapping()
@@ -640,7 +700,7 @@ proc requireTopmost(c: Client, popup: Resource, mappedOnly = false) {.lameRaises
     let candidate = c.popupStack[i]
     if candidate == popup:
       return
-    if candidate.popupRoot == popup.popupRoot and
+    if not candidate.dismissed and candidate.popupRoot == popup.popupRoot and
         (not mappedOnly or candidate.shellSurface.coreSurface.mapping.isMapped):
       fail(
         popup.shellSurface.wmBase.id, XdgNotTopmostPopup, "popup is below another popup"
@@ -665,8 +725,12 @@ proc sendToplevelConfigure(c: Client, role: Resource) {.lameRaises.} =
   if not core.mapping.canConfigure():
     fail(1, 2, "too many outstanding xdg_surface configures")
   let window = role.window
-  var states = default(array[8, byte])
+  var states = default(array[12, byte])
   var count = 0
+  if window.mode != windowed:
+    let state = if window.mode == maximized: XdgStateMaximized else: XdgStateFullscreen
+    copyMem(addr states[count], addr state, sizeof(state))
+    count += sizeof(state)
   if window.resizing:
     let state = XdgStateResizing
     copyMem(addr states[count], addr state, sizeof(state))
@@ -679,6 +743,44 @@ proc sendToplevelConfigure(c: Client, role: Resource) {.lameRaises.} =
     role.id, window.width, window.height, states.toOpenArray(0, count - 1)
   )
   c.sendSurfaceConfigure(core, window)
+
+proc configureWindowMode(c: Client, role: Resource) {.lameRaises.} =
+  let core = role.shellSurface.coreSurface
+  let layer = core.layer
+  let mode =
+    if role.wantsFullscreen:
+      fullscreen
+    elif role.wantsMaximized:
+      maximized
+    else:
+      windowed
+  let prior = role.window
+  let changed = mode != prior.mode
+  if changed and prior.mode == windowed and layer != nil and layer.windowMode == windowed:
+    role.normalBounds = layer.bounds
+  var window = WindowConfigure(mode: mode, activated: prior.activated)
+  if layer != nil:
+    if changed:
+      inc layer.positionGeneration
+      if c.seat != nil and c.seat.windowGrab.target == layer:
+        c.seat.windowGrab = WindowGrab()
+        c.seat.buttons.setLen(0)
+        c.seat.buttonSerial = 0
+    window.positionGeneration = layer.positionGeneration
+  if mode != windowed:
+    window.width = c.scene.width
+    window.height = c.scene.height
+    window.place = true
+  elif role.normalBounds.width > 0 and (changed or prior.place):
+    let normal = role.normalBounds
+    window.width = int32(normal.width)
+    window.height = int32(normal.height)
+    window.x = normal.x
+    window.y = normal.y
+    window.place = true
+  role.window = window
+  if not core.mapping.needsConfigure:
+    c.sendToplevelConfigure(role)
 
 proc sendPopupConfigure(c: Client, core, popup: Resource) {.lameRaises.} =
   let parent = popup.popupParent
@@ -742,6 +844,9 @@ proc commitSurface(
             else:
               c.unmap(resource)
               role.window = WindowConfigure()
+              role.normalBounds = Rect()
+              role.wantsMaximized = false
+              role.wantsFullscreen = false
               role.limits = SizeLimits()
               role.pendingLimits = SizeLimits()
         else:
@@ -954,7 +1059,9 @@ proc startWindowGrab(
   let target = role.shellSurface.coreSurface.layer
   if not c.scene.manageWindows or seat == nil or target == nil or serial == 0 or
       serial != seat.buttonSerial or seat.buttons.len == 0 or
-      seat.pointerFocus.rootLayer() != target or seat.windowGrab.target != nil:
+      seat.pointerFocus.rootLayer() != target or seat.windowGrab.target != nil or
+      seat.popupGrabs.len != 0 or role.window.mode != windowed or
+      target.windowMode != windowed:
     return
   seat.buttonSerial = 0
   inc target.positionGeneration
@@ -989,6 +1096,49 @@ proc handleXdgToplevel(
     discard packet.decode(decodeXdgToplevelSetTitle)
   of "set_app_id":
     discard packet.decode(decodeXdgToplevelSetAppId)
+  of "set_parent":
+    let req = packet.decode(decodeXdgToplevelSetParent)
+    var parent = c.nullable(req.parent, xdgToplevel)
+    var ancestor = parent
+    while ancestor != nil:
+      if ancestor == resource:
+        fail(
+          resource.id, XdgInvalidToplevelParent, "a toplevel cannot be its own ancestor"
+        )
+      ancestor = ancestor.transientParent
+    if parent != nil and not parent.shellSurface.coreSurface.mapping.isMapped:
+      parent = nil
+    resource.transientParent = parent
+    let layer = resource.shellSurface.coreSurface.layer
+    let parentLayer = if parent != nil: parent.shellSurface.coreSurface.layer else: nil
+    c.scene.setTransient(layer, parentLayer)
+  of "show_window_menu":
+    let req = packet.decode(decodeXdgToplevelShowWindowMenu)
+    if c.lookup(req.seat).kind != inputSeat:
+      fail(1, 1, "window menu requires a wl_seat")
+  of "set_maximized":
+    discard packet.decode(decodeXdgToplevelSetMaximized)
+    resource.wantsMaximized = true
+    c.configureWindowMode(resource)
+  of "unset_maximized":
+    discard packet.decode(decodeXdgToplevelUnsetMaximized)
+    resource.wantsMaximized = false
+    c.configureWindowMode(resource)
+  of "set_fullscreen":
+    let req = packet.decode(decodeXdgToplevelSetFullscreen)
+    discard c.nullable(req.output, output)
+    resource.wantsFullscreen = true
+    c.configureWindowMode(resource)
+  of "unset_fullscreen":
+    discard packet.decode(decodeXdgToplevelUnsetFullscreen)
+    resource.wantsFullscreen = false
+    c.configureWindowMode(resource)
+  of "set_minimized":
+    discard packet.decode(decodeXdgToplevelSetMinimized)
+    let core = resource.shellSurface.coreSurface
+    if c.scene.manageWindows and core.layer != nil and core.layer.mapped:
+      c.dismissChildren(core)
+      c.scene.minimize(core.layer, true)
   of "set_min_size":
     let req = packet.decode(decodeXdgToplevelSetMinSize)
     if req.width < 0 or req.height < 0:
@@ -1016,6 +1166,13 @@ proc handleXdgToplevel(
   else:
     fail(1, 1, "unsupported experimental xdg_toplevel request")
 
+func owns*(c: Client, target: Layer): bool =
+  target != nil and target.identity != nil and target.identity.alive and
+    target.identity.clientId == c.id and not c.closing
+
+func owns*(c: Client, grab: PopupGrab): bool =
+  c.id == grab.clientId
+
 proc handlePopup(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
@@ -1023,6 +1180,7 @@ proc handlePopup(
   of "destroy":
     discard packet.decode(decodeXdgPopupDestroy)
     c.requireTopmost(resource)
+    c.retirePopupGrab(resource.id)
     c.destroyRole(resource)
     for i in 0 ..< c.popupStack.len:
       if c.popupStack[i] == resource:
@@ -1033,11 +1191,46 @@ proc handlePopup(
     let boundSeat = c.lookup(req.seat)
     if boundSeat.kind != inputSeat:
       fail(1, 0, "popup grab does not reference a seat")
-    fail(resource.id, 0, "popup grabs are unsupported")
+    let core = resource.shellSurface.coreSurface
+    if resource.grabbed or core.mapping.isMapped:
+      fail(resource.id, 0, "popup grab must precede mapping")
+    let seat = c.seat
+    let parent = resource.popupParent
+    let parentRole = c.objects.getOrDefault(parent.roleId)
+    if parentRole != nil and parentRole.kind == xdgPopup:
+      if not parentRole.grabbed:
+        fail(
+          resource.shellSurface.wmBase.id, XdgInvalidPopupParent,
+          "popup parent has no grab",
+        )
+      if parentRole.dismissed:
+        c.dismissPopup(resource)
+        return
+      if seat.popupGrabs.len == 0 or seat.popupGrabs[^1].id != parentRole.id or
+          seat.popupGrabs[^1].clientId != c.id:
+        fail(
+          resource.shellSurface.wmBase.id, XdgNotTopmostPopup,
+          "popup parent is not topmost",
+        )
+    elif seat.popupGrabs.len != 0:
+      c.dismissPopup(resource)
+      return
+    let pointerSerial = req.serial == seat.buttonSerial and c.owns(seat.pointerFocus)
+    let keyboardSerial = req.serial in c.clipboardSerials and c.owns(seat.keyboardFocus)
+    if req.serial == 0 or not (pointerSerial or keyboardSerial) or
+        seat.windowGrab.target != nil:
+      c.dismissPopup(resource)
+      return
+    resource.grabbed = true
+    seat.popupGrabs.add PopupGrab(clientId: c.id, id: resource.id)
   else:
     fail(1, 1, "unknown request at the bound popup version")
 
 proc clearMapped(c: Client) =
+  if c.seat != nil:
+    for i in countdown(c.seat.popupGrabs.high, 0):
+      if c.seat.popupGrabs[i].clientId == c.id:
+        c.seat.popupGrabs.delete(i)
   let objects = c.objects
   for _, resource in objects:
     if resource.kind == surface:
@@ -1056,10 +1249,6 @@ proc close*(c: Client) =
   c.clearMapped()
   c.transport.close()
 
-func owns*(c: Client, target: Layer): bool =
-  target != nil and target.identity != nil and target.identity.alive and
-    target.identity.clientId == c.id and not c.closing
-
 func toplevelAt(c: Client, layer: Layer): Resource =
   if not c.owns(layer) or not layer.mapped:
     return nil
@@ -1073,6 +1262,17 @@ proc dropClient(c: Client) =
   c.closing = true
   c.clearOwnedSelection()
   c.clearMapped()
+
+proc dismissPopupGrab*(c: Client, grab: PopupGrab) =
+  try:
+    let popup = c.objects.getOrDefault(grab.id)
+    if popup != nil and popup.kind == xdgPopup:
+      c.dismissChildren(popup.shellSurface.coreSurface)
+      c.dismissPopup(popup)
+    else:
+      c.retirePopupGrab(grab.id)
+  except LameError:
+    c.dropClient()
 
 proc invalidateOffer(device: Resource) =
   if device.clipboardOffer != nil:
@@ -1116,11 +1316,18 @@ proc syncClipboard*(c: Client, target: Layer) =
   except LameError:
     c.dropClient()
 
-proc outputModeChanged*(c: Client) =
+proc outputModeChanged*(c: Client, resized: bool) =
   if not c.closing:
     try:
       for i in 0 ..< c.outputs.len:
         c.sendOutputMode(c.outputs[i])
+      if resized:
+        for i in 0 ..< c.mappedSurfaces.len:
+          let core = c.mappedSurfaces[i]
+          if core.role == toplevelRole:
+            let role = c.objects.getOrDefault(core.roleId)
+            if role.window.mode != windowed:
+              c.configureWindowMode(role)
     except LameError:
       c.dropClient()
 
@@ -1440,6 +1647,14 @@ proc handleSeat(
     discard packet.decode(decodeWlSeatGetTouch)
     fail(resource.id, 0, "seat has no touch capability")
 
+func hasPendingFrames*(c: Client): bool =
+  if not c.closing:
+    for i in 0 ..< c.mappedSurfaces.len:
+      let core = c.mappedSurfaces[i]
+      if core.committedFrames.len != 0 and core.layer.visible():
+        return true
+  false
+
 proc repaint*(c: Client, timeMs: uint32): bool =
   if c.closing:
     return true
@@ -1447,6 +1662,8 @@ proc repaint*(c: Client, timeMs: uint32): bool =
     var queued = false
     for i in 0 ..< c.mappedSurfaces.len:
       let core = c.mappedSurfaces[i]
+      if not core.layer.visible():
+        continue
       for j in 0 ..< core.committedFrames.len:
         let id = core.committedFrames[j]
         c.send encodeWlCallbackDone(id, timeMs)

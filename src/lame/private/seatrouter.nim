@@ -37,23 +37,35 @@ proc updateGrab(clients: openArray[Client], seat: Seat, done: bool) =
     if done:
       seat.windowGrab = WindowGrab()
 
+proc dismissPopups(clients: openArray[Client], seat: Seat) =
+  if seat.popupGrabs.len > 0:
+    let grab = seat.popupGrabs[0]
+    for i in 0 ..< clients.len:
+      if clients[i].owns(grab):
+        clients[i].dismissPopupGrab(grab)
+        break
+    seat.popupGrabs.setLen(0)
+
 proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let previous = seat.pointerFocus
-  if seat.windowGrab.target != nil and not seat.windowGrab.target.mapped:
+  if seat.windowGrab.target != nil and not seat.windowGrab.target.visible():
     seat.windowGrab = WindowGrab()
     seat.buttons.setLen(0)
     seat.buttonSerial = 0
-  if previous != nil and not previous.mapped:
+  if previous != nil and not previous.visible():
     seat.buttons.setLen(0)
     seat.buttonSerial = 0
-  let target =
+  var target =
     if seat.pointerInside and seat.windowGrab.target == nil:
-      if seat.buttons.len > 0:
+      if seat.buttons.len > 0 and previous.visible():
         previous
       else:
         scene.hitTest(seat.pointerX, seat.pointerY)
     else:
       nil
+  if seat.popupGrabs.len > 0 and target != nil and
+      target.identity.clientId != seat.popupGrabs[0].clientId:
+    target = nil
   if target == previous:
     return
   seat.pointerFocus = target
@@ -67,11 +79,16 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
 
 proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let active = seat.keyboardInside and seat.keymap().fd >= 0
-  if active and (seat.selected == nil or not seat.selected.mapped):
+  if active and not seat.selected.visible():
     seat.selected = seat.pointerFocus.keyboardLayer()
-    if seat.selected == nil or not seat.selected.mapped:
+    if not seat.selected.visible():
       seat.selected = scene.topLayer().keyboardLayer()
-  let target = if active: seat.selected else: nil
+  var target = if active: seat.selected else: nil
+  if active:
+    for i in countdown(seat.popupGrabs.high, 0):
+      if seat.popupGrabs[i].layer.visible():
+        target = seat.popupGrabs[i].layer
+        break
   let previous = seat.keyboardFocus
   for i in 0 ..< clients.len:
     clients[i].syncClipboard(target)
@@ -107,6 +124,37 @@ proc trackKey(seat: Seat, code, state: uint32): bool =
   copyMem(addr seat.keys[first], addr code, 4)
   true
 
+func altHeld(seat: Seat): bool =
+  for i in 0 ..< seat.keys.len div 4:
+    var code = 0'u32
+    copyMem(addr code, addr seat.keys[i * 4], 4)
+    if code == 56 or code == 100: # KEY_LEFTALT, KEY_RIGHTALT
+      return true
+  false
+
+proc switchWindow(
+    scene: Scene, seat: Seat, clients: openArray[Client], event: InputEvent
+): bool =
+  if not scene.manageWindows or event.code != 15: # KEY_TAB
+    return false
+  if event.state == 0:
+    let switching = seat.switchingWindow
+    seat.switchingWindow = false
+    return switching
+  elif event.state == 1 and (seat.switchingWindow or seat.altHeld()):
+    if not seat.switchingWindow:
+      seat.switchingWindow = true
+      dismissPopups(clients, seat)
+      let next = scene.nextWindow(seat.selected)
+      if next != nil:
+        scene.minimize(next, false)
+        seat.selected = next
+        scene.raiseWindow(next)
+      refreshPointer(scene, seat, clients)
+      refreshKeyboard(scene, seat, clients)
+    return true
+  false
+
 proc resetPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
   seat.pointerInside = false
   seat.buttons.setLen(0)
@@ -119,7 +167,14 @@ proc pointerButton(
 ) =
   let target = seat.pointerFocus
   let changingWindow = seat.windowGrab.target != nil
-  if not changingWindow and (target == nil or not target.mapped):
+  if seat.popupGrabs.len > 0 and target == nil and event.state == 1:
+    dismissPopups(clients, seat)
+    seat.buttons.setLen(0)
+    seat.buttonSerial = 0
+    refreshPointer(scene, seat, clients)
+    refreshKeyboard(scene, seat, clients)
+    return
+  if not changingWindow and not target.visible():
     return
   var index = -1
   for i in 0 ..< seat.buttons.len:
@@ -166,9 +221,12 @@ proc routeInput*(
       resetPointer(scene, seat, clients)
     if (capabilities and SeatKeyboard) == 0:
       seat.keyboardInside = false
+      seat.switchingWindow = false
       seat.keys.setLen(0)
       seat.modifiers = InputEvent(kind: keyboardModifiers)
       seat.clearKeymap()
+      dismissPopups(clients, seat)
+      refreshPointer(scene, seat, clients)
       refreshKeyboard(scene, seat, clients)
     for i in 0 ..< clients.len:
       clients[i].deliverInput(
@@ -210,11 +268,15 @@ proc routeInput*(
       refreshKeyboard(scene, seat, clients)
   of keyboardLeave:
     seat.keyboardInside = false
+    seat.switchingWindow = false
     seat.keys.setLen(0)
     seat.modifiers = InputEvent(kind: keyboardModifiers)
+    dismissPopups(clients, seat)
+    refreshPointer(scene, seat, clients)
     refreshKeyboard(scene, seat, clients)
   of keyboardKey:
-    if seat.keyboardInside and seat.trackKey(event.code, event.state):
+    if seat.keyboardInside and not switchWindow(scene, seat, clients, event) and
+        seat.trackKey(event.code, event.state):
       clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
   of keyboardModifiers:
     seat.modifiers = event

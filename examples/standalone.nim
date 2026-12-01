@@ -10,7 +10,7 @@ when not (defined(nimony) and (defined(linux) or defined(bsd))):
 
 import std/[cmdline, envvars, monotimes, oserrors, strutils, syncio, times, volatile]
 from std/posix/posix import O_RDONLY
-import lame/[server, wire]
+import lame/[server, shm, wire]
 import lame/private/[oscompat, posixcompat]
 include ../src/lame/private/errorpragmas
 
@@ -49,6 +49,7 @@ proc closeSession(session: ptr Session): cint {.importc: "lame_session_close".}
 proc sessionError(session: ptr Session): cstring {.importc: "lame_session_error".}
 proc stepSession(session: ptr Session): cint {.importc: "lame_session_step".}
 proc generation(session: ptr Session): cuint {.importc: "lame_session_generation".}
+proc outputEpoch(session: ptr Session): cuint {.importc: "lame_session_output_epoch".}
 proc outputMode(
   session: ptr Session, width, height, refreshMilliHz: var uint32
 ) {.importc: "lame_session_mode".}
@@ -146,13 +147,16 @@ proc configuration(): Configuration {.lameRaises.} =
   if result.socket[0] != '/':
     failWire("The Wayland socket path must be absolute.")
 
-proc checkDevice(path: string) {.lameRaises.} =
+proc checkDevice(path: string, allowAbsent = false) {.lameRaises.} =
   if path.len == 0 or path[0] != '/' or '\0' in path:
     failWire("Use an absolute device path.")
   var nativePath = path
   var info = default(Stat)
   if statDevice(nativePath.toCString, info) < 0:
-    failOs(osLastError(), path)
+    let error = osLastError()
+    if allowAbsent and int32(error) == ENOENT:
+      return
+    failOs(error, path)
   if isCharacterDevice(info.st_mode) == 0:
     failWire("Expected a character device at " & path)
 
@@ -302,6 +306,11 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   echo "WAYLAND_DISPLAY=", socketPath
   stdout.flushFile()
   let start = getMonoTime()
+  var lastFrame = start
+  var cachedFrame = ShmFrame()
+  var lastRevision = high(uint64)
+  var lastEpoch = 0.cuint
+  var lastX, lastY = -1.cint
   var input = InputState()
   var sessionGeneration = session.generation()
   while volatileLoad(addr stopping) == Sig_atomic(0):
@@ -335,11 +344,11 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         )
     session.dispatchInput(display, input)
     if presented > 0:
-      let time = (getMonoTime() - start).inMilliseconds and int64(high(uint32))
+      lastFrame = getMonoTime()
+      let time = (lastFrame - start).inMilliseconds and int64(high(uint32))
       display.repaint(uint32(time))
     display.step(8)
     if session.canPresent() != 0:
-      let frame = display.compose()
       let visible = (input.capabilities and SeatPointer) != 0
       let x =
         if visible:
@@ -351,13 +360,30 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           cint(int32(input.y) div 256)
         else:
           -1.cint
-      session.present(addr frame.pixels[0], x, y).check(session)
+      let revision = display.sceneRevision()
+      let epoch = session.outputEpoch()
+      if revision != lastRevision or epoch != lastEpoch or x != lastX or y != lastY:
+        if revision != lastRevision:
+          cachedFrame = display.compose()
+        session.present(addr cachedFrame.pixels[0], x, y).check(session)
+        lastRevision = revision
+        lastEpoch = epoch
+        lastX = x
+        lastY = y
+      elif display.hasPendingFrames():
+        # A client can request a frame callback without submitting damage.
+        let period = 1_000_000_000_000'i64 div max(1'i64, int64(refreshMilliHz))
+        let now = getMonoTime()
+        if (now - lastFrame).inNanoseconds >= period:
+          lastFrame = now
+          let time = (now - start).inMilliseconds and int64(high(uint32))
+          display.repaint(uint32(time))
 
 proc run() {.lameRaises.} =
   var config = configuration()
   checkDevice(config.card)
   for path in config.devices:
-    checkDevice(path)
+    checkDevice(path, allowAbsent = true)
   discard signal(SIGINT, stop)
   discard signal(SIGTERM, stop)
   if config.outputControl.len != 0:

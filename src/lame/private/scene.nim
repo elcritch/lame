@@ -23,7 +23,7 @@ type
     alive*: bool
 
   Layer* = ref object
-    toplevel, subsurfaceRoot: Layer
+    toplevel, subsurfaceRoot, transientFor: Layer
     x*, y*: int64
     frame: ShmFrame
     scale*: int32 = 1
@@ -32,11 +32,14 @@ type
     originX*, originY*: int64
     bounds*: Rect
     positionGeneration*: uint32
+    windowMode*: WindowMode
+    minimized*: bool
     inputRegion*: InputRegion
     mapped*: bool
 
   Scene* = ref object
     width*, height*: int32
+    revision*: uint64
     refreshMilliHz*: int32 = 60_000
     manageWindows*: bool
     nextWindow: int
@@ -45,8 +48,14 @@ type
 
 const maxSceneBytes = 2 * MaxShmFrameBytes
 
+proc markChanged*(scene: Scene) =
+  inc scene.revision
+
 func rootLayer*(layer: Layer): Layer =
   if layer != nil and layer.toplevel != nil: layer.toplevel else: layer
+
+func visible*(layer: Layer): bool =
+  layer != nil and layer.mapped and not layer.rootLayer().minimized
 
 func keyboardLayer*(layer: Layer): Layer =
   if layer != nil and layer.subsurfaceRoot != nil: layer.subsurfaceRoot else: layer
@@ -78,6 +87,8 @@ proc storeFrame*(scene: Scene, current: var Layer, frame: sink ShmFrame): bool =
 
   if current == nil:
     current = Layer()
+  elif current.visible():
+    scene.markChanged()
   current.frame = frame
   scene.bytes = retainedBytes + frameBytes
   true
@@ -107,6 +118,7 @@ proc show*(
     else:
       scene.layers.insert(layer, index)
   layer.mapped = true
+  scene.markChanged()
 
 proc restackSubsurfaces*(scene: Scene, root: Layer, stack: openArray[Layer]) =
   var ordered: seq[Layer] = @[]
@@ -117,24 +129,50 @@ proc restackSubsurfaces*(scene: Scene, root: Layer, stack: openArray[Layer]) =
         ordered.add(stack[j])
     elif layer.subsurfaceRoot != root:
       ordered.add(layer)
-  scene.layers = ordered
+  if ordered.len != scene.layers.len:
+    scene.layers = ordered
+    scene.markChanged()
+    return
+  for i in 0 ..< ordered.len:
+    if ordered[i] != scene.layers[i]:
+      scene.layers = ordered
+      scene.markChanged()
+      return
+
+func windowGroup(layer: Layer): Layer =
+  result = layer.rootLayer()
+  while result != nil and result.transientFor != nil:
+    result = result.transientFor
 
 proc raiseWindow*(scene: Scene, layer: Layer) =
-  let root = layer.rootLayer()
-  if scene.layers.len == 0 or scene.layers[scene.layers.high].rootLayer() == root:
+  let group = layer.windowGroup()
+  if scene.layers.len == 0 or scene.layers[scene.layers.high].windowGroup() == group:
     return
   var ordered: seq[Layer] = @[]
   for i in 0 ..< scene.layers.len:
-    if scene.layers[i].rootLayer() != root:
+    if scene.layers[i].windowGroup() != group:
       ordered.add(scene.layers[i])
   for i in 0 ..< scene.layers.len:
-    if scene.layers[i].rootLayer() == root:
+    if scene.layers[i].windowGroup() == group:
       ordered.add(scene.layers[i])
   scene.layers = ordered
+  scene.markChanged()
+
+proc setTransient*(scene: Scene, child, parent: Layer) =
+  if child == nil or child.transientFor == parent:
+    return
+  child.transientFor = nil
+  if parent != nil:
+    # Move the child and its own dialogs above the parent's window group.
+    scene.raiseWindow(parent)
+    scene.raiseWindow(child)
+    child.transientFor = parent
 
 proc moveWindow*(scene: Scene, root: Layer, x, y: int64) =
   let dx = x - root.bounds.x
   let dy = y - root.bounds.y
+  if dx == 0 and dy == 0:
+    return
   for i in 0 ..< scene.layers.len:
     let layer = scene.layers[i]
     if layer.rootLayer() == root:
@@ -144,6 +182,12 @@ proc moveWindow*(scene: Scene, root: Layer, x, y: int64) =
       layer.y += dy
       layer.originX += dx
       layer.originY += dy
+  scene.markChanged()
+
+proc minimize*(scene: Scene, layer: Layer, minimized: bool) =
+  if layer.minimized != minimized:
+    layer.minimized = minimized
+    scene.markChanged()
 
 proc positionWindow*(scene: Scene, root: Layer, x, y: int64) =
   let visibleX = min(32'i64, min(root.bounds.width, int64(scene.width)))
@@ -153,11 +197,27 @@ proc positionWindow*(scene: Scene, root: Layer, x, y: int64) =
   if left != root.bounds.x or top != root.bounds.y:
     scene.moveWindow(root, left, top)
 
+func nextWindow*(scene: Scene, current: Layer): Layer =
+  let root = current.rootLayer()
+  var first: Layer = nil
+  var found = root == nil
+  for i in countdown(scene.layers.high, 0):
+    let layer = scene.layers[i]
+    if layer == layer.rootLayer():
+      if first == nil:
+        first = layer
+      if found:
+        return layer
+      found = layer == root
+  first
+
 proc setMode*(scene: Scene, width, height, refreshMilliHz: int32) =
   let resized = width != scene.width or height != scene.height
   scene.width = width
   scene.height = height
   scene.refreshMilliHz = refreshMilliHz
+  if resized:
+    scene.markChanged()
   if resized and scene.manageWindows:
     for i in 0 ..< scene.layers.len:
       let layer = scene.layers[i]
@@ -173,9 +233,14 @@ proc hide*(scene: Scene, layer: Layer) =
     layer.mapped = false
     layer.toplevel = nil
     layer.subsurfaceRoot = nil
+    scene.markChanged()
 
 proc remove*(scene: Scene, layer: var Layer) =
   if layer != nil:
+    if layer == layer.rootLayer():
+      for i in 0 ..< scene.layers.len:
+        if scene.layers[i].transientFor == layer:
+          scene.layers[i].transientFor = layer.transientFor
     scene.hide(layer)
     scene.bytes -= layer.frame.pixels.len * sizeof(uint32)
     layer.frame = ShmFrame()
@@ -191,13 +256,26 @@ func accepts(region: InputRegion, x, y: int64): bool =
       return region.operations[i].add
   false
 
+func compositionStart*(scene: Scene): tuple[first: int, opaque: bool] =
+  for i in countdown(scene.layers.high, 0):
+    let layer = scene.layers[i]
+    if layer.visible() and layer == layer.rootLayer() and layer.windowMode == fullscreen:
+      var first = i
+      while first > 0 and scene.layers[first - 1].rootLayer() == layer:
+        dec first
+      return (first, true)
+  (0, false)
+
 func hitTest*(scene: Scene, x, y: WireFixed): Layer =
   let pixelX = int64(int32(x)) shr 8
   let pixelY = int64(int32(y)) shr 8
   if pixelX < 0 or pixelY < 0 or pixelX >= scene.width or pixelY >= scene.height:
     return nil
-  for i in countdown(scene.layers.high, 0):
+  let (first, _) = scene.compositionStart()
+  for i in countdown(scene.layers.high, first):
     let layer = scene.layers[i]
+    if not layer.visible():
+      continue
     let (width, height) = layer.surfaceDimensions()
     if pixelX >= layer.x and pixelY >= layer.y and pixelX < layer.x + width and
         pixelY < layer.y + height and
@@ -206,8 +284,9 @@ func hitTest*(scene: Scene, x, y: WireFixed): Layer =
   nil
 
 func topLayer*(scene: Scene): Layer =
-  if scene.layers.len > 0:
-    return scene.layers[scene.layers.high]
+  for i in countdown(scene.layers.high, 0):
+    if scene.layers[i].visible():
+      return scene.layers[i]
   nil
 
 func over(source, destination: uint32): uint32 {.inline.} =
@@ -272,5 +351,10 @@ proc compose*(scene: Scene): ShmFrame {.lameRaises.} =
   let height = int(scene.height)
   result =
     ShmFrame(width: width, height: height, pixels: newSeq[uint32](width * height))
-  for i in 0 ..< scene.layers.len:
-    result.draw(scene.layers[i])
+  let (first, opaque) = scene.compositionStart()
+  if opaque:
+    for i in 0 ..< result.pixels.len:
+      result.pixels[i] = 0xff00_0000'u32
+  for i in first ..< scene.layers.len:
+    if scene.layers[i].visible():
+      result.draw(scene.layers[i])

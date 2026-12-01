@@ -10,9 +10,17 @@ type
     readyToMap
     mapped
 
+  WindowMode* = enum
+    windowed
+    maximized
+    fullscreen
+
   WindowConfigure* = object
     width*, height*: int32
+    mode*: WindowMode
     resizing*, activated*: bool
+    acknowledged*, place*: bool
+    x*, y*: int64
     anchorRight*, anchorBottom*: bool
     right*, bottom*: int64
     positionGeneration*: uint32
@@ -37,7 +45,10 @@ const
   XdgInvalidSize* = 5'u32
   XdgDefunctRole* = 6'u32
   XdgInvalidResizeEdge* = 0'u32
+  XdgInvalidToplevelParent* = 1'u32
   XdgInvalidToplevelSize* = 2'u32
+  XdgStateMaximized* = 1'u32
+  XdgStateFullscreen* = 2'u32
   XdgStateResizing* = 3'u32
   XdgStateActivated* = 4'u32
   MaxPendingConfigures* = 256
@@ -65,6 +76,7 @@ proc acknowledge*(mapping: var XdgMapping, serial: uint32): bool =
   for i in 0 ..< mapping.pending.len:
     if mapping.pending[i].serial == serial:
       mapping.acknowledged = mapping.pending[i].window
+      mapping.acknowledged.acknowledged = true
       for j in i + 1 ..< mapping.pending.len:
         mapping.pending[j - i - 1] = mapping.pending[j]
       mapping.pending.setLen(mapping.pending.len - i - 1)

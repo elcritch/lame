@@ -391,6 +391,167 @@ proc pixel(display: DisplayServer, x, y: int): uint32 {.lameRaises.} =
   frame.pixels[y * frame.width + x]
 
 suite "nested window management":
+  test "maximize, enter and exit fullscreen, then restore the window bounds":
+    withSeatOutput(display, path, 240, 180, true):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      const red = 0xffaa0000'u32
+      const blue = 0xff0000aa'u32
+      lower.mapWindow(display, 80, SeatPointer, 75, red)
+      upper.mapWindow(display, 60, SeatPointer, 40, blue)
+
+      upper.request(toplevel, 9) # set_maximized
+      upper.exchange(display)
+      let maximized = upper.expectConfigure(240, 180, [1'u32])
+      check display.pixel(0, 0) == red
+      upper.request(shell, 4, [maximized])
+      upper.request(core, 6)
+      upper.exchange(display)
+      check display.pixel(0, 0) == blue
+
+      upper.request(toplevel, 11, [0'u32]) # set_fullscreen
+      upper.exchange(display)
+      let fullscreen = upper.expectConfigure(240, 180, [2'u32])
+      upper.request(shell, 4, [fullscreen])
+      upper.request(core, 6)
+      upper.exchange(display)
+      check display.pixel(0, 0) == 0xff000000'u32
+      check display.pixel(90, 70) == blue
+
+      upper.request(toplevel, 12) # unset_fullscreen
+      upper.exchange(display)
+      let returnToMaximized = upper.expectConfigure(240, 180, [1'u32])
+      upper.request(shell, 4, [returnToMaximized])
+      upper.request(core, 6)
+      upper.exchange(display)
+      check display.pixel(0, 0) == blue
+
+      upper.request(toplevel, 10) # unset_maximized
+      upper.exchange(display)
+      let restored = upper.expectConfigure(60, 40, [])
+      upper.request(shell, 4, [restored])
+      upper.request(core, 6)
+      upper.exchange(display)
+      check display.pixel(0, 0) == red
+      check display.pixel(48, 32) == blue
+      check display.pixel(108, 72) == 0
+
+  test "minimize hides the window until Alt+Tab restores it":
+    withSeatOutput(display, path, 240, 180, true):
+      const red = 0xffaa0000'u32
+      const blue = 0xff0000aa'u32
+      let caps = SeatPointer or SeatKeyboard
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 80, caps, 75, red)
+      upper.mapWindow(display, 60, caps, 40, blue)
+      display.installKeymap()
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      upper.receive(display)
+      discard upper.expectConfigure(0, 0, [4'u32])
+      upper.request(toplevel, 13) # set_minimized
+      upper.exchange(display)
+      discard upper.expectConfigure(0, 0, [])
+      lower.receive(display)
+      discard lower.expectConfigure(0, 0, [4'u32])
+      check display.pixel(48, 32) == red
+
+      display.sendInput(InputEvent(kind: keyboardKey, code: 56, state: 1))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 15, state: 1))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 15, state: 0))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 56, state: 0))
+      upper.receive(display)
+      discard upper.expectConfigure(0, 0, [4'u32])
+      check display.pixel(48, 32) == blue
+
+  test "a popup grabs keyboard focus and closes when the user clicks another client":
+    withSeatOutput(display, path, 240, 180, true):
+      let caps = SeatPointer or SeatKeyboard
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 80, caps, 75)
+      upper.mapWindow(display, 60, caps, 40)
+      display.installKeymap()
+      upper.request(seatId, 1, [keyboardId])
+      upper.exchange(display)
+      upper.readKeymap()
+      display.sendInput(point(pointerEnter, 49, 33))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      display.click(1)
+      upper.receive(display)
+      discard upper.event(pointerId, 0)
+      discard upper.expectConfigure(0, 0, [4'u32])
+      discard upper.event(keyboardId, 1)
+      discard upper.event(keyboardId, 4)
+      let button = upper.event(pointerId, 3)
+      var pos = HeaderSize
+      let serial = button.readUint(pos)
+
+      const positioner = 15'u32
+      const popupCore = 16'u32
+      const popupShell = 17'u32
+      const popup = 18'u32
+      upper.request(wmBase, 1, [positioner])
+      upper.request(positioner, 1, [10'u32, 10])
+      upper.request(positioner, 2, [10'u32, 10, 2, 2])
+      upper.request(compositor, 0, [popupCore])
+      upper.request(wmBase, 2, [popupShell, popupCore])
+      upper.request(popupShell, 2, [popup, shell, positioner])
+      upper.request(popup, 1, [seatId, serial])
+      upper.request(popupCore, 6)
+      upper.exchange(display)
+      discard upper.event(popup, 0)
+      let configure = upper.event(popupShell, 0)
+      pos = HeaderSize
+      upper.request(popupShell, 4, [configure.readUint(pos)])
+      upper.request(popupCore, 1, [buffer, 0, 0])
+      upper.request(popupCore, 6)
+      upper.exchange(display)
+      discard upper.event(buffer, 0)
+      upper.receive(display)
+      discard upper.event(keyboardId, 2)
+      let enter = upper.event(keyboardId, 1)
+      pos = HeaderSize + 4
+      check enter.readUint(pos) == popupCore
+      discard upper.event(keyboardId, 4)
+
+      display.click(0)
+      upper.receive(display)
+      discard upper.event(pointerId, 3)
+      display.sendInput(point(pointerMotion, 20, 20))
+      upper.receive(display)
+      discard upper.event(pointerId, 1)
+      lower.receive(display)
+      check lower.peekHeader().isNone
+
+      display.click(1)
+      display.click(0)
+      upper.receive(display)
+      discard upper.event(popup, 1)
+      discard upper.event(keyboardId, 2)
+      let parent = upper.event(keyboardId, 1)
+      pos = HeaderSize + 4
+      check parent.readUint(pos) == core
+      discard upper.event(keyboardId, 4)
+      lower.receive(display)
+      discard lower.event(pointerId, 0)
+      check lower.peekHeader().isNone
+
   test "cascade windows and click an exposed window to raise and activate it":
     withSeatOutput(display, path, 240, 180, true):
       const red = 0xffff0000'u32

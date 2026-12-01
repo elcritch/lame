@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <xkbcommon/xkbcommon.h>
@@ -26,6 +27,7 @@ enum {
   connector_check_ms = 250,
   connector_probe_ms = 2000,
   device_retry_ms = 1000,
+  input_scan_ms = 500,
   flip_timeout_ms = 750,
   max_output_request = 64,
 };
@@ -34,15 +36,22 @@ struct input_fd {
   int fd, id;
 };
 
+struct input_path {
+  struct libinput_device *device;
+  dev_t filesystem, number;
+  ino_t inode;
+};
+
 struct lame_session {
   struct libseat *seat;
   struct lame_output *output;
   struct libinput *input;
   struct xkb_state *keyboard;
   struct input_fd inputs[max_devices];
+  struct input_path input_paths[max_devices];
   char *paths[max_devices], *card, *connector, *mode;
   char selected_connector[32], *request;
-  unsigned path_count, generation, pointers, keyboards;
+  unsigned path_count, generation, output_epoch, pointers, keyboards;
   uint32_t width, height, refresh_mhz, keymap_size;
   int drm_fd, drm_id, keymap;
   bool enabled, pending_disable, connected, power_requested, inherit_restore, resume_pending;
@@ -328,11 +337,42 @@ failed:
 
 static void stop_input(struct lame_session *session) {
   if (session->input) {
+    for (unsigned i = 0; i < session->path_count; i++) {
+      struct input_path *slot = &session->input_paths[i];
+      if (slot->device) {
+        libinput_device_unref(slot->device);
+        slot->device = NULL;
+      }
+    }
     libinput_unref(session->input);
     session->input = NULL;
   }
   session->pointers = session->keyboards = 0;
   close_keyboard(session);
+}
+
+static void rescan_input(struct lame_session *session) {
+  for (unsigned i = 0; i < session->path_count; i++) {
+    struct input_path *slot = &session->input_paths[i];
+    struct stat identity;
+    const char *path = session->paths[i];
+    bool exists = stat(path, &identity) == 0 && S_ISCHR(identity.st_mode);
+    if (slot->device &&
+        (!exists || slot->filesystem != identity.st_dev ||
+         slot->number != identity.st_rdev || slot->inode != identity.st_ino)) {
+      libinput_path_remove_device(slot->device);
+      libinput_device_unref(slot->device);
+      slot->device = NULL;
+    }
+    if (slot->device || !exists)
+      continue;
+    struct libinput_device *device = libinput_path_add_device(session->input, path);
+    if (device) {
+      *slot = (struct input_path){
+        libinput_device_ref(device), identity.st_dev, identity.st_rdev, identity.st_ino,
+      };
+    }
+  }
 }
 
 static int start_input(struct lame_session *session) {
@@ -343,13 +383,7 @@ static int start_input(struct lame_session *session) {
     errno = ENOMEM;
     return fail(session, "create libinput context");
   }
-  for (unsigned i = 0; i < session->path_count; i++) {
-    if (!libinput_path_add_device(session->input, session->paths[i])) {
-      stop_input(session);
-      errno = ENODEV;
-      return fail(session, session->paths[i]);
-    }
-  }
+  rescan_input(session);
   return 0;
 }
 
@@ -387,6 +421,7 @@ static int release_output(struct lame_session *session, bool restore) {
 }
 
 static void update_mode(struct lame_session *session) {
+  session->output_epoch++;
   uint32_t previous_width = session->width;
   uint32_t previous_height = session->height;
   lame_output_mode(session->output, &session->width, &session->height, &session->refresh_mhz);
@@ -553,6 +588,10 @@ unsigned lame_session_generation(const struct lame_session *session) {
   return session->generation;
 }
 
+unsigned lame_session_output_epoch(const struct lame_session *session) {
+  return session->output_epoch;
+}
+
 void lame_session_mode(const struct lame_session *session, uint32_t *width, uint32_t *height,
                        uint32_t *refresh_mhz) {
   *width = session->width;
@@ -640,6 +679,8 @@ static int apply_request(struct lame_session *session) {
         }
       } else {
         result = lame_output_set_power(session->output, on);
+        if (!result && on && !session->power_requested)
+          session->output_epoch++;
       }
     }
     if (!result || errno == EACCES || errno == EPERM) {
@@ -693,10 +734,11 @@ static int settle_output(struct lame_session *session, uint64_t now) {
     session->resume_pending = false;
     update_mode(session);
   }
-  if (!session->resume_pending && session->path_count && !session->input &&
-      now >= session->next_input) {
-    session->next_input = now + device_retry_ms;
-    if (start_input(session) < 0)
+  if (!session->resume_pending && session->path_count && now >= session->next_input) {
+    session->next_input = now + input_scan_ms;
+    if (session->input)
+      rescan_input(session);
+    else if (start_input(session) < 0)
       fprintf(stderr, "KMS could not reopen input %s: %s\n", session->error, strerror(errno));
   }
   return 0;
@@ -766,6 +808,16 @@ static int update_capabilities(struct lame_session *session, struct libinput_eve
                                bool added, struct lame_input_event *result) {
   uint32_t before = capabilities(session);
   struct libinput_device *device = libinput_event_get_device(event);
+  if (!added) {
+    for (unsigned i = 0; i < session->path_count; i++) {
+      struct input_path *slot = &session->input_paths[i];
+      if (slot->device == device) {
+        libinput_device_unref(device);
+        slot->device = NULL;
+        break;
+      }
+    }
+  }
   if (libinput_device_has_capability(device, LIBINPUT_DEVICE_CAP_POINTER)) {
     if (added)
       session->pointers++;
