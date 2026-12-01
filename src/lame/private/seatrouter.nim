@@ -480,7 +480,7 @@ proc routeInput*(
     if scene.relativePointerEnabled and seat.drag == nil:
       clients.deliver(seat.pointerFocus, event)
   of pointerGesture:
-    if scene.pointerGesturesEnabled:
+    if scene.pointerGesturesVersion != 0:
       seat.routeGesture(clients, event)
   of keyboardKeymap:
     if (seat.capabilities and SeatKeyboard) != 0:

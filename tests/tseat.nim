@@ -2485,6 +2485,18 @@ suite "Wayland pointer gestures":
         peer.exchange(display)
         peer.expectError(1, 1)
 
+  test "publish the backend version and prevent a v3 bind on a v2 backend":
+    withSeat(display, path):
+      display.enablePointerGestures(2)
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      const iface = "zwp_pointer_gestures_v1"
+      let globals = peer.discover(display)
+      peer.bindGlobal(globalId(globals, iface), iface, 3, 3)
+      peer.exchange(display)
+      peer.expectError(2, 0)
+
 proc exportHandle(
     peer: Transport, display: DisplayServer, id: uint32
 ): string {.lameRaises.} =

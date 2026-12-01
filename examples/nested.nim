@@ -73,6 +73,10 @@ proc run() {.lameRaises.} =
         routed.dy = scaleCoordinate(event.dy, hostHeight, height)
         routed.dxUnaccel = scaleCoordinate(event.dxUnaccel, hostWidth, width)
         routed.dyUnaccel = scaleCoordinate(event.dyUnaccel, hostHeight, height)
+      of pointerGesture:
+        if event.gesture.phase == gestureUpdate:
+          routed.gesture.dx = scaleCoordinate(event.gesture.dx, hostWidth, width)
+          routed.gesture.dy = scaleCoordinate(event.gesture.dy, hostHeight, height)
       else:
         discard
       display.sendInput(routed),
@@ -83,6 +87,9 @@ proc run() {.lameRaises.} =
     window.close()
   if window.supportsRelativePointer():
     display.enableRelativePointer()
+  let gesturesVersion = window.pointerGesturesVersion()
+  if gesturesVersion != 0:
+    display.enablePointerGestures(gesturesVersion)
   display.enableIdleNotifications()
   display.enableCursorForwarding(window.supportedCursorShapes())
   echo "WAYLAND_DISPLAY=", path

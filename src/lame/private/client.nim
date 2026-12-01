@@ -501,7 +501,7 @@ func advertises(c: Client, kind: Kind): bool =
   of relativePointerManager:
     c.scene.relativePointerEnabled
   of pointerGestures:
-    c.scene.pointerGesturesEnabled
+    c.scene.pointerGesturesVersion != 0
   of textInputManager:
     c.scene.textInputEnabled
   of pointerConstraints:
@@ -535,8 +535,10 @@ func globalVersion(c: Client, kind: Kind): uint32 =
     c.scene.cursorShapeVersion
   of inputSeat, layerShell:
     5'u32
-  of dataManager, xdgOutputManager, pointerGestures:
+  of dataManager, xdgOutputManager:
     3'u32
+  of pointerGestures:
+    c.scene.pointerGesturesVersion
   of dmaBufGlobal:
     if c.scene.renderer.dmaBuf.tableFd >= 0: 5'u32 else: 3'u32
   of presentationManager:

@@ -84,14 +84,18 @@ proc discover*(
       assert version == 2
     of "wl_seat", "zwlr_layer_shell_v1":
       assert version == 5
-    of "wl_data_device_manager", "zxdg_output_manager_v1", "zwp_pointer_gestures_v1":
+    of "wl_data_device_manager", "zxdg_output_manager_v1":
       assert version == 3
+    of "zwp_pointer_gestures_v1":
+      assert version in 1'u32 .. 3'u32
     of "xdg_wm_base":
       assert version == 6
     of "zwp_linux_dmabuf_v1":
       assert version == 3 or version == 5
-    of "wp_presentation", "wp_cursor_shape_manager_v1", "ext_idle_notifier_v1":
+    of "wp_presentation", "ext_idle_notifier_v1":
       assert version == 2
+    of "wp_cursor_shape_manager_v1":
+      assert version in 1'u32 .. 2'u32
     else:
       assert version == 1
     result[iface] = name

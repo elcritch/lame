@@ -37,6 +37,7 @@ const
   Display = 1'u32
   IdleInhibitInterface = "zwp_idle_inhibit_manager_v1"
   RelativePointerInterface = "zwp_relative_pointer_manager_v1"
+  PointerGesturesInterface = "zwp_pointer_gestures_v1"
   CursorShapeInterface = "wp_cursor_shape_manager_v1"
   TextInputInterface = "zwp_text_input_manager_v3"
 
@@ -57,6 +58,11 @@ type
     seat, seatName, seatVersion, pointerId, keyboardId, capabilities: uint32
     idleInhibitName, idleInhibitManager, idleInhibitor: uint32
     relativePointerName, relativePointerManager, relativePointerId: uint32
+    gesturesName, gesturesManager, gesturesVersion: uint32
+    gestureIds: array[GestureKind, uint32]
+    hostGestureActive: bool
+    hostGestureKind: GestureKind
+    hostGestureTime: uint32
     cursorShapeManager, cursorShapeDevice, cursorShapeVersion: uint32
     cursorShape: uint32 = 1
     pointerSerial: uint32
@@ -368,6 +374,92 @@ proc handleTextInput(
 proc emitInput(client: WaylandWindow, event: InputEvent) {.lameRaises.} =
   client.onInput(event, client.width, client.height)
 
+func pointerGesturesVersion*(client: WaylandWindow): uint32 =
+  ## The host's supported gesture protocol version, or zero when unavailable.
+  if client.closed or client.seat == 0: 0'u32 else: client.gesturesVersion
+
+proc releaseGestureDevices(client: WaylandWindow) {.lameRaises.} =
+  for kind in low(GestureKind) .. high(GestureKind):
+    let id = client.gestureIds[kind]
+    if id != 0:
+      client.peer.request(id, 0)
+      client.gestureIds[kind] = 0
+
+proc releaseGestureManager(client: WaylandWindow) {.lameRaises.} =
+  client.releaseGestureDevices()
+  if client.gesturesManager != 0 and client.gesturesVersion >= 2:
+    client.peer.request(client.gesturesManager, 2)
+  client.gesturesManager = 0
+  client.gesturesName = 0
+  client.gesturesVersion = 0
+
+proc updateGestureDevices(client: WaylandWindow) {.lameRaises.} =
+  if client.pointerId == 0:
+    client.releaseGestureDevices()
+  elif client.gesturesVersion != 0 and client.gestureIds[gestureSwipe] == 0:
+    if client.gesturesManager == 0:
+      client.gesturesManager = client.bindGlobal(
+        client.gesturesName, PointerGesturesInterface, client.gesturesVersion
+      )
+    for kind in low(GestureKind) .. high(GestureKind):
+      if kind != gestureHold or client.gesturesVersion >= 3:
+        let opcode =
+          case kind
+          of gestureSwipe: 0'u16
+          of gesturePinch: 1'u16
+          of gestureHold: 3'u16
+        let id = client.allocateId()
+        client.peer.request(client.gesturesManager, opcode, [id, client.pointerId])
+        client.gestureIds[kind] = id
+
+proc cancelHostGesture(client: WaylandWindow) {.lameRaises.} =
+  if client.hostGestureActive:
+    client.hostGestureActive = false
+    client.emitInput InputEvent(
+      kind: pointerGesture,
+      gesture: GestureEvent(
+        kind: client.hostGestureKind,
+        phase: gestureEnd,
+        time: client.hostGestureTime,
+        cancelled: true,
+      ),
+    )
+
+proc handleGesture(
+    client: WaylandWindow, kind: GestureKind, opcode: uint16, bytes: seq[byte]
+) {.lameRaises.} =
+  var pos = HeaderSize
+  var event = GestureEvent(kind: kind)
+  if opcode == 0:
+    discard bytes.readUint(pos) # The nested seat issues its own serials.
+    event.time = bytes.readUint(pos)
+    if bytes.readUint(pos) != client.surface or not client.pointerInside:
+      return
+    event.fingers = bytes.readUint(pos)
+    event.phase = gestureBegin
+    client.hostGestureActive = true
+    client.hostGestureKind = kind
+  elif not client.hostGestureActive or client.hostGestureKind != kind:
+    return
+  elif opcode == 1 and kind != gestureHold:
+    event.phase = gestureUpdate
+    event.time = bytes.readUint(pos)
+    event.dx = WireFixed(cast[int32](bytes.readUint(pos)))
+    event.dy = WireFixed(cast[int32](bytes.readUint(pos)))
+    if kind == gesturePinch:
+      event.scale = WireFixed(cast[int32](bytes.readUint(pos)))
+      event.rotation = WireFixed(cast[int32](bytes.readUint(pos)))
+  elif (kind == gestureHold and opcode == 1) or (kind != gestureHold and opcode == 2):
+    event.phase = gestureEnd
+    discard bytes.readUint(pos)
+    event.time = bytes.readUint(pos)
+    event.cancelled = bytes.readUint(pos) != 0
+    client.hostGestureActive = false
+  else:
+    return
+  client.hostGestureTime = event.time
+  client.emitInput InputEvent(kind: pointerGesture, gesture: event)
+
 proc updateDevices(client: WaylandWindow, capabilities: uint32) {.lameRaises.} =
   let retained = capabilities and (SeatPointer or SeatKeyboard)
   if retained == client.capabilities:
@@ -381,7 +473,9 @@ proc updateDevices(client: WaylandWindow, capabilities: uint32) {.lameRaises.} =
       client.peer.request(client.pointerId, 1)
     client.pointerId = 0
     client.pointerInside = false
+    client.hostGestureActive = false
   client.updateRelativePointer()
+  client.updateGestureDevices()
   client.updateCursorDevice()
   if (retained and SeatKeyboard) != 0:
     if client.keyboardId == 0:
@@ -418,6 +512,7 @@ proc handlePointer(
     discard bytes.readUint(pos)
     if bytes.readUint(pos) == client.surface and client.pointerInside:
       client.pointerInside = false
+      client.hostGestureActive = false
       client.emitInput(InputEvent(kind: pointerLeave))
   of 2:
     if client.pointerInside:
@@ -558,6 +653,11 @@ proc handleEvent(client: WaylandWindow, packet: IncomingMessage) {.lameRaises.} 
         if client.onInput != nil and client.relativePointerName == 0:
           client.relativePointerName = global
           client.updateRelativePointer()
+      of PointerGesturesInterface:
+        if client.onInput != nil and client.gesturesName == 0:
+          client.gesturesName = global
+          client.gesturesVersion = min(version, 3'u32)
+          client.updateGestureDevices()
       of CursorShapeInterface:
         if client.onInput != nil and client.cursorShapeManager == 0:
           client.cursorShapeVersion = min(version, 2'u32)
@@ -584,10 +684,18 @@ proc handleEvent(client: WaylandWindow, packet: IncomingMessage) {.lameRaises.} 
       if client.relativePointerManager != 0:
         client.peer.request(client.relativePointerManager, 0)
         client.relativePointerManager = 0
+    elif global == client.gesturesName:
+      client.cancelHostGesture()
+      client.releaseGestureManager()
   elif sender == client.seat and opcode == 0:
     client.updateDevices(bytes.readUint(pos))
   elif sender == client.pointerId:
     client.handlePointer(opcode, bytes)
+  elif sender in client.gestureIds:
+    for kind in low(GestureKind) .. high(GestureKind):
+      if client.gestureIds[kind] == sender:
+        client.handleGesture(kind, opcode, bytes)
+        break
   elif sender == client.relativePointerId and opcode == 0 and client.pointerInside:
     let highTime = uint64(bytes.readUint(pos))
     let lowTime = uint64(bytes.readUint(pos))
@@ -925,6 +1033,7 @@ proc close*(client: WaylandWindow) =
   if client.peer.socketFd >= 0:
     try:
       client.releaseIdleInhibit()
+      client.releaseGestureManager()
       if client.cursorShapeDevice != 0:
         client.peer.request(client.cursorShapeDevice, 0)
       if client.cursorShapeManager != 0:
