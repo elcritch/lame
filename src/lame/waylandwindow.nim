@@ -36,6 +36,7 @@ const
   Display = 1'u32
   IdleInhibitInterface = "zwp_idle_inhibit_manager_v1"
   RelativePointerInterface = "zwp_relative_pointer_manager_v1"
+  CursorShapeInterface = "wp_cursor_shape_manager_v1"
 
 type
   Buffer = object
@@ -54,6 +55,9 @@ type
     seat, seatName, seatVersion, pointerId, keyboardId, capabilities: uint32
     idleInhibitName, idleInhibitManager, idleInhibitor: uint32
     relativePointerName, relativePointerManager, relativePointerId: uint32
+    cursorShapeManager, cursorShapeDevice, cursorShapeVersion: uint32
+    cursorShape: uint32 = 1
+    pointerSerial: uint32
     retiredKeyboards: seq[uint32]
     cursorSurface: uint32
     cursorBuffer: Buffer
@@ -171,6 +175,29 @@ proc releaseIdleInhibit(client: WaylandWindow) {.lameRaises.} =
 
 proc showCursor(client: WaylandWindow, serial: uint32) {.lameRaises.}
 
+func supportedCursorShapes*(client: WaylandWindow): uint32 =
+  ## The cursor-shape protocol version available on the host. Zero uses the
+  ## built-in arrow and still allows client-provided cursor images.
+  client.cursorShapeVersion
+
+proc setCursorShape*(client: WaylandWindow, shape: uint32) {.lameRaises.} =
+  ## Selects the host cursor for this window. Zero hides it.
+  if shape != client.cursorShape:
+    client.cursorShape = shape
+    if client.pointerInside:
+      client.showCursor(client.pointerSerial)
+
+proc updateCursorDevice(client: WaylandWindow) {.lameRaises.} =
+  if client.pointerId != 0 and client.cursorShapeManager != 0:
+    if client.cursorShapeDevice == 0:
+      client.cursorShapeDevice = client.allocateId()
+      client.peer.request(
+        client.cursorShapeManager, 1, [client.cursorShapeDevice, client.pointerId]
+      )
+  elif client.cursorShapeDevice != 0:
+    client.peer.request(client.cursorShapeDevice, 0)
+    client.cursorShapeDevice = 0
+
 func supportsRelativePointer*(client: WaylandWindow): bool =
   client.relativePointerName != 0 and not client.closed
 
@@ -205,6 +232,7 @@ proc updateDevices(client: WaylandWindow, capabilities: uint32) {.lameRaises.} =
     client.pointerId = 0
     client.pointerInside = false
   client.updateRelativePointer()
+  client.updateCursorDevice()
   if (retained and SeatKeyboard) != 0:
     if client.keyboardId == 0:
       client.keyboardId = client.allocateId()
@@ -230,6 +258,7 @@ proc handlePointer(
       client.pointerX = WireFixed(cast[int32](bytes.readUint(pos)))
       client.pointerY = WireFixed(cast[int32](bytes.readUint(pos)))
       client.pointerInside = true
+      client.pointerSerial = serial
       client.showCursor(serial)
       client.emitInput(
         InputEvent(kind: pointerEnter, x: client.pointerX, y: client.pointerY)
@@ -374,6 +403,12 @@ proc handleEvent(client: WaylandWindow, packet: IncomingMessage) {.lameRaises.} 
         if client.onInput != nil and client.relativePointerName == 0:
           client.relativePointerName = global
           client.updateRelativePointer()
+      of CursorShapeInterface:
+        if client.onInput != nil and client.cursorShapeManager == 0:
+          client.cursorShapeVersion = min(version, 2'u32)
+          client.cursorShapeManager =
+            client.bindGlobal(global, name, client.cursorShapeVersion)
+          client.updateCursorDevice()
       else:
         discard
   elif sender == client.registry and opcode == 1:
@@ -560,6 +595,14 @@ proc writePixels(buffer: Buffer, pixels: seq[uint32]) {.lameRaises.} =
         failOs(error)
 
 proc showCursor(client: WaylandWindow, serial: uint32) {.lameRaises.} =
+  if client.cursorShape == 0:
+    client.peer.request(client.pointerId, 0, [serial, 0, 0, 0])
+    return
+  if client.cursorShapeDevice != 0:
+    let maximum = if client.cursorShapeVersion >= 2: 36'u32 else: 34'u32
+    let shape = if client.cursorShape <= maximum: client.cursorShape else: 1'u32
+    client.peer.request(client.cursorShapeDevice, 1, [serial, shape])
+    return
   let first = client.cursorSurface == 0
   if first:
     const
@@ -718,6 +761,10 @@ proc close*(client: WaylandWindow) =
   if client.peer.socketFd >= 0:
     try:
       client.releaseIdleInhibit()
+      if client.cursorShapeDevice != 0:
+        client.peer.request(client.cursorShapeDevice, 0)
+      if client.cursorShapeManager != 0:
+        client.peer.request(client.cursorShapeManager, 0)
       client.peer.request(client.toplevel, 0)
       client.peer.request(client.shell, 0)
       client.peer.request(client.surface, 0)

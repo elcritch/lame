@@ -335,16 +335,17 @@ proc setOutputMode*(
   if server.seat != nil:
     refreshInput(scene, server.seat, server.clients)
 
-proc compose*(server: DisplayServer): ShmFrame {.lameRaises.} =
+proc compose*(server: DisplayServer, includeCursor = false): ShmFrame {.lameRaises.} =
   ## Returns an independent, output-sized snapshot of the mapped surfaces.
   ## Uncovered pixels are transparent. Toplevels are stacked in mapping order.
+  ## With `includeCursor`, composites the current client cursor on top.
   if server.endpoint.fd < 0:
     failWire("display is closed")
   let width = server.scene.width
   let height = server.scene.height
   if not canCompose(width, height):
     failWire("output exceeds the framebuffer size limit")
-  server.scene.compose()
+  server.scene.compose(includeCursor)
 
 func sceneRevision*(server: DisplayServer): uint64 =
   ## Changes when the visible scene needs a new frame.
@@ -370,6 +371,21 @@ proc setCursorTheme*(server: DisplayServer, theme: sink CursorTheme) {.lameRaise
   if server.endpoint.fd < 0 or server.stepping or server.nextClient != 0:
     failWire("set the cursor theme before accepting clients")
   server.scene.installCursorTheme(theme)
+
+proc enableCursorForwarding*(
+    server: DisplayServer, shapeVersion: uint32
+) {.lameRaises.} =
+  ## Enables client cursor images and exposes the cursor-shape version the host
+  ## can render. Pass 0 for a host that can draw only its default cursor.
+  if server.endpoint.fd < 0 or server.stepping or server.nextClient != 0 or
+      server.seat == nil or shapeVersion > 2:
+    failWire("enable cursor forwarding before accepting clients on an input display")
+  server.scene.enableCursorForwarding(shapeVersion)
+
+func cursorShape*(server: DisplayServer): uint32 =
+  ## Reports the host shape to select. Zero hides the host cursor when the
+  ## client wants a custom cursor image or requests that the cursor be hidden.
+  server.scene.cursorShape
 
 func usesNativeCursor*(server: DisplayServer): bool =
   ## True when the host should draw its own default cursor.

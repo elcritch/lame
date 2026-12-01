@@ -486,7 +486,7 @@ func advertises(c: Client, kind: Kind): bool =
   of idleNotifier:
     c.scene.idleNotificationsEnabled
   of cursorShapeManager:
-    c.seat != nil and c.scene.hasCursorTheme()
+    c.seat != nil and c.scene.cursorShapeVersion != 0
   else:
     true
 
@@ -498,8 +498,10 @@ func globalVersion(c: Client, kind: Kind): uint32 =
     6'u32
   of output:
     4'u32
-  of shmGlobal, cursorShapeManager, idleNotifier:
+  of shmGlobal, idleNotifier:
     2'u32
+  of cursorShapeManager:
+    c.scene.cursorShapeVersion
   of inputSeat:
     5'u32
   of dataManager, xdgOutputManager:

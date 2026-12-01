@@ -70,6 +70,7 @@ type
 
   Scene* = ref object
     cursorManaged: bool
+    cursorShapeVersion*, cursorShape*: uint32
     cursorVisible*: bool
     cursorUsesNative*: bool = true
     cursorRevision*: uint64
@@ -440,9 +441,6 @@ proc remove*(scene: Scene, layer: var Layer) =
     layer.image = nil
     layer = nil
 
-func hasCursorTheme*(scene: Scene): bool =
-  scene.cursorTheme[0].layer != nil
-
 proc selectCursor(
     scene: Scene,
     layer: Layer,
@@ -464,6 +462,7 @@ proc selectCursor(
     inc scene.cursorRevision
 
 proc setCursorShape*(scene: Scene, shape: uint32) =
+  scene.cursorShape = shape
   let requested = scene.cursorTheme[int(shape) - 1]
   let texture =
     if requested.layer != nil:
@@ -490,6 +489,12 @@ proc installCursorTheme*(scene: Scene, theme: sink CursorTheme) =
         scene.cursorTheme[i] = CursorTexture(
           layer: layer, hotspotX: image.hotspotX, hotspotY: image.hotspotY
         )
+  scene.cursorShapeVersion = if scene.cursorTheme[0].layer == nil: 0'u32 else: 2'u32
+  scene.setCursorShape(1)
+
+proc enableCursorForwarding*(scene: Scene, shapeVersion: uint32) =
+  scene.cursorManaged = true
+  scene.cursorShapeVersion = shapeVersion
   scene.setCursorShape(1)
 
 proc setCursorSurface*(
@@ -499,6 +504,7 @@ proc setCursorSurface*(
     hotspotX, hotspotY, bufferX, bufferY: int64,
 ) =
   if scene.cursorManaged:
+    scene.cursorShape = 0
     scene.selectCursor(layer, owner, false, hotspotX, hotspotY, bufferX, bufferY)
 
 proc updateCursorSurface*(
@@ -701,7 +707,7 @@ proc draw(
       inc outputIndex
       inputIndex += dx
 
-proc compose*(scene: Scene): ShmFrame {.lameRaises.} =
+proc compose*(scene: Scene, includeCursor = false): ShmFrame {.lameRaises.} =
   let width = int(scene.width)
   let height = int(scene.height)
   result =
@@ -724,6 +730,13 @@ proc compose*(scene: Scene): ShmFrame {.lameRaises.} =
         result.draw(layer, layer.frame, layer.x, layer.y)
       else:
         result.draw(layer, scene.renderer.readFrame(layer.image), layer.x, layer.y)
+  let cursor = scene.cursorLayer
+  if includeCursor and scene.cursorVisible and cursor != nil and cursor.opacity != 0:
+    let (x, y) = scene.cursorPosition()
+    if cursor.image == nil:
+      result.draw(cursor, cursor.frame, x, y)
+    else:
+      result.draw(cursor, scene.renderer.readFrame(cursor.image), x, y)
 
 proc composeCursor*(scene: Scene): CursorOverlay {.lameRaises.} =
   let layer = scene.cursorLayer

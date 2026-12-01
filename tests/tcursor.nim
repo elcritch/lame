@@ -70,7 +70,7 @@ proc drawCursor(
   draw.height = height
   inc draw.draws
 
-template withHost(peer, host, themed, body: untyped) {.untypedTemplate.} =
+template withHost(peer, host, body: untyped) {.untypedTemplate.} =
   block:
     let dir = createTempDir("lame-cursor-", "")
     defer:
@@ -80,20 +80,20 @@ template withHost(peer, host, themed, body: untyped) {.untypedTemplate.} =
       newDisplayServer(path, 8, 8, experimentalXdgShell = true, enableInput = true)
     defer:
       host.close()
-    host.setCursorTheme(
-      if themed:
-        fakeTheme()
-      else:
-        default(CursorTheme)
-    )
     host.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
     let peer = connectClient(path)
     defer:
       peer.close()
     body
 
-template withCursorClient(peer, host, version, body: untyped) {.untypedTemplate.} =
-  withHost(peer, host, true):
+template withCursorClient(
+    peer, host, version, forwarded, body: untyped
+) {.untypedTemplate.} =
+  withHost(peer, host):
+    if forwarded:
+      host.enableCursorForwarding(2)
+    else:
+      host.setCursorTheme(fakeTheme())
     let globals = peer.discover(host)
     for (name, id, boundVersion) in [
       ("wl_compositor", compositor, 4'u32),
@@ -164,12 +164,13 @@ suite "Wayland cursor shape":
     check draw.draws == 1
 
   test "an empty theme keeps the native cursor and omits the shape manager":
-    withHost(peer, host, false):
+    withHost(peer, host):
+      host.setCursorTheme(default(CursorTheme))
       check host.usesNativeCursor()
       check "wp_cursor_shape_manager_v1" notin peer.discover(host)
 
   test "the latest pointer-enter serial selects a themed bitmap with its hotspot":
-    withCursorClient(peer, host, 2'u32):
+    withCursorClient(peer, host, 2'u32, false):
       let serial = peer.enter(host, 2, 1)
       check host.composeCursor().frame.pixels == @[arrow]
       let revision = host.cursorRevision()
@@ -208,7 +209,7 @@ suite "Wayland cursor shape":
       check host.composeCursor().frame.pixels == @[arrow]
 
   test "a version 1 device rejects a version 2 shape":
-    withCursorClient(peer, host, 1'u32):
+    withCursorClient(peer, host, 1'u32, false):
       let serial = peer.enter(host, 2, 1)
       peer.request(device, 1, [serial, 35])
       peer.exchange(host)
@@ -219,7 +220,7 @@ suite "Wayland cursor shape":
       check host.clientCount == 0
 
   test "old devices stay inert after release and pointer object reuse":
-    withCursorClient(peer, host, 2'u32):
+    withCursorClient(peer, host, 2'u32, false):
       let serial = peer.enter(host, 2, 1)
       peer.request(pointerId, 1)
       peer.exchange(host)
@@ -231,7 +232,7 @@ suite "Wayland cursor shape":
       check host.composeCursor().frame.pixels == @[arrow]
 
   test "a shape device becomes inert when its pointer capability is removed":
-    withCursorClient(peer, host, 2'u32):
+    withCursorClient(peer, host, 2'u32, false):
       let serial = peer.enter(host, 2, 1)
       peer.request(device, 1, [serial, 9])
       peer.exchange(host)
@@ -247,7 +248,7 @@ suite "Wayland cursor shape":
       check host.clientCount == 1
 
   test "themed, surface and hidden cursors replace each other":
-    withCursorClient(peer, host, 2'u32):
+    withCursorClient(peer, host, 2'u32, false):
       let serial = peer.enter(host, 2, 1)
       const image = 15'u32
       const callback = 16'u32
@@ -283,3 +284,29 @@ suite "Wayland cursor shape":
       peer.request(device, 1, [serial, 1])
       peer.exchange(host)
       check host.composeCursor().frame.pixels == @[arrow]
+
+  test "a nested host selects named shapes and composites client cursor surfaces":
+    withCursorClient(peer, host, 2'u32, true):
+      let serial = peer.enter(host, 2, 1)
+      check host.cursorShape() == 1
+      peer.request(device, 1, [serial, 9])
+      peer.exchange(host)
+      check host.cursorShape() == 9
+      check host.usesNativeCursor()
+
+      const image = 15'u32
+      peer.request(compositor, 0, [image])
+      peer.request(pointerId, 0, [serial, image, 0, 0])
+      peer.request(image, 1, [buffer, 0, 0])
+      peer.request(image, 6)
+      peer.exchange(host)
+      discard peer.event(buffer, 0)
+      check host.cursorShape() == 0
+      check not host.usesNativeCursor()
+      check host.compose().pixels[13] == 0
+      check host.compose(includeCursor = true).pixels[13] == window
+
+      peer.request(pointerId, 0, [serial, 0, 0, 0])
+      peer.exchange(host)
+      check host.cursorShape() == 0
+      check host.compose(includeCursor = true).pixels[13] == 0

@@ -82,6 +82,7 @@ proc run() {.lameRaises.} =
   if window.supportsRelativePointer():
     display.enableRelativePointer()
   display.enableIdleNotifications()
+  display.enableCursorForwarding(window.supportedCursorShapes())
   echo "WAYLAND_DISPLAY=", path
   stdout.flushFile()
 
@@ -91,7 +92,8 @@ proc run() {.lameRaises.} =
     display.setIdleInhibitAvailable(window.supportsIdleInhibit())
     display.step(0)
     window.setIdleInhibited(display.idleInhibited())
-    if window.canPresent() and window.present(display.compose()):
+    window.setCursorShape(display.cursorShape())
+    if window.canPresent() and window.present(display.compose(includeCursor = true)):
       let time = (getMonoTime() - start).inMilliseconds and int64(high(uint32))
       display.repaint(uint32(time))
 
