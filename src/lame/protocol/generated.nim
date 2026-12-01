@@ -1314,6 +1314,87 @@ const interfaces* = [
       ]),
       MessageInfo(name: "closed", opcode: 1, since: 1),
     ]),
+  InterfaceInfo(name: "zwp_pointer_gestures_v1", version: 3,
+    requests: @[
+      MessageInfo(name: "get_swipe_gesture", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_pointer_gesture_swipe_v1"),
+        ArgumentInfo(name: "pointer", kind: akObject, interfaceName: "wl_pointer"),
+      ]),
+      MessageInfo(name: "get_pinch_gesture", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_pointer_gesture_pinch_v1"),
+        ArgumentInfo(name: "pointer", kind: akObject, interfaceName: "wl_pointer"),
+      ]),
+      MessageInfo(name: "release", opcode: 2, since: 2, isDestructor: true),
+      MessageInfo(name: "get_hold_gesture", opcode: 3, since: 3, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_pointer_gesture_hold_v1"),
+        ArgumentInfo(name: "pointer", kind: akObject, interfaceName: "wl_pointer"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zwp_pointer_gesture_swipe_v1", version: 2,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "begin", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "time", kind: akUint),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+        ArgumentInfo(name: "fingers", kind: akUint),
+      ]),
+      MessageInfo(name: "update", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "time", kind: akUint),
+        ArgumentInfo(name: "dx", kind: akFixed),
+        ArgumentInfo(name: "dy", kind: akFixed),
+      ]),
+      MessageInfo(name: "end", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "time", kind: akUint),
+        ArgumentInfo(name: "cancelled", kind: akInt),
+      ]),
+    ]),
+  InterfaceInfo(name: "zwp_pointer_gesture_pinch_v1", version: 2,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "begin", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "time", kind: akUint),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+        ArgumentInfo(name: "fingers", kind: akUint),
+      ]),
+      MessageInfo(name: "update", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "time", kind: akUint),
+        ArgumentInfo(name: "dx", kind: akFixed),
+        ArgumentInfo(name: "dy", kind: akFixed),
+        ArgumentInfo(name: "scale", kind: akFixed),
+        ArgumentInfo(name: "rotation", kind: akFixed),
+      ]),
+      MessageInfo(name: "end", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "time", kind: akUint),
+        ArgumentInfo(name: "cancelled", kind: akInt),
+      ]),
+    ]),
+  InterfaceInfo(name: "zwp_pointer_gesture_hold_v1", version: 3,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 3, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "begin", opcode: 0, since: 3, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "time", kind: akUint),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+        ArgumentInfo(name: "fingers", kind: akUint),
+      ]),
+      MessageInfo(name: "end", opcode: 1, since: 3, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "time", kind: akUint),
+        ArgumentInfo(name: "cancelled", kind: akInt),
+      ]),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1389,6 +1470,10 @@ func interfaceIndex(name: string): int =
   of "zxdg_imported_v2": 68
   of "zwlr_layer_shell_v1": 69
   of "zwlr_layer_surface_v1": 70
+  of "zwp_pointer_gestures_v1": 71
+  of "zwp_pointer_gesture_swipe_v1": 72
+  of "zwp_pointer_gesture_pinch_v1": 73
+  of "zwp_pointer_gesture_hold_v1": 74
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -4351,4 +4436,171 @@ proc encodeZwlrLayerSurfaceV1Closed*(
   objectId: uint32
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+type ZwpPointerGesturesV1GetSwipeGestureRequest* = object
+  id*: uint32
+  pointer*: uint32
+
+proc decodeZwpPointerGesturesV1GetSwipeGesture*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPointerGesturesV1GetSwipeGestureRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpPointerGesturesV1GetSwipeGestureRequest()
+  result.id = readObjectId(bytes, pos)
+  result.pointer = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpPointerGesturesV1GetPinchGestureRequest* = object
+  id*: uint32
+  pointer*: uint32
+
+proc decodeZwpPointerGesturesV1GetPinchGesture*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPointerGesturesV1GetPinchGestureRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpPointerGesturesV1GetPinchGestureRequest()
+  result.id = readObjectId(bytes, pos)
+  result.pointer = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpPointerGesturesV1ReleaseRequest* = object
+
+proc decodeZwpPointerGesturesV1Release*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPointerGesturesV1ReleaseRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = ZwpPointerGesturesV1ReleaseRequest()
+  finishRequest(bytes, pos)
+
+type ZwpPointerGesturesV1GetHoldGestureRequest* = object
+  id*: uint32
+  pointer*: uint32
+
+proc decodeZwpPointerGesturesV1GetHoldGesture*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPointerGesturesV1GetHoldGestureRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 3, 0)
+  result = ZwpPointerGesturesV1GetHoldGestureRequest()
+  result.id = readObjectId(bytes, pos)
+  result.pointer = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpPointerGestureSwipeV1DestroyRequest* = object
+
+proc decodeZwpPointerGestureSwipeV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPointerGestureSwipeV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpPointerGestureSwipeV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpPointerGestureSwipeV1Begin*(
+  objectId: uint32,
+  serial: uint32,
+  time: uint32,
+  surface: uint32,
+  fingers: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(serial)
+  result.addUint(time)
+  result.addObjectId(surface)
+  result.addUint(fingers)
+  result.finishMessage()
+
+proc encodeZwpPointerGestureSwipeV1Update*(
+  objectId: uint32,
+  time: uint32,
+  dx: WireFixed,
+  dy: WireFixed
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(time)
+  result.addUint(cast[uint32](int32(dx)))
+  result.addUint(cast[uint32](int32(dy)))
+  result.finishMessage()
+
+proc encodeZwpPointerGestureSwipeV1End*(
+  objectId: uint32,
+  serial: uint32,
+  time: uint32,
+  cancelled: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addUint(serial)
+  result.addUint(time)
+  result.addUint(cast[uint32](cancelled))
+  result.finishMessage()
+
+type ZwpPointerGesturePinchV1DestroyRequest* = object
+
+proc decodeZwpPointerGesturePinchV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPointerGesturePinchV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpPointerGesturePinchV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpPointerGesturePinchV1Begin*(
+  objectId: uint32,
+  serial: uint32,
+  time: uint32,
+  surface: uint32,
+  fingers: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(serial)
+  result.addUint(time)
+  result.addObjectId(surface)
+  result.addUint(fingers)
+  result.finishMessage()
+
+proc encodeZwpPointerGesturePinchV1Update*(
+  objectId: uint32,
+  time: uint32,
+  dx: WireFixed,
+  dy: WireFixed,
+  scale: WireFixed,
+  rotation: WireFixed
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(time)
+  result.addUint(cast[uint32](int32(dx)))
+  result.addUint(cast[uint32](int32(dy)))
+  result.addUint(cast[uint32](int32(scale)))
+  result.addUint(cast[uint32](int32(rotation)))
+  result.finishMessage()
+
+proc encodeZwpPointerGesturePinchV1End*(
+  objectId: uint32,
+  serial: uint32,
+  time: uint32,
+  cancelled: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addUint(serial)
+  result.addUint(time)
+  result.addUint(cast[uint32](cancelled))
+  result.finishMessage()
+
+type ZwpPointerGestureHoldV1DestroyRequest* = object
+
+proc decodeZwpPointerGestureHoldV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpPointerGestureHoldV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpPointerGestureHoldV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpPointerGestureHoldV1Begin*(
+  objectId: uint32,
+  serial: uint32,
+  time: uint32,
+  surface: uint32,
+  fingers: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(serial)
+  result.addUint(time)
+  result.addObjectId(surface)
+  result.addUint(fingers)
+  result.finishMessage()
+
+proc encodeZwpPointerGestureHoldV1End*(
+  objectId: uint32,
+  serial: uint32,
+  time: uint32,
+  cancelled: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(serial)
+  result.addUint(time)
+  result.addUint(cast[uint32](cancelled))
   result.finishMessage()
