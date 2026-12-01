@@ -1064,6 +1064,24 @@ const interfaces* = [
     ],
     events: @[
     ]),
+  InterfaceInfo(name: "xdg_wm_dialog_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_xdg_dialog", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "xdg_dialog_v1"),
+        ArgumentInfo(name: "toplevel", kind: akObject, interfaceName: "xdg_toplevel"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "xdg_dialog_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_modal", opcode: 1, since: 1),
+      MessageInfo(name: "unset_modal", opcode: 2, since: 1),
+    ],
+    events: @[
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1120,6 +1138,8 @@ func interfaceIndex(name: string): int =
   of "wp_presentation_feedback": 49
   of "zwp_idle_inhibit_manager_v1": 50
   of "zwp_idle_inhibitor_v1": 51
+  of "xdg_wm_dialog_v1": 52
+  of "xdg_dialog_v1": 53
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -3548,4 +3568,43 @@ type ZwpIdleInhibitorV1DestroyRequest* = object
 proc decodeZwpIdleInhibitorV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpIdleInhibitorV1DestroyRequest {.lameRaises.} =
   let pos = startRequest(bytes, fds, 0, 0)
   result = ZwpIdleInhibitorV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type XdgWmDialogV1DestroyRequest* = object
+
+proc decodeXdgWmDialogV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgWmDialogV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = XdgWmDialogV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type XdgWmDialogV1GetXdgDialogRequest* = object
+  id*: uint32
+  toplevel*: uint32
+
+proc decodeXdgWmDialogV1GetXdgDialog*(bytes: openArray[byte], fds: openArray[cint] = []): XdgWmDialogV1GetXdgDialogRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = XdgWmDialogV1GetXdgDialogRequest()
+  result.id = readObjectId(bytes, pos)
+  result.toplevel = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type XdgDialogV1DestroyRequest* = object
+
+proc decodeXdgDialogV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): XdgDialogV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = XdgDialogV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type XdgDialogV1SetModalRequest* = object
+
+proc decodeXdgDialogV1SetModal*(bytes: openArray[byte], fds: openArray[cint] = []): XdgDialogV1SetModalRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = XdgDialogV1SetModalRequest()
+  finishRequest(bytes, pos)
+
+type XdgDialogV1UnsetModalRequest* = object
+
+proc decodeXdgDialogV1UnsetModal*(bytes: openArray[byte], fds: openArray[cint] = []): XdgDialogV1UnsetModalRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = XdgDialogV1UnsetModalRequest()
   finishRequest(bytes, pos)
