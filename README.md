@@ -1,8 +1,24 @@
 # Lame
 
-LAME is a Wayland compositor written in Nim with nested Wayland and standalone DRM/KMS examples built with Nimony. It handles shared-memory windows, xdg-shell toplevels and popups, clipboard selections, drag and drop, and live output changes. The headless example advertises `wl_compositor` v4, `wl_subcompositor` v1, `wl_shm` v1, and `wl_output` v2.
+LAME is a Wayland compositor written in Nim with nested Wayland and standalone DRM/KMS examples built with Nimony. It handles shared-memory windows, xdg-shell toplevels and popups, clipboard selections, drag and drop, and live output changes. Core globals include `wl_compositor` v6, `wl_subcompositor` v1, `wl_shm` v2, and `wl_output` v4.
 
 Embedders can observe attachments through `newDisplayServer(socketPath, onCommit = ...)` and drive the display with `step(timeoutMs)`. Each callback receives the client ID, surface ID, attach offset, and a packed CPU frame, or `none` on detach. Set `enableInput = true` to expose a virtual `wl_seat` v5 and `wl_data_device_manager` v3 for clipboard and drag-and-drop support. [Implementation plan](PLAN.md)
+
+## Wayland client protocols
+
+| Protocol | Behavior |
+| --- | --- |
+| xdg-shell v6 | Nested popup grabs, repositioning after acknowledgment and commit, and reactive placement as the parent or output changes. |
+| xdg-decoration v1, xdg-dialog v1, and xdg-foreign v2 | Client-side decoration negotiation, modal transient windows, and parenting across client connections. |
+| xdg-activation v1 | Short-lived, one-use focus transfer tokens authorized by recent seat input. |
+| Primary selection v1 | Selection and middle-click paste on input displays, with its own source and offers. |
+| Keyboard shortcuts inhibition v1 | A focused window can receive Alt+Tab. Alt+Shift+Tab remains available to switch windows. |
+| xdg-output v3 | Logical geometry, output name, and mode updates. |
+| Viewporter, fractional scale, single-pixel buffer, and alpha modifier v1 | Committed crops, scaling, and opacity on CPU and GPU. The current output prefers 1× scale. |
+| Relative pointer v1 and pointer constraints v1 | Accelerated and unaccelerated deltas on standalone and compatible nested hosts. Standalone also supports pointer lock and confinement. |
+| Cursor shape v2 | Standalone loads libXcursor themes. Nested LAME forwards named shapes to hosts that support the protocol. Both draw client cursor surfaces. |
+| Presentation time v2 | Completed DRM page-flip timestamps on standalone with a supported presentation clock. |
+| Idle notify v2 and idle inhibition v1 | Input and idle timers with resumptions. Standalone honors visible surface inhibitors, and nested LAME also forwards them to compatible hosts. |
 
 ## Run the window demo on macOS
 
@@ -89,18 +105,20 @@ contents remain available while their source stays connected. Drag and drop nego
 copy, move, or ask with the receiving client and can display a client-supplied drag icon.
 
 Alacritty and `simple-shm` were tested together under Sway 1.12 on FreeBSD. Their test checked stacking, typing, scrolling, and focus changes. A separate Wayland client verified move and resize with Sway pointer input.
-GTK 3 and Qt 6 menu tests verified keyboard selection, Escape and outside-click
-dismissal, focus restoration, maximize, and restore on the same host. GTK and Qt
+GTK 3 and Qt 6 menu tests verified nested keyboard grabs, submenu selection,
+Escape and outside-click dismissal, focus restoration, maximize, and restore
+on the same host. An independent libwayland client verified reposition event
+ordering and the geometry change on acknowledgment and commit. GTK and Qt
 also exchanged exact binary MIME payloads in both drag-and-drop directions.
 
 ## Run on a DRM/KMS output
 
-The standalone example runs a single-output compositor from an active seat on Linux or FreeBSD. Build it with Nimony and the development files for libseat, libdrm, libinput, xkbcommon, GBM, EGL, and GLESv2.
+The standalone example runs a single-output compositor from an active seat on Linux or FreeBSD. Build it with Nimony and the development files for libseat, libdrm, libinput, xkbcommon, GBM, EGL, GLESv2, and libXcursor.
 
 ```sh
 nimony c --path:src --nimcache:build/nimony-kms-cache \
-  --passC:"$(pkg-config --cflags libseat libdrm libinput xkbcommon gbm egl glesv2)" \
-  --passL:"$(pkg-config --libs libseat libdrm libinput xkbcommon gbm egl glesv2)" \
+  --passC:"$(pkg-config --cflags libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor)" \
+  --passL:"$(pkg-config --libs libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor)" \
   -o:build/lame-standalone examples/standalone.nim
 ```
 
