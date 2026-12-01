@@ -58,6 +58,23 @@ nimony c --path:src --nimcache:build/nimony-cache -o:build/simple-shm examples/s
 build/simple-shm 60
 ```
 
+## Run LAME inside a Wayland session
+
+Build the nested example and `simple-shm`, then start LAME from a terminal in the host Wayland session. It opens a resizable host window and prints the socket for its own clients.
+
+```sh
+nimony c --path:src --nimcache:build/nimony-cache -o:build/lame-nested examples/nested.nim
+build/lame-nested
+```
+
+From another terminal, point the demo client at the nested socket.
+
+```sh
+WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-nested" build/simple-shm
+```
+
+LAME scales the composed output to the host window size and uses host frame callbacks to pace its clients. The nested display and client were tested on Sway 1.12 on FreeBSD.
+
 ## Try experimental xdg-shell
 
 Pass `--xdg-shell` to the headless executable to enable the toplevel configure and acknowledgement handshake. The headless loop drives frame callbacks for mapped windows from a 60 Hz monotonic clock.
