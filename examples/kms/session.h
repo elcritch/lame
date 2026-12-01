@@ -1,0 +1,39 @@
+#ifndef LAME_KMS_SESSION_H
+#define LAME_KMS_SESSION_H
+
+#include <signal.h>
+#include <stdint.h>
+
+struct lame_session;
+
+enum lame_input_kind {
+  LAME_CAPABILITIES = 1,
+  LAME_MOTION,
+  LAME_POINTER_BUTTON,
+  LAME_SCROLL,
+  LAME_KEY,
+};
+
+struct lame_input_event {
+  int kind;
+  uint32_t time, capabilities, code, state;
+  int32_t x, y;
+  uint32_t depressed, latched, locked, group;
+};
+
+struct lame_session *lame_session_create(const char *card, const char *connector,
+                                         const char *mode);
+int lame_session_add_input(struct lame_session *session, const char *path);
+int lame_session_start(struct lame_session *session, uint32_t *width, uint32_t *height,
+                       const volatile sig_atomic_t *stopping);
+int lame_session_close(struct lame_session *session);
+const char *lame_session_error(const struct lame_session *session);
+int lame_session_step(struct lame_session *session);
+unsigned lame_session_generation(const struct lame_session *session);
+int lame_session_event(struct lame_session *session, struct lame_input_event *event);
+int lame_session_keymap(const struct lame_session *session, uint32_t *size);
+int lame_session_can_present(const struct lame_session *session);
+int lame_session_present(struct lame_session *session, const uint32_t *pixels,
+                         int cursor_x, int cursor_y);
+
+#endif

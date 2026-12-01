@@ -80,4 +80,8 @@ Run `nim test` for protocol and socket fixtures, `nim testAll` for memory-manage
 
 The nested example presents Lame's framebuffer as a shared-memory surface to an existing Wayland compositor. It reuses the Nimony simple-shm window code and forwards host pointer and keyboard events through `wl_seat`. The test under Sway on FreeBSD checked keymap descriptor transfer, focus, button and key events, scrolling, and pointer coordinates through a host-window resize.
 
-A standalone Linux backend can reuse the same server and renderer with DRM/KMS for display, session-managed device access, and evdev for input.
+Nested window management now cascades toplevels, raises windows on click, and tracks activation and multiple outstanding xdg-shell configures during interactive resize. Alacritty and simple-shm run together under Sway on FreeBSD. The interoperability test verifies stacking, keyboard focus, typed PTY input, and scrolling.
+
+The standalone example reuses the same server and window manager on Linux and FreeBSD. It uses libseat to open devices, DRM/KMS to present frames and pace callbacks, and libinput with xkbcommon to feed pointer and keyboard events from evdev.
+
+On FreeBSD, the Radeon 780M drove `DP-3` through the physical amdgpu device. Tests sampled changing scanout pixels at 4K and 1080p, delivered keyboard and pointer reports from the physical evdev nodes, and kept a client rendering across a seatd VT switch. A normal exit restored the saved CRTC state.

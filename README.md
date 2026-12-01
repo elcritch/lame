@@ -71,11 +71,46 @@ From another terminal, point the demo client at the nested socket.
 
 ```sh
 WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-nested" build/simple-shm
+WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-nested" LIBGL_ALWAYS_SOFTWARE=1 alacritty
 ```
 
-LAME scales the composed output to the host window size and uses host frame callbacks to pace its clients. The host's first Wayland seat supplies pointer motion, buttons, scrolling, and keyboard input. Click a nested surface to give it keyboard focus. LAME scales pointer coordinates with the window and shows a fixed arrow cursor.
+LAME cascades new windows and raises the window you click. The active window receives keyboard input. Clients can request interactive moves and edge resizes from a pointer press. LAME scales the composed output and pointer coordinates to the host window and uses host frame callbacks to pace its clients.
 
-The nested display, frame callbacks, and input forwarding were tested on Sway 1.12 on FreeBSD.
+Alacritty and `simple-shm` were tested together under Sway 1.12 on FreeBSD. Their test checked stacking, typing, scrolling, and focus changes. A separate Wayland client verified move and resize with Sway pointer input.
+
+## Run on a DRM/KMS output
+
+The standalone example runs a single-output compositor from an active seat on Linux or FreeBSD. Build it with Nimony and the development files for libseat, libdrm, libinput, and xkbcommon.
+
+```sh
+nimony c --path:src --nimcache:build/nimony-kms-cache \
+  --passC:"$(pkg-config --cflags libseat libdrm libinput xkbcommon)" \
+  --passL:"$(pkg-config --libs libseat libdrm libinput xkbcommon)" \
+  -o:build/lame-standalone examples/standalone.nim
+```
+
+From a seat with an available DRM card and connected output, pass the card and the evdev paths for the pointer and keyboard. Repeat `--input` for each device. LAME uses libseat for device access and prints its client socket on startup.
+
+```sh
+build/lame-standalone --drm /dev/dri/card0 \
+  --input /dev/input/eventN --input /dev/input/eventM
+WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-standalone" build/simple-shm
+```
+
+Pass `--connector` to select a specific connected output, such as `DP-3`. LAME keeps the mode already active on that connector when it starts. Use `--mode NAME[@HZ]` to select an advertised mode explicitly. On FreeBSD, the text console can be using a different mode from the desktop on another virtual terminal.
+
+```sh
+LIBSEAT_BACKEND=seatd build/lame-standalone --drm /dev/dri/card0 \
+  --connector DP-3 --mode 1920x1080@60 \
+  --input /dev/input/eventN --input /dev/input/eventM
+```
+
+The backend logs the selected mode and CRTC, page flips, and the restoration result. When the seat is deactivated, LAME keeps client connections open and reopens the display and input devices on return.
+
+In a Linux guest with a VirtIO GPU, the standalone compositor presented changing
+frames at 1280×800 and delivered evdev pointer motion and key events to a client.
+On FreeBSD, physical scanout was verified on an AMD Radeon 780M using `amdgpu`,
+including keyboard and pointer delivery and an away-and-back VT switch.
 
 ## Try experimental xdg-shell
 
@@ -87,4 +122,4 @@ nimony c --path:src --nimcache:build/nimony-cache -o:build/lame-headless example
 build/lame-headless --xdg-shell "$runtime_dir/wayland-lame"
 ```
 
-Embedders can pass `experimentalXdgShell = true` to `newDisplayServer` and call `repaint(timeMs)` from their repaint loop. Call `compose()` to retrieve an independent premultiplied ARGB snapshot. Toplevels are stacked in mapping order, with each popup above its parent group. The prototype supports non-grabbing popups and positioner constraints. Input grabs and additional window management requests are planned.
+Embedders can pass `experimentalXdgShell = true` to `newDisplayServer` and call `repaint(timeMs)` from their repaint loop. Call `compose()` to retrieve an independent premultiplied ARGB snapshot. Set `enableInput = true` and `manageWindows = true` to feed seat events and enable cascading, click-to-raise, and pointer-driven moves and resizes. Each popup stays above its parent within the same stacking group. The prototype supports non-grabbing popups and positioner constraints.

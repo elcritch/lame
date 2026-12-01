@@ -1,0 +1,578 @@
+#include "session.h"
+#include "output.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <libinput.h>
+#include <libseat.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <xkbcommon/xkbcommon.h>
+
+enum {
+  max_devices = 32,
+  pointer_capability = 1,
+  keyboard_capability = 2,
+  deactivate_wait_seconds = 2,
+};
+
+struct input_fd {
+  int fd, id;
+};
+
+struct lame_session {
+  struct libseat *seat;
+  struct lame_output *output;
+  struct libinput *input;
+  struct xkb_state *keyboard;
+  struct input_fd inputs[max_devices];
+  char *paths[max_devices], *card, *connector, *mode;
+  unsigned path_count, generation, pointers, keyboards;
+  uint32_t width, height, keymap_size;
+  int drm_fd, drm_id, keymap;
+  bool enabled, pending_disable;
+  int lost_access;
+  struct timespec deactivate_deadline;
+  double x, y;
+  const char *error;
+};
+
+static int fail(struct lame_session *session, const char *context) {
+  session->error = context;
+  return -1;
+}
+
+static int handle_device_error(struct lame_session *session, const char *context) {
+  int error = errno;
+  switch (error) {
+  case EACCES:
+  case EPERM:
+  case ENODEV:
+  case ENXIO:
+  case EIO:
+    break;
+  default:
+    return fail(session, context);
+  }
+  if (clock_gettime(CLOCK_MONOTONIC, &session->deactivate_deadline) < 0) {
+    errno = error;
+    return fail(session, context);
+  }
+  session->deactivate_deadline.tv_sec += deactivate_wait_seconds;
+  session->lost_access = error;
+  session->generation++;
+  fprintf(stderr, "KMS paused awaiting libseat deactivation after %s failed: %s\n",
+          context, strerror(error));
+  return 0;
+}
+
+static int wait_for_deactivation(struct lame_session *session) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+    return fail(session, "read the clock while waiting for libseat deactivation");
+  struct timespec deadline = session->deactivate_deadline;
+  if (now.tv_sec < deadline.tv_sec ||
+      (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec))
+    return 0;
+  errno = session->lost_access;
+  return fail(session, "timed out waiting for libseat deactivation after device access loss");
+}
+
+static int open_device(struct lame_session *session, const char *path, int *out_fd) {
+  int fd = -1;
+  int id = libseat_open_device(session->seat, path, &fd);
+  if (id < 0) {
+    int error = errno;
+    if (fd >= 0)
+      close(fd);
+    errno = error;
+    return -1;
+  }
+  if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+    int error = errno;
+    libseat_close_device(session->seat, id);
+    if (fd >= 0)
+      close(fd);
+    errno = error;
+    return -1;
+  }
+  *out_fd = fd;
+  return id;
+}
+
+static int open_input(const char *path, int flags, void *data) {
+  struct lame_session *session = data;
+  unsigned slot = 0;
+  while (slot < max_devices && session->inputs[slot].fd >= 0)
+    slot++;
+  if (slot == max_devices)
+    return -EMFILE;
+
+  int fd;
+  int id = open_device(session, path, &fd);
+  if (id < 0)
+    return -errno;
+  int mode = fcntl(fd, F_GETFL);
+  if (mode < 0 || fcntl(fd, F_SETFL, mode | (flags & O_NONBLOCK)) < 0) {
+    int error = errno;
+    libseat_close_device(session->seat, id);
+    close(fd);
+    return -error;
+  }
+  session->inputs[slot] = (struct input_fd){fd, id};
+  return fd;
+}
+
+static void close_input(int fd, void *data) {
+  struct lame_session *session = data;
+  for (unsigned i = 0; i < max_devices; i++) {
+    if (session->inputs[i].fd != fd)
+      continue;
+    int id = session->inputs[i].id;
+    session->inputs[i].fd = -1;
+    libseat_close_device(session->seat, id);
+    close(fd);
+    return;
+  }
+}
+
+static const struct libinput_interface input_interface = {open_input, close_input};
+
+static void close_keyboard(struct lame_session *session) {
+  if (session->keyboard) {
+    xkb_state_unref(session->keyboard);
+    session->keyboard = NULL;
+  }
+  if (session->keymap >= 0) {
+    close(session->keymap);
+    session->keymap = -1;
+  }
+}
+
+static int write_keymap(const char *text, uint32_t *size) {
+  size_t len = strlen(text) + 1;
+  if (len > UINT32_MAX) {
+    errno = EOVERFLOW;
+    return -1;
+  }
+  // Reopen the unlinked file read-only before passing a descriptor to clients.
+  const char *dir = getenv("XDG_RUNTIME_DIR");
+  if (!dir || !dir[0])
+    dir = "/tmp";
+  const char suffix[] = "/lame-keymap-XXXXXX";
+  char *path = malloc(strlen(dir) + sizeof(suffix));
+  if (!path)
+    return -1;
+  strcpy(path, dir);
+  strcat(path, suffix);
+  int write_fd = mkstemp(path);
+  if (write_fd < 0) {
+    free(path);
+    return -1;
+  }
+
+  int read_fd = -1;
+  size_t written = 0;
+  while (written < len) {
+    ssize_t count = write(write_fd, text + written, len - written);
+    if (count < 0 && errno == EINTR)
+      continue;
+    if (count <= 0) {
+      if (!count)
+        errno = EIO;
+      break;
+    }
+    written += (size_t)count;
+  }
+  if (written == len)
+    read_fd = open(path, O_RDONLY | O_CLOEXEC);
+  int error = errno;
+  if (unlink(path) < 0 && read_fd >= 0) {
+    error = errno;
+    close(read_fd);
+    read_fd = -1;
+  }
+  close(write_fd);
+  free(path);
+  if (read_fd < 0)
+    errno = error;
+  else
+    *size = (uint32_t)len;
+  return read_fd;
+}
+
+static int open_keyboard(struct lame_session *session) {
+  struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+  if (!context)
+    goto failed;
+  struct xkb_keymap *keymap = xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+  xkb_context_unref(context);
+  if (!keymap)
+    goto failed;
+  session->keyboard = xkb_state_new(keymap);
+  char *text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+  xkb_keymap_unref(keymap);
+  if (!session->keyboard || !text) {
+    free(text);
+    goto failed;
+  }
+  session->keymap = write_keymap(text, &session->keymap_size);
+  free(text);
+  if (session->keymap < 0)
+    return fail(session, "write keyboard keymap");
+  return 0;
+failed:
+  errno = EIO;
+  return fail(session, "compile keyboard keymap");
+}
+
+static int stop_devices(struct lame_session *session) {
+  if (session->input) {
+    libinput_unref(session->input);
+    session->input = NULL;
+  }
+  session->pointers = session->keyboards = 0;
+  close_keyboard(session);
+  int error = 0;
+  if (session->drm_fd >= 0) {
+    if (lame_output_close(session->output, !session->lost_access) < 0)
+      error = errno;
+    session->output = NULL;
+    if (libseat_close_device(session->seat, session->drm_id) < 0) {
+      int release_error = errno;
+      fprintf(stderr, "KMS could not release device %s: %s\n",
+              session->card, strerror(release_error));
+      if (!error)
+        error = release_error;
+    }
+    close(session->drm_fd);
+    session->drm_fd = -1;
+  }
+  if (error)
+    errno = error;
+  return error ? -1 : 0;
+}
+
+static int start_devices(struct lame_session *session) {
+  session->drm_id = open_device(session, session->card, &session->drm_fd);
+  if (session->drm_id < 0)
+    return fail(session, "open DRM device through libseat");
+  uint32_t width, height;
+  session->output = lame_output_open(session->drm_fd, session->connector, session->mode,
+                                    &width, &height);
+  if (!session->output)
+    return fail(session, "configure a connected DRM/KMS output");
+  if (session->width && (width != session->width || height != session->height)) {
+    errno = ENODEV;
+    return fail(session, "output dimensions changed while the session was inactive");
+  }
+  if (!session->width) {
+    session->width = width;
+    session->height = height;
+    session->x = width / 2.0;
+    session->y = height / 2.0;
+  }
+  if (session->path_count) {
+    session->input = libinput_path_create_context(&input_interface, session);
+    if (!session->input) {
+      errno = ENOMEM;
+      return fail(session, "create libinput context");
+    }
+    for (unsigned i = 0; i < session->path_count; i++) {
+      if (!libinput_path_add_device(session->input, session->paths[i])) {
+        errno = ENODEV;
+        return fail(session, session->paths[i]);
+      }
+    }
+  }
+  session->generation++;
+  return 0;
+}
+
+static void enable_seat(struct libseat *seat, void *data) {
+  (void)seat;
+  ((struct lame_session *)data)->enabled = true;
+}
+
+static void disable_seat(struct libseat *seat, void *data) {
+  (void)seat;
+  struct lame_session *session = data;
+  session->enabled = false;
+  session->pending_disable = true;
+}
+
+static const struct libseat_seat_listener seat_listener = {enable_seat, disable_seat};
+
+struct lame_session *lame_session_create(const char *card, const char *connector,
+                                         const char *mode) {
+  struct lame_session *session = calloc(1, sizeof(*session));
+  if (!session)
+    return NULL;
+  session->drm_fd = session->keymap = -1;
+  for (unsigned i = 0; i < max_devices; i++)
+    session->inputs[i].fd = -1;
+  if (!(session->card = strdup(card)) || !(session->connector = strdup(connector)) ||
+      !(session->mode = strdup(mode))) {
+    int error = errno;
+    (void)lame_session_close(session);
+    errno = error;
+    return NULL;
+  }
+  return session;
+}
+
+int lame_session_add_input(struct lame_session *session, const char *path) {
+  if (session->path_count == max_devices) {
+    errno = E2BIG;
+    return fail(session, "input device count");
+  }
+  char *copy = strdup(path);
+  if (!copy)
+    return fail(session, "store input device path");
+  session->paths[session->path_count++] = copy;
+  return 0;
+}
+
+static int acknowledge_disable(struct lame_session *session) {
+  // The provider must get its acknowledgement even if restoration failed.
+  bool was_active = session->output != NULL;
+  (void)stop_devices(session);
+  session->lost_access = 0;
+  session->pending_disable = false;
+  if (libseat_disable_seat(session->seat) < 0)
+    return fail(session, "acknowledge libseat deactivation");
+  session->generation++;
+  if (was_active)
+    fprintf(stderr, "KMS seat deactivation acknowledged\n");
+  return 0;
+}
+
+int lame_session_start(struct lame_session *session, uint32_t *width, uint32_t *height,
+                       const volatile sig_atomic_t *stopping) {
+  session->seat = libseat_open_seat(&seat_listener, session);
+  if (!session->seat)
+    return fail(session, "open libseat session");
+  for (unsigned i = 0; i < 50 && !session->enabled && !*stopping; i++) {
+    if (libseat_dispatch(session->seat, 100) < 0 && errno != EINTR)
+      return fail(session, "wait for libseat activation");
+    if (session->pending_disable && acknowledge_disable(session) < 0)
+      return -1;
+  }
+  if (*stopping) {
+    errno = EINTR;
+    return fail(session, "wait for libseat activation");
+  }
+  if (!session->enabled) {
+    errno = ETIMEDOUT;
+    return fail(session, "wait for libseat activation");
+  }
+  if (start_devices(session) < 0)
+    return -1;
+  *width = session->width;
+  *height = session->height;
+  return 0;
+}
+
+int lame_session_close(struct lame_session *session) {
+  if (!session)
+    return 0;
+  int error = stop_devices(session) < 0 ? errno : 0;
+  if (session->seat) {
+    if (session->pending_disable && libseat_disable_seat(session->seat) < 0 && !error)
+      error = errno;
+    if (libseat_close_seat(session->seat) < 0 && !error)
+      error = errno;
+  }
+  for (unsigned i = 0; i < session->path_count; i++)
+    free(session->paths[i]);
+  free(session->card);
+  free(session->connector);
+  free(session->mode);
+  free(session);
+  if (error)
+    errno = error;
+  return error ? -1 : 0;
+}
+
+const char *lame_session_error(const struct lame_session *session) {
+  return session->error;
+}
+
+unsigned lame_session_generation(const struct lame_session *session) {
+  return session->generation;
+}
+
+int lame_session_step(struct lame_session *session) {
+  if (libseat_dispatch(session->seat, 0) < 0 && errno != EINTR)
+    return fail(session, "dispatch libseat");
+  if (session->pending_disable && acknowledge_disable(session) < 0)
+    return -1;
+  if (!session->enabled)
+    return 0;
+  if (session->lost_access)
+    return wait_for_deactivation(session);
+  if (!session->output) {
+    if (start_devices(session) < 0)
+      return -1;
+    fprintf(stderr, "KMS seat reactivated\n");
+  }
+  if (session->input) {
+    int status = libinput_dispatch(session->input);
+    if (status < 0) {
+      errno = -status;
+      return handle_device_error(session, "dispatch libinput");
+    }
+  }
+  int result = lame_output_dispatch(session->output);
+  if (result < 0)
+    return handle_device_error(session, "dispatch KMS page flip");
+  return result;
+}
+
+static uint32_t capabilities(const struct lame_session *session) {
+  return (session->pointers ? pointer_capability : 0) |
+         (session->keyboards ? keyboard_capability : 0);
+}
+
+static int update_capabilities(struct lame_session *session, struct libinput_event *event,
+                               bool added, struct lame_input_event *result) {
+  uint32_t before = capabilities(session);
+  struct libinput_device *device = libinput_event_get_device(event);
+  if (libinput_device_has_capability(device, LIBINPUT_DEVICE_CAP_POINTER)) {
+    if (added)
+      session->pointers++;
+    else if (session->pointers)
+      session->pointers--;
+  }
+  if (libinput_device_has_capability(device, LIBINPUT_DEVICE_CAP_KEYBOARD)) {
+    if (added) {
+      if (!session->keyboards && open_keyboard(session) < 0)
+        return -1;
+      session->keyboards++;
+    } else if (session->keyboards && !--session->keyboards) {
+      close_keyboard(session);
+    }
+  }
+  result->capabilities = capabilities(session);
+  if (result->capabilities == before)
+    return 0;
+  result->kind = LAME_CAPABILITIES;
+  result->x = (int32_t)(session->x * 256);
+  result->y = (int32_t)(session->y * 256);
+  return 1;
+}
+
+static double clamp_position(double position, uint32_t size) {
+  double max = size - 1.0 / 256;
+  return position < 0 ? 0 : (position > max ? max : position);
+}
+
+static int pointer_event(struct lame_session *session, enum libinput_event_type type,
+                         struct libinput_event_pointer *event, struct lame_input_event *result) {
+  result->time = libinput_event_pointer_get_time(event);
+  switch (type) {
+  case LIBINPUT_EVENT_POINTER_MOTION:
+    session->x += libinput_event_pointer_get_dx(event);
+    session->y += libinput_event_pointer_get_dy(event);
+    break;
+  case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE:
+    session->x = libinput_event_pointer_get_absolute_x_transformed(event, session->width);
+    session->y = libinput_event_pointer_get_absolute_y_transformed(event, session->height);
+    break;
+  case LIBINPUT_EVENT_POINTER_BUTTON: {
+    result->state = libinput_event_pointer_get_button_state(event) == LIBINPUT_BUTTON_STATE_PRESSED;
+    uint32_t count = libinput_event_pointer_get_seat_button_count(event);
+    if (count != result->state)
+      return 0;
+    result->kind = LAME_POINTER_BUTTON;
+    result->code = libinput_event_pointer_get_button(event);
+    return 1;
+  }
+  default:
+    result->kind = LAME_SCROLL;
+    if (libinput_event_pointer_has_axis(event, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL))
+      result->x = (int32_t)(libinput_event_pointer_get_scroll_value(
+          event, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL) * 256);
+    if (libinput_event_pointer_has_axis(event, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL))
+      result->y = (int32_t)(libinput_event_pointer_get_scroll_value(
+          event, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL) * 256);
+    return result->x || result->y;
+  }
+  session->x = clamp_position(session->x, session->width);
+  session->y = clamp_position(session->y, session->height);
+  result->kind = LAME_MOTION;
+  result->x = (int32_t)(session->x * 256);
+  result->y = (int32_t)(session->y * 256);
+  return 1;
+}
+
+static int keyboard_event(struct lame_session *session, struct libinput_event_keyboard *event,
+                          struct lame_input_event *result) {
+  result->state = libinput_event_keyboard_get_key_state(event) == LIBINPUT_KEY_STATE_PRESSED;
+  uint32_t count = libinput_event_keyboard_get_seat_key_count(event);
+  if (count != result->state || !session->keyboard)
+    return 0;
+  result->kind = LAME_KEY;
+  result->time = libinput_event_keyboard_get_time(event);
+  result->code = libinput_event_keyboard_get_key(event);
+  struct xkb_state *keyboard = session->keyboard;
+  xkb_state_update_key(keyboard, result->code + 8, result->state ? XKB_KEY_DOWN : XKB_KEY_UP);
+  result->depressed = xkb_state_serialize_mods(keyboard, XKB_STATE_MODS_DEPRESSED);
+  result->latched = xkb_state_serialize_mods(keyboard, XKB_STATE_MODS_LATCHED);
+  result->locked = xkb_state_serialize_mods(keyboard, XKB_STATE_MODS_LOCKED);
+  result->group = xkb_state_serialize_layout(keyboard, XKB_STATE_LAYOUT_EFFECTIVE);
+  return 1;
+}
+
+int lame_session_event(struct lame_session *session, struct lame_input_event *result) {
+  if (!session->input || session->lost_access)
+    return 0;
+  struct libinput_event *event;
+  int status = 0;
+  // Bound the work spent skipping events that the seat protocol does not emit.
+  for (unsigned i = 0; !status && i < 32 && (event = libinput_get_event(session->input)); i++) {
+    *result = (struct lame_input_event){0};
+    enum libinput_event_type type = libinput_event_get_type(event);
+    switch (type) {
+    case LIBINPUT_EVENT_DEVICE_ADDED:
+    case LIBINPUT_EVENT_DEVICE_REMOVED:
+      status = update_capabilities(session, event, type == LIBINPUT_EVENT_DEVICE_ADDED, result);
+      break;
+    case LIBINPUT_EVENT_POINTER_MOTION:
+    case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE:
+    case LIBINPUT_EVENT_POINTER_BUTTON:
+    case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
+    case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
+    case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS:
+      status = pointer_event(session, type, libinput_event_get_pointer_event(event), result);
+      break;
+    case LIBINPUT_EVENT_KEYBOARD_KEY:
+      status = keyboard_event(session, libinput_event_get_keyboard_event(event), result);
+      break;
+    default:
+      break;
+    }
+    libinput_event_destroy(event);
+  }
+  return status;
+}
+
+int lame_session_keymap(const struct lame_session *session, uint32_t *size) {
+  *size = session->keymap_size;
+  return session->keymap;
+}
+
+int lame_session_can_present(const struct lame_session *session) {
+  return !session->lost_access && lame_output_can_present(session->output);
+}
+
+int lame_session_present(struct lame_session *session, const uint32_t *pixels,
+                         int cursor_x, int cursor_y) {
+  if (lame_output_present(session->output, pixels, cursor_x, cursor_y) < 0)
+    return handle_device_error(session, "submit KMS page flip");
+  return 0;
+}
