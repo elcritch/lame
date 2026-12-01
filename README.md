@@ -1,8 +1,8 @@
 # Lame
 
-LAME is a Wayland compositor written in Nim with nested Wayland and standalone DRM/KMS examples built with Nimony. It handles shared-memory windows, xdg-shell toplevels, pointer and keyboard focus, clipboard selections, and live output changes. The headless example advertises `wl_compositor` v4, `wl_subcompositor` v1, `wl_shm` v1, and `wl_output` v2.
+LAME is a Wayland compositor written in Nim with nested Wayland and standalone DRM/KMS examples built with Nimony. It handles shared-memory windows, xdg-shell toplevels and popups, clipboard selections, drag and drop, and live output changes. The headless example advertises `wl_compositor` v4, `wl_subcompositor` v1, `wl_shm` v1, and `wl_output` v2.
 
-Embedders can observe attachments through `newDisplayServer(socketPath, onCommit = ...)` and drive the display with `step(timeoutMs)`. Each callback receives the client ID, surface ID, attach offset, and a packed CPU frame, or `none` on detach. Set `enableInput = true` to expose a virtual `wl_seat` v5 and the clipboard from `wl_data_device_manager` v3. [Implementation plan](PLAN.md)
+Embedders can observe attachments through `newDisplayServer(socketPath, onCommit = ...)` and drive the display with `step(timeoutMs)`. Each callback receives the client ID, surface ID, attach offset, and a packed CPU frame, or `none` on detach. Set `enableInput = true` to expose a virtual `wl_seat` v5 and `wl_data_device_manager` v3 for clipboard and drag-and-drop support. [Implementation plan](PLAN.md)
 
 ## Run the window demo on macOS
 
@@ -37,6 +37,11 @@ nimony c --path:src --nimcache:build/nimony-cache -o:build/lame-headless example
 ```
 
 The Nimony build has been tested on Apple silicon macOS and FreeBSD amd64. `LameError`, `WireError`, `LameOsError`, `LameIoError`, and `ShmError` are available from `import lame` under both compilers. Use Nim 2 for protocol XML regeneration and the Siwin/MetalX display test.
+
+On Linux and FreeBSD amd64, `tools/check-nimony.sh` runs the protocol tests and seeded
+decoding and resource-lifetime tests, builds the Unix examples, and runs the mock
+KMS lifecycle test. The CI workflow pins Nimony 0.6.4 and runs this script on both
+platforms.
 
 ## Run the headless server
 
@@ -75,28 +80,31 @@ WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-nested" LIBGL_ALWAYS_SOFTWARE=1 alacritty
 WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-nested" foot
 ```
 
-LAME cascades new windows and raises the window you click. The active window receives keyboard input. Clients can request interactive moves and edge resizes from a pointer press. LAME scales the composed output and pointer coordinates to the host window and uses host frame callbacks to pace its clients.
+LAME cascades new windows and raises the window you click. The active window receives keyboard input. Clients can request interactive moves and edge resizes from a pointer press, maximize and restore, enter and exit fullscreen, or minimize. Use Alt+Tab to switch windows and bring a minimized window back. Popup menus can take keyboard focus and dismiss on an outside click. LAME scales the composed output and pointer coordinates to the host window and uses host frame callbacks to pace its clients.
 
 Use each terminal's copy and paste shortcuts to transfer text between windows. LAME
 offers the active clipboard selection to the focused client and passes the transfer
 descriptor to the source process so it can write the requested MIME type. Clipboard
-contents remain available while their source stays connected. Drag and drop is
-currently unsupported.
+contents remain available while their source stays connected. Drag and drop negotiates
+copy, move, or ask with the receiving client and can display a client-supplied drag icon.
 
 Alacritty and `simple-shm` were tested together under Sway 1.12 on FreeBSD. Their test checked stacking, typing, scrolling, and focus changes. A separate Wayland client verified move and resize with Sway pointer input.
+GTK 3 and Qt 6 menu tests verified keyboard selection, Escape and outside-click
+dismissal, focus restoration, maximize, and restore on the same host. GTK and Qt
+also exchanged exact binary MIME payloads in both drag-and-drop directions.
 
 ## Run on a DRM/KMS output
 
-The standalone example runs a single-output compositor from an active seat on Linux or FreeBSD. Build it with Nimony and the development files for libseat, libdrm, libinput, and xkbcommon.
+The standalone example runs a single-output compositor from an active seat on Linux or FreeBSD. Build it with Nimony and the development files for libseat, libdrm, libinput, xkbcommon, GBM, EGL, and GLESv2.
 
 ```sh
 nimony c --path:src --nimcache:build/nimony-kms-cache \
-  --passC:"$(pkg-config --cflags libseat libdrm libinput xkbcommon)" \
-  --passL:"$(pkg-config --libs libseat libdrm libinput xkbcommon)" \
+  --passC:"$(pkg-config --cflags libseat libdrm libinput xkbcommon gbm egl glesv2)" \
+  --passL:"$(pkg-config --libs libseat libdrm libinput xkbcommon gbm egl glesv2)" \
   -o:build/lame-standalone examples/standalone.nim
 ```
 
-From a seat with an available DRM card and connected output, pass the card and the evdev paths for the pointer and keyboard. Repeat `--input` for each device. LAME uses libseat for device access and prints its client socket on startup.
+From a seat with an available DRM card and connected output, pass the card and the evdev paths for the pointer and keyboard. Repeat `--input` for each device. LAME uses libseat for device access, reopens configured input paths as devices appear, and prints its client socket on startup.
 
 ```sh
 build/lame-standalone --drm /dev/dri/card0 \
@@ -134,6 +142,12 @@ kill -HUP "$lame_pid"
 Changing the mode updates the existing `wl_output` and keeps mapped windows. An
 unsupported mode leaves the current mode in use. `off` blanks the output and `on`
 restores it at the selected mode.
+
+On supported hardware, standalone composites window textures with GLES onto GBM
+buffers for DRM scanout. It advertises `zwp_linux_dmabuf_v1` v5 when the renderer can
+import client buffers. It selects CPU rendering if GPU initialization fails at
+startup. The output presents when the scene, cursor, or KMS configuration changes
+and can deliver frame callbacks to idle clients without forcing a page flip.
 
 In a Linux guest with a VirtIO GPU, the standalone compositor presented changing
 frames at 1280×800 and delivered evdev pointer motion and key events to a client.
