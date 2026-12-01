@@ -140,6 +140,7 @@ proc pread*(
 
 proc geteuid*(): cuint {.importc, header: "<unistd.h>".}
 let
+  SIGHUP* {.importc, header: "<signal.h>".}: cint
   SIGINT* {.importc, header: "<signal.h>".}: cint
   SIGTERM* {.importc, header: "<signal.h>".}: cint
 proc signal*(

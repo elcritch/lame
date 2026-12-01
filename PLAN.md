@@ -85,3 +85,5 @@ Nested window management now cascades toplevels, raises windows on click, and tr
 The standalone example reuses the same server and window manager on Linux and FreeBSD. It uses libseat to open devices, DRM/KMS to present frames and pace callbacks, and libinput with xkbcommon to feed pointer and keyboard events from evdev.
 
 On FreeBSD, the Radeon 780M drove `DP-3` through the physical amdgpu device. Tests sampled changing scanout pixels at 4K and 1080p, delivered keyboard and pointer reports from the physical evdev nodes, and kept a client rendering across a seatd VT switch. A normal exit restored the saved CRTC state.
+
+The standalone backend now updates the live output mode and recovers scanout after connector loss. On the same FreeBSD GPU, Alacritty retained its PTY and Wayland surface across 1080p and 4K, output off/on, a simulated connector disconnect, and a VT switch. `simple-shm` continued its frame callbacks after each recovery.

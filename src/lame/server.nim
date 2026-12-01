@@ -184,6 +184,31 @@ proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
   if server.seat != nil:
     refreshInput(server.scene, server.seat, server.clients)
 
+func canCompose(width, height: int): bool =
+  width <= MaxShmDimension and height <= MaxShmDimension and
+    int64(width) * int64(height) <= MaxShmFrameBytes div sizeof(uint32)
+
+proc setOutputMode*(
+    server: DisplayServer, width, height: Positive, refreshMilliHz: Natural = 60_000
+) {.lameRaises.} =
+  ## Changes the logical output in place and notifies existing wl_output
+  ## resources. Mapped surfaces, buffers, and pending frame callbacks survive.
+  if server.endpoint.fd < 0:
+    failWire("display is closed")
+  if server.stepping:
+    failWire("cannot change output mode during a display step")
+  if not canCompose(width, height) or int64(refreshMilliHz) > high(int32):
+    failWire("invalid output mode")
+  let scene = server.scene
+  if width == int(scene.width) and height == int(scene.height) and
+      refreshMilliHz == int(scene.refreshMilliHz):
+    return
+  scene.setMode(int32(width), int32(height), int32(refreshMilliHz))
+  for i in 0 ..< server.clients.len:
+    server.clients[i].outputModeChanged()
+  if server.seat != nil:
+    refreshInput(scene, server.seat, server.clients)
+
 proc compose*(server: DisplayServer): ShmFrame {.lameRaises.} =
   ## Returns an independent, output-sized snapshot of the mapped surfaces.
   ## Uncovered pixels are transparent. Toplevels are stacked in mapping order.
@@ -191,7 +216,6 @@ proc compose*(server: DisplayServer): ShmFrame {.lameRaises.} =
     failWire("display is closed")
   let width = server.scene.width
   let height = server.scene.height
-  if width > MaxShmDimension or height > MaxShmDimension or
-      int64(width) * int64(height) > MaxShmFrameBytes div sizeof(uint32):
+  if not canCompose(width, height):
     failWire("output exceeds the framebuffer size limit")
   server.scene.compose()

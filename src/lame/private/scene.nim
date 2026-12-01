@@ -37,6 +37,7 @@ type
 
   Scene* = ref object
     width*, height*: int32
+    refreshMilliHz*: int32 = 60_000
     manageWindows*: bool
     nextWindow: int
     bytes: int
@@ -119,6 +120,25 @@ proc moveWindow*(scene: Scene, root: Layer, x, y: int64) =
       layer.y += dy
       layer.originX += dx
       layer.originY += dy
+
+proc positionWindow*(scene: Scene, root: Layer, x, y: int64) =
+  let visibleX = min(32'i64, min(root.bounds.width, int64(scene.width)))
+  let visibleY = min(24'i64, min(root.bounds.height, int64(scene.height)))
+  let left = clamp(x, visibleX - root.bounds.width, int64(scene.width) - visibleX)
+  let top = clamp(y, 0'i64, int64(scene.height) - visibleY)
+  if left != root.bounds.x or top != root.bounds.y:
+    scene.moveWindow(root, left, top)
+
+proc setMode*(scene: Scene, width, height, refreshMilliHz: int32) =
+  let resized = width != scene.width or height != scene.height
+  scene.width = width
+  scene.height = height
+  scene.refreshMilliHz = refreshMilliHz
+  if resized and scene.manageWindows:
+    for i in 0 ..< scene.layers.len:
+      let layer = scene.layers[i]
+      if layer.toplevel == nil:
+        scene.positionWindow(layer, layer.bounds.x, layer.bounds.y)
 
 proc remove*(scene: Scene, layer: var Layer) =
   if layer != nil:

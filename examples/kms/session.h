@@ -30,6 +30,9 @@ int lame_session_close(struct lame_session *session);
 const char *lame_session_error(const struct lame_session *session);
 int lame_session_step(struct lame_session *session);
 unsigned lame_session_generation(const struct lame_session *session);
+void lame_session_mode(const struct lame_session *session, uint32_t *width, uint32_t *height,
+                       uint32_t *refresh_mhz);
+int lame_session_request_output(struct lame_session *session, const char *request);
 int lame_session_event(struct lame_session *session, struct lame_input_event *event);
 int lame_session_keymap(const struct lame_session *session, uint32_t *size);
 int lame_session_can_present(const struct lame_session *session);

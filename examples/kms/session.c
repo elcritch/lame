@@ -13,11 +13,21 @@
 #include <unistd.h>
 #include <xkbcommon/xkbcommon.h>
 
+#if defined(__FreeBSD__)
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
+
 enum {
   max_devices = 32,
   pointer_capability = 1,
   keyboard_capability = 2,
   deactivate_wait_seconds = 2,
+  connector_check_ms = 250,
+  connector_probe_ms = 2000,
+  device_retry_ms = 1000,
+  flip_timeout_ms = 750,
+  max_output_request = 64,
 };
 
 struct input_fd {
@@ -31,12 +41,18 @@ struct lame_session {
   struct xkb_state *keyboard;
   struct input_fd inputs[max_devices];
   char *paths[max_devices], *card, *connector, *mode;
+  char selected_connector[32], *request;
   unsigned path_count, generation, pointers, keyboards;
-  uint32_t width, height, keymap_size;
+  uint32_t width, height, refresh_mhz, keymap_size;
   int drm_fd, drm_id, keymap;
-  bool enabled, pending_disable;
+  bool enabled, pending_disable, connected, power_requested, inherit_restore, resume_pending;
   int lost_access;
   struct timespec deactivate_deadline;
+  uint64_t next_check, next_probe, next_retry, next_input, flip_deadline;
+#if defined(__FreeBSD__)
+  int devd;
+  uint64_t devd_retry;
+#endif
   double x, y;
   const char *error;
 };
@@ -45,6 +61,86 @@ static int fail(struct lame_session *session, const char *context) {
   session->error = context;
   return -1;
 }
+
+static double clamp_position(double position, uint32_t size);
+
+static int monotonic_time(uint64_t *ms) {
+  struct timespec time;
+  if (clock_gettime(CLOCK_MONOTONIC, &time) < 0)
+    return -1;
+  *ms = (uint64_t)time.tv_sec * 1000 + (uint64_t)time.tv_nsec / 1000000;
+  return 0;
+}
+
+#if defined(__FreeBSD__)
+static int open_devd(void) {
+  const struct sockaddr_un address = {
+    .sun_len = sizeof(address),
+    .sun_family = AF_UNIX,
+    .sun_path = "/var/run/devd.seqpacket.pipe",
+  };
+  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd >= 0 && connect(fd, (const struct sockaddr *)&address, sizeof(address)) < 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+static bool matching_hotplug(struct lame_session *session, char *message) {
+  bool drm = false, hotplug = false;
+  char *save;
+  if (*message++ != '!')
+    return false;
+  for (const char *part = strtok_r(message, " \n\t", &save); part;
+       part = strtok_r(NULL, " \n\t", &save)) {
+    if (!strcmp(part, "system=DRM"))
+      drm = true;
+    else if (!strcmp(part, "type=HOTPLUG"))
+      hotplug = true;
+    else if (!strncmp(part, "cdev=", 5) && !strncmp(session->card, "/dev/dri/", 9) &&
+             strcmp(part + 5, session->card + 5))
+      return false;
+    else if (!strncmp(part, "connector=", 10)) {
+      uint32_t connector = lame_output_connector(session->output);
+      if (connector && strtoul(part + 10, NULL, 10) != connector)
+        return false;
+    }
+  }
+  return drm && hotplug;
+}
+
+static bool read_hotplug(struct lame_session *session, uint64_t now) {
+  if (session->devd < 0 && now >= session->devd_retry) {
+    session->devd = open_devd();
+    session->devd_retry = now + 10000;
+  }
+  if (session->devd < 0)
+    return false;
+  bool hotplug = false;
+  for (unsigned i = 0; i < 16; i++) {
+    char message[2048];
+    ssize_t count = recv(session->devd, message, sizeof(message) - 1, 0);
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+      break;
+    if (count <= 0) {
+      close(session->devd);
+      session->devd = -1;
+      break;
+    }
+    message[count] = 0;
+    if (matching_hotplug(session, message))
+      hotplug = true;
+  }
+  return hotplug;
+}
+#else
+static bool read_hotplug(struct lame_session *session, uint64_t now) {
+  (void)session;
+  (void)now;
+  return false;
+}
+#endif
 
 static int handle_device_error(struct lame_session *session, const char *context) {
   int error = errno;
@@ -230,65 +326,104 @@ failed:
   return fail(session, "compile keyboard keymap");
 }
 
-static int stop_devices(struct lame_session *session) {
+static void stop_input(struct lame_session *session) {
   if (session->input) {
     libinput_unref(session->input);
     session->input = NULL;
   }
   session->pointers = session->keyboards = 0;
   close_keyboard(session);
-  int error = 0;
-  if (session->drm_fd >= 0) {
-    if (lame_output_close(session->output, !session->lost_access) < 0)
-      error = errno;
-    session->output = NULL;
-    if (libseat_close_device(session->seat, session->drm_id) < 0) {
-      int release_error = errno;
-      fprintf(stderr, "KMS could not release device %s: %s\n",
-              session->card, strerror(release_error));
-      if (!error)
-        error = release_error;
-    }
-    close(session->drm_fd);
-    session->drm_fd = -1;
+}
+
+static int start_input(struct lame_session *session) {
+  if (session->input || !session->path_count)
+    return 0;
+  session->input = libinput_path_create_context(&input_interface, session);
+  if (!session->input) {
+    errno = ENOMEM;
+    return fail(session, "create libinput context");
   }
+  for (unsigned i = 0; i < session->path_count; i++) {
+    if (!libinput_path_add_device(session->input, session->paths[i])) {
+      stop_input(session);
+      errno = ENODEV;
+      return fail(session, session->paths[i]);
+    }
+  }
+  return 0;
+}
+
+static int close_drm(struct lame_session *session) {
+  if (session->drm_fd < 0)
+    return 0;
+  int result = libseat_close_device(session->seat, session->drm_id);
+  int error = errno;
+  close(session->drm_fd);
+  session->drm_fd = -1;
+  errno = error;
+  return result;
+}
+
+static int release_output(struct lame_session *session, bool restore) {
+  if (session->drm_fd < 0)
+    return 0;
+  int error = lame_output_release(session->output, restore, !session->lost_access) < 0 ?
+    errno : 0;
+  // A queued page flip can still contain the output pointer until the fd is closed.
+  if (close_drm(session) < 0) {
+    int release_error = errno;
+    fprintf(stderr, "KMS could not release device %s: %s\n",
+            session->card, strerror(release_error));
+    if (!error)
+      error = release_error;
+  }
+  session->connected = false;
+  session->resume_pending = false;
+  session->flip_deadline = 0;
+  session->inherit_restore = !restore;
   if (error)
     errno = error;
   return error ? -1 : 0;
 }
 
-static int start_devices(struct lame_session *session) {
+static void update_mode(struct lame_session *session) {
+  uint32_t previous_width = session->width;
+  uint32_t previous_height = session->height;
+  lame_output_mode(session->output, &session->width, &session->height, &session->refresh_mhz);
+  if (!previous_width) {
+    session->x = session->width / 2.0;
+    session->y = session->height / 2.0;
+  } else if (previous_width != session->width || previous_height != session->height) {
+    session->x = clamp_position(session->x, session->width);
+    session->y = clamp_position(session->y, session->height);
+  }
+}
+
+static int open_output(struct lame_session *session, bool probe) {
   session->drm_id = open_device(session, session->card, &session->drm_fd);
   if (session->drm_id < 0)
     return fail(session, "open DRM device through libseat");
-  uint32_t width, height;
-  session->output = lame_output_open(session->drm_fd, session->connector, session->mode,
-                                    &width, &height);
-  if (!session->output)
+  const char *connector =
+    session->selected_connector[0] ? session->selected_connector : session->connector;
+  struct lame_output *output = lame_output_open(
+    session->drm_fd, connector, session->mode, session->output, session->power_requested, probe);
+  if (!output) {
+    int error = errno;
+    close_drm(session);
+    errno = error;
     return fail(session, "configure a connected DRM/KMS output");
-  if (session->width && (width != session->width || height != session->height)) {
-    errno = ENODEV;
-    return fail(session, "output dimensions changed while the session was inactive");
   }
-  if (!session->width) {
-    session->width = width;
-    session->height = height;
-    session->x = width / 2.0;
-    session->y = height / 2.0;
-  }
-  if (session->path_count) {
-    session->input = libinput_path_create_context(&input_interface, session);
-    if (!session->input) {
-      errno = ENOMEM;
-      return fail(session, "create libinput context");
-    }
-    for (unsigned i = 0; i < session->path_count; i++) {
-      if (!libinput_path_add_device(session->input, session->paths[i])) {
-        errno = ENODEV;
-        return fail(session, session->paths[i]);
-      }
-    }
-  }
+  if (session->inherit_restore)
+    lame_output_inherit_restore(output, session->output);
+  lame_output_destroy(session->output);
+  session->output = output;
+  snprintf(session->selected_connector, sizeof(session->selected_connector), "%s",
+           lame_output_name(output));
+  session->connected = true;
+  session->resume_pending = false;
+  session->inherit_restore = false;
+  session->next_check = session->next_probe = session->next_input = 0;
+  update_mode(session);
   session->generation++;
   return 0;
 }
@@ -313,6 +448,10 @@ struct lame_session *lame_session_create(const char *card, const char *connector
   if (!session)
     return NULL;
   session->drm_fd = session->keymap = -1;
+  session->power_requested = true;
+#if defined(__FreeBSD__)
+  session->devd = -1;
+#endif
   for (unsigned i = 0; i < max_devices; i++)
     session->inputs[i].fd = -1;
   if (!(session->card = strdup(card)) || !(session->connector = strdup(connector)) ||
@@ -339,8 +478,9 @@ int lame_session_add_input(struct lame_session *session, const char *path) {
 
 static int acknowledge_disable(struct lame_session *session) {
   // The provider must get its acknowledgement even if restoration failed.
-  bool was_active = session->output != NULL;
-  (void)stop_devices(session);
+  bool was_active = session->drm_fd >= 0;
+  stop_input(session);
+  (void)release_output(session, true);
   session->lost_access = 0;
   session->pending_disable = false;
   if (libseat_disable_seat(session->seat) < 0)
@@ -370,7 +510,7 @@ int lame_session_start(struct lame_session *session, uint32_t *width, uint32_t *
     errno = ETIMEDOUT;
     return fail(session, "wait for libseat activation");
   }
-  if (start_devices(session) < 0)
+  if (open_output(session, true) < 0 || start_input(session) < 0)
     return -1;
   *width = session->width;
   *height = session->height;
@@ -380,7 +520,13 @@ int lame_session_start(struct lame_session *session, uint32_t *width, uint32_t *
 int lame_session_close(struct lame_session *session) {
   if (!session)
     return 0;
-  int error = stop_devices(session) < 0 ? errno : 0;
+  stop_input(session);
+  int error = release_output(session, true) < 0 ? errno : 0;
+  lame_output_destroy(session->output);
+#if defined(__FreeBSD__)
+  if (session->devd >= 0)
+    close(session->devd);
+#endif
   if (session->seat) {
     if (session->pending_disable && libseat_disable_seat(session->seat) < 0 && !error)
       error = errno;
@@ -392,6 +538,7 @@ int lame_session_close(struct lame_session *session) {
   free(session->card);
   free(session->connector);
   free(session->mode);
+  free(session->request);
   free(session);
   if (error)
     errno = error;
@@ -406,6 +553,155 @@ unsigned lame_session_generation(const struct lame_session *session) {
   return session->generation;
 }
 
+void lame_session_mode(const struct lame_session *session, uint32_t *width, uint32_t *height,
+                       uint32_t *refresh_mhz) {
+  *width = session->width;
+  *height = session->height;
+  *refresh_mhz = session->refresh_mhz;
+}
+
+int lame_session_request_output(struct lame_session *session, const char *request) {
+  if (!request || !request[0] || strnlen(request, max_output_request) == max_output_request) {
+    errno = EINVAL;
+    return fail(session, "invalid KMS output request");
+  }
+  char *copy = strdup(request);
+  if (!copy)
+    return fail(session, "store KMS output request");
+  free(session->request);
+  session->request = copy;
+  return 0;
+}
+
+static void pause_input(struct lame_session *session) {
+  stop_input(session);
+  session->generation++;
+}
+
+static void recover_display(struct lame_session *session, uint64_t now, const char *reason) {
+  fprintf(stderr, "KMS output %s unavailable after %s; retrying the device\n",
+          session->selected_connector, reason);
+  pause_input(session);
+  (void)release_output(session, false);
+  session->next_retry = now + device_retry_ms;
+}
+
+static int handle_display_error(struct lame_session *session, uint64_t now, const char *context) {
+  if (errno == EIO || errno == ENODEV || errno == ENXIO || errno == ENOENT) {
+    recover_display(session, now, context);
+    return 0;
+  }
+  return handle_device_error(session, context);
+}
+
+static int check_connector(struct lame_session *session, uint64_t now, bool hotplug) {
+  if (!hotplug && now < session->next_check)
+    return 0;
+  session->next_check = now + connector_check_ms;
+  if (hotplug)
+    session->next_probe = now + connector_probe_ms;
+  int status = lame_output_connected(session->output, hotplug);
+  if (!session->connected && status == 0 && now >= session->next_probe) {
+    session->next_probe = now + connector_probe_ms;
+    status = lame_output_connected(session->output, true);
+  }
+  if (status < 0)
+    return handle_display_error(session, now, "check KMS connector connection");
+  if (session->connected && !status) {
+    session->connected = false;
+    session->resume_pending = false;
+    session->next_probe = now + connector_probe_ms;
+    pause_input(session);
+    fprintf(stderr, "KMS connector %s disconnected\n", session->selected_connector);
+  } else if (!session->connected && status) {
+    session->connected = session->resume_pending = true;
+    session->next_retry = 0;
+    fprintf(stderr, "KMS connector %s reconnected\n", session->selected_connector);
+  }
+  return 0;
+}
+
+static int apply_request(struct lame_session *session) {
+  if (!session->request ||
+      (session->drm_fd >= 0 && lame_output_pending(session->output)))
+    return 0;
+  char *request = session->request;
+  session->request = NULL;
+  int result = 0;
+  bool off = !strcmp(request, "off");
+  bool on = !strcmp(request, "on");
+  if (off || on) {
+    if (session->drm_fd >= 0 && session->connected) {
+      if (on && session->resume_pending) {
+        result = lame_output_resume(session->output);
+        if (!result) {
+          session->resume_pending = false;
+          update_mode(session);
+        }
+      } else {
+        result = lame_output_set_power(session->output, on);
+      }
+    }
+    if (!result || errno == EACCES || errno == EPERM) {
+      if (session->power_requested != on) {
+        session->power_requested = on;
+        if (off)
+          pause_input(session);
+      }
+    }
+  } else if (session->drm_fd < 0 || !session->connected || session->resume_pending ||
+             !lame_output_powered(session->output)) {
+    errno = ENODEV;
+    result = -1;
+  } else {
+    result = lame_output_change_mode(session->output, request);
+    if (!result)
+      update_mode(session);
+  }
+  int error = errno;
+  if (result < 0)
+    fprintf(stderr, "KMS output request %s rejected: %s\n", request, strerror(error));
+  free(request);
+  if (result < 0 && (error == EACCES || error == EPERM)) {
+    errno = error;
+    return handle_device_error(session, "apply KMS output request");
+  }
+  return 0;
+}
+
+static int settle_output(struct lame_session *session, uint64_t now) {
+  if (lame_output_pending(session->output))
+    return 0;
+  if ((!session->connected || !session->power_requested) &&
+      lame_output_powered(session->output)) {
+    if (lame_output_set_power(session->output, false) < 0) {
+      if (errno == EACCES || errno == EPERM)
+        return handle_device_error(session, "disable KMS output");
+      recover_display(session, now, "disable KMS output");
+    }
+    return 0;
+  }
+  if (!session->connected || !session->power_requested)
+    return 0;
+  if (session->resume_pending && now >= session->next_retry) {
+    session->next_retry = now + device_retry_ms;
+    if (lame_output_resume(session->output) < 0) {
+      if (errno == EACCES || errno == EPERM)
+        return handle_device_error(session, "resume KMS output");
+      return 0;
+    }
+    session->resume_pending = false;
+    update_mode(session);
+  }
+  if (!session->resume_pending && session->path_count && !session->input &&
+      now >= session->next_input) {
+    session->next_input = now + device_retry_ms;
+    if (start_input(session) < 0)
+      fprintf(stderr, "KMS could not reopen input %s: %s\n", session->error, strerror(errno));
+  }
+  return 0;
+}
+
 int lame_session_step(struct lame_session *session) {
   if (libseat_dispatch(session->seat, 0) < 0 && errno != EINTR)
     return fail(session, "dispatch libseat");
@@ -415,11 +711,42 @@ int lame_session_step(struct lame_session *session) {
     return 0;
   if (session->lost_access)
     return wait_for_deactivation(session);
-  if (!session->output) {
-    if (start_devices(session) < 0)
+
+  uint64_t now;
+  if (monotonic_time(&now) < 0)
+    return fail(session, "read the KMS event loop clock");
+  bool hotplug = read_hotplug(session, now);
+  if (session->drm_fd < 0) {
+    if (apply_request(session) < 0)
       return -1;
-    fprintf(stderr, "KMS seat reactivated\n");
+    if (now < session->next_retry)
+      return 0;
+    session->next_retry = now + device_retry_ms;
+    if (open_output(session, true) < 0)
+      return 0;
+    fprintf(stderr, "KMS output %s available\n", session->selected_connector);
   }
+  if (check_connector(session, now, hotplug) < 0)
+    return -1;
+  if (session->drm_fd < 0 || session->lost_access)
+    return 0;
+  int presented = lame_output_dispatch(session->output);
+  if (presented < 0)
+    return handle_display_error(session, now, "dispatch KMS page flip");
+  if (!lame_output_pending(session->output)) {
+    session->flip_deadline = 0;
+  } else if (!session->flip_deadline) {
+    session->flip_deadline = now + flip_timeout_ms;
+  } else if (now >= session->flip_deadline) {
+    recover_display(session, now, "waiting for a KMS page flip");
+    return 0;
+  }
+
+  if (apply_request(session) < 0 || settle_output(session, now) < 0)
+    return -1;
+  if (!session->connected || !lame_output_powered(session->output) ||
+      session->resume_pending || session->lost_access)
+    return 0;
   if (session->input) {
     int status = libinput_dispatch(session->input);
     if (status < 0) {
@@ -427,10 +754,7 @@ int lame_session_step(struct lame_session *session) {
       return handle_device_error(session, "dispatch libinput");
     }
   }
-  int result = lame_output_dispatch(session->output);
-  if (result < 0)
-    return handle_device_error(session, "dispatch KMS page flip");
-  return result;
+  return presented;
 }
 
 static uint32_t capabilities(const struct lame_session *session) {
@@ -529,7 +853,8 @@ static int keyboard_event(struct lame_session *session, struct libinput_event_ke
 }
 
 int lame_session_event(struct lame_session *session, struct lame_input_event *result) {
-  if (!session->input || session->lost_access)
+  if (!session->input || !session->connected || session->lost_access ||
+      session->resume_pending || !lame_output_powered(session->output))
     return 0;
   struct libinput_event *event;
   int status = 0;
@@ -567,12 +892,19 @@ int lame_session_keymap(const struct lame_session *session, uint32_t *size) {
 }
 
 int lame_session_can_present(const struct lame_session *session) {
-  return !session->lost_access && lame_output_can_present(session->output);
+  return session->connected && !session->request && !session->lost_access &&
+    !session->resume_pending && lame_output_can_present(session->output);
 }
 
 int lame_session_present(struct lame_session *session, const uint32_t *pixels,
                          int cursor_x, int cursor_y) {
-  if (lame_output_present(session->output, pixels, cursor_x, cursor_y) < 0)
-    return handle_device_error(session, "submit KMS page flip");
+  if (lame_output_present(session->output, pixels, cursor_x, cursor_y) < 0) {
+    int error = errno;
+    uint64_t now;
+    if (monotonic_time(&now) < 0)
+      return fail(session, "read the KMS presentation clock");
+    errno = error;
+    return handle_display_error(session, now, "submit KMS page flip");
+  }
   return 0;
 }

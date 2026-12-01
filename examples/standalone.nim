@@ -8,7 +8,8 @@ when not (defined(nimony) and (defined(linux) or defined(bsd))):
 {.compile("kms/session.c", "-Wall -Wextra").}
 {.passC: "-Iexamples".}
 
-import std/[cmdline, envvars, monotimes, oserrors, syncio, times, volatile]
+import std/[cmdline, envvars, monotimes, oserrors, strutils, syncio, times, volatile]
+from std/posix/posix import O_RDONLY
 import lame/[server, wire]
 import lame/private/[oscompat, posixcompat]
 include ../src/lame/private/errorpragmas
@@ -23,7 +24,7 @@ type
     depressed, latched, locked, group: uint32
 
   Configuration = object
-    card, connector, mode, socket: string
+    card, connector, mode, socket, outputControl: string
     devices: seq[string]
 
   InputState = object
@@ -48,6 +49,14 @@ proc closeSession(session: ptr Session): cint {.importc: "lame_session_close".}
 proc sessionError(session: ptr Session): cstring {.importc: "lame_session_error".}
 proc stepSession(session: ptr Session): cint {.importc: "lame_session_step".}
 proc generation(session: ptr Session): cuint {.importc: "lame_session_generation".}
+proc outputMode(
+  session: ptr Session, width, height, refreshMilliHz: var uint32
+) {.importc: "lame_session_mode".}
+
+proc requestOutput(
+  session: ptr Session, request: cstring
+): cint {.importc: "lame_session_request_output".}
+
 proc nextEvent(
   session: ptr Session, event: var DeviceEvent
 ): cint {.importc: "lame_session_event".}
@@ -76,11 +85,15 @@ proc statDevice(
 
 const usage =
   "Usage: lame-standalone --drm /dev/dri/card0 [--connector DP-3] " &
-  "[--mode 1920x1080[@60]] [--input /dev/input/eventN] [--socket path]"
+  "[--mode 1920x1080[@60]] [--output-control path] " &
+  "[--input /dev/input/eventN] [--socket path]"
 
-var stopping: Sig_atomic
+var stopping, reloadRequested: Sig_atomic
 proc stop(sig: cint) {.noconv.} =
   volatileStore(addr stopping, Sig_atomic(1))
+
+proc reload(sig: cint) {.noconv.} =
+  volatileStore(addr reloadRequested, Sig_atomic(1))
 
 proc configuration(): Configuration {.lameRaises.} =
   result = Configuration()
@@ -106,6 +119,10 @@ proc configuration(): Configuration {.lameRaises.} =
       if result.mode.len != 0 or value.len == 0:
         failWire("Specify one DRM mode name.")
       result.mode = value
+    of "--output-control":
+      if result.outputControl.len != 0 or value.len == 0 or '\0' in value:
+        failWire("Specify one output control file.")
+      result.outputControl = value
     of "--input":
       for existing in result.devices:
         if existing == value:
@@ -215,7 +232,49 @@ proc dispatchInput(
           )
         )
 
-proc serve(session: ptr Session, socketPath: string) {.lameRaises.} =
+proc reloadOutput(session: ptr Session, path: string) {.lameRaises.} =
+  # Signal handlers only set a flag. Keep the read bounded in the display loop.
+  var controlPath = path
+  let fd = posixcompat.open(controlPath.toCString, O_RDONLY or O_NONBLOCK or O_CLOEXEC)
+  if fd < 0:
+    stderr.writeLine("Could not open KMS output control file " & path)
+    return
+  defer:
+    discard posixcompat.close(fd)
+  var info = default(Stat)
+  if fstat(fd, info) < 0 or not S_ISREG(info.st_mode):
+    stderr.writeLine("KMS output control requires a regular file at " & path)
+    return
+  var bytes = default(array[65, char])
+  let count = pread(fd, addr bytes[0], bytes.len, Off(0))
+  if count <= 0 or count == bytes.len:
+    stderr.writeLine("KMS output control expects a single short command")
+    return
+  var text = newString(count)
+  for i in 0 ..< count:
+    text[i] = bytes[i]
+  var request = text.strip()
+  if request.len == 0 or '\0' in request or '\n' in request:
+    stderr.writeLine("KMS output control expects a mode name, off, or on")
+    return
+  if session.requestOutput(request.toCString) < 0:
+    stderr.writeLine("Could not queue KMS output request: " & osErrorMsg(osLastError()))
+
+func clampCoordinate(value: WireFixed, dimension: uint32): WireFixed =
+  WireFixed(clamp(int32(value), 0'i32, int32(dimension) * 256 - 1))
+
+proc applyOutputMode(
+    display: DisplayServer, width, height, refreshMilliHz: uint32
+) {.lameRaises.} =
+  let w = int(width)
+  let h = int(height)
+  let refresh = int(refreshMilliHz)
+  if w <= 0 or h <= 0 or refresh < 0:
+    failWire("Invalid KMS output mode.")
+  display.setOutputMode(w, h, refresh)
+
+proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
+  let socketPath = config.socket
   var outputWidth = 0'u32
   var outputHeight = 0'u32
   let started = session.startSession(outputWidth, outputHeight, addr stopping)
@@ -237,12 +296,18 @@ proc serve(session: ptr Session, socketPath: string) {.lameRaises.} =
   defer:
     display.close()
 
+  var refreshMilliHz = 0'u32
+  session.outputMode(outputWidth, outputHeight, refreshMilliHz)
+  display.applyOutputMode(outputWidth, outputHeight, refreshMilliHz)
   echo "WAYLAND_DISPLAY=", socketPath
   stdout.flushFile()
   let start = getMonoTime()
   var input = InputState()
   var sessionGeneration = session.generation()
   while volatileLoad(addr stopping) == Sig_atomic(0):
+    if volatileLoad(addr reloadRequested) != Sig_atomic(0):
+      volatileStore(addr reloadRequested, Sig_atomic(0))
+      session.reloadOutput(config.outputControl)
     let presented = session.stepSession()
     presented.check(session)
     let nextGeneration = session.generation()
@@ -250,6 +315,24 @@ proc serve(session: ptr Session, socketPath: string) {.lameRaises.} =
       sessionGeneration = nextGeneration
       display.sendInput(InputEvent(kind: seatCapabilities))
       input = InputState()
+    var width = 0'u32
+    var height = 0'u32
+    var refresh = 0'u32
+    session.outputMode(width, height, refresh)
+    if width != outputWidth or height != outputHeight or refresh != refreshMilliHz:
+      display.applyOutputMode(width, height, refresh)
+      outputWidth = width
+      outputHeight = height
+      refreshMilliHz = refresh
+      if (input.capabilities and SeatPointer) != 0:
+        input.x = clampCoordinate(input.x, width)
+        input.y = clampCoordinate(input.y, height)
+        let time = (getMonoTime() - start).inMilliseconds and int64(high(uint32))
+        display.sendInput(
+          InputEvent(
+            kind: pointerMotion, x: input.x, y: input.y, motionTime: uint32(time)
+          )
+        )
     session.dispatchInput(display, input)
     if presented > 0:
       let time = (getMonoTime() - start).inMilliseconds and int64(high(uint32))
@@ -277,6 +360,8 @@ proc run() {.lameRaises.} =
     checkDevice(path)
   discard signal(SIGINT, stop)
   discard signal(SIGTERM, stop)
+  if config.outputControl.len != 0:
+    discard signal(SIGHUP, reload)
   let session = createSession(
     config.card.toCString, config.connector.toCString, config.mode.toCString
   )
@@ -290,7 +375,7 @@ proc run() {.lameRaises.} =
     var nativePath = path
     session.addInput(nativePath.toCString).check(session)
 
-  session.serve(config.socket)
+  session.serve(config)
   let closed = session.closeSession()
   sessionOpen = false
   if closed < 0:

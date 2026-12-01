@@ -57,6 +57,8 @@ type
       pool: ShmPool
     of buffer:
       storage: ShmBuffer
+    of inputPointer, inputKeyboard:
+      listening: bool
     of region:
       inputBounds: InputRegion
       inputBoundsShared: bool
@@ -101,7 +103,7 @@ type
     mappedSurfaces, popupStack: seq[Resource]
     scene: Scene
     seat: Seat
-    seats, pointers, keyboards: seq[uint32]
+    outputs, seats, pointers, keyboards: seq[Resource]
 
 when defined(nimony):
   type ProtocolError = ref object of LameError
@@ -193,6 +195,19 @@ func advertises(c: Client, kind: Kind): bool =
   else:
     true
 
+func globalVersion(kind: Kind): uint32 =
+  case kind
+  of output: 2'u32
+  of inputSeat: 5'u32
+  else: 1'u32
+
+proc sendOutputMode(c: Client, bound: Resource) {.lameRaises.} =
+  c.send encodeWlOutputMode(
+    bound.id, 3, c.scene.width, c.scene.height, c.scene.refreshMilliHz
+  )
+  if bound.version >= 2:
+    c.send encodeWlOutputDone(bound.id)
+
 proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRaises.} =
   let request = decodeWlRegistryBind(packet.bytes, packet.fds)
   if request.name == 0 or request.name > uint32(globals.len):
@@ -200,20 +215,29 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
   let kind = globals[int(request.name) - 1]
   if not c.advertises(kind):
     fail(resource.id, 0, "unknown registry global " & $request.name)
-  if request.id.interfaceName != $kind or request.id.version != 1:
+  if request.id.interfaceName != $kind or request.id.version == 0 or
+      request.id.version > globalVersion(kind):
     fail(resource.id, 0, "invalid interface or version for " & $kind)
   let id = request.id.id
-  discard c.register(id, kind, request.id.version)
+  let bound = c.register(id, kind, request.id.version)
   case kind
   of output:
+    c.outputs.add(bound)
     c.send encodeWlOutputGeometry(id, 0, 0, 0, 0, 0, "Lame", "Virtual output", 0)
-    c.send encodeWlOutputMode(id, 3, c.scene.width, c.scene.height, 60_000)
+    if bound.version >= 2:
+      c.send encodeWlOutputScale(id, 1)
+    c.sendOutputMode(bound)
+    for i in 0 ..< c.mappedSurfaces.len:
+      let core = c.mappedSurfaces[i]
+      c.send encodeWlSurfaceEnter(core.id, id)
   of shmGlobal:
     c.send encodeWlShmFormat(id, ShmArgb8888)
     c.send encodeWlShmFormat(id, ShmXrgb8888)
   of inputSeat:
-    c.seats.add(id)
+    c.seats.add(bound)
     c.send encodeWlSeatCapabilities(id, c.seat.capabilities)
+    if bound.version >= 2:
+      c.send encodeWlSeatName(id, "seat0")
   else:
     discard
 
@@ -281,6 +305,7 @@ proc commitAttachment(
     if onCommit != nil:
       commit.frame = some(frame)
     if resource.mapping.isMapped:
+      let newlyMapped = resource.layer == nil
       resource.content = Rect(
         x: resource.content.x + int64(resource.x),
         y: resource.content.y + int64(resource.y),
@@ -293,6 +318,9 @@ proc commitAttachment(
         fail(1, 2, "display surface memory limit reached")
       resource.layer.identity = resource.identity
       c.applyGeometry(resource)
+      if newlyMapped:
+        for i in 0 ..< c.outputs.len:
+          c.send encodeWlSurfaceEnter(resource.id, c.outputs[i].id)
     if live:
       c.send encodeWlBufferRelease(attached.id)
   resource.hasBuffer = attached != nil
@@ -301,8 +329,10 @@ proc commitAttachment(
   if onCommit != nil:
     onCommit(commit)
 
-proc unmap(c: Client, resource: Resource) =
+proc unmap(c: Client, resource: Resource) {.lameRaises.} =
   if resource.mapping.isMapped:
+    for i in 0 ..< c.outputs.len:
+      c.send encodeWlSurfaceLeave(resource.id, c.outputs[i].id)
     for i in 0 ..< c.mappedSurfaces.len:
       if c.mappedSurfaces[i] == resource:
         c.mappedSurfaces.delete(i)
@@ -763,6 +793,14 @@ proc dropClient(c: Client) =
   c.closing = true
   c.clearMapped()
 
+proc outputModeChanged*(c: Client) =
+  if not c.closing:
+    try:
+      for i in 0 ..< c.outputs.len:
+        c.sendOutputMode(c.outputs[i])
+    except LameError:
+      c.dropClient()
+
 proc updateActivation*(c: Client, layer: Layer, active: bool) =
   let role = c.toplevelAt(layer)
   if role != nil and role.window.activated != active:
@@ -789,17 +827,7 @@ proc updateWindowGrab*(c: Client, grab: WindowGrab, x, y: WireFixed, done: bool)
   let dx = (int64(int32(x)) shr 8) - grab.pointerX
   let dy = (int64(int32(y)) shr 8) - grab.pointerY
   if grab.edges == 0:
-    let visibleX = min(32'i64, min(layer.bounds.width, int64(c.scene.width)))
-    let visibleY = min(24'i64, min(layer.bounds.height, int64(c.scene.height)))
-    c.scene.moveWindow(
-      layer,
-      clamp(
-        grab.bounds.x + dx,
-        visibleX - layer.bounds.width,
-        int64(c.scene.width) - visibleX,
-      ),
-      clamp(grab.bounds.y + dy, 0'i64, int64(c.scene.height) - visibleY),
-    )
+    c.scene.positionWindow(layer, grab.bounds.x + dx, grab.bounds.y + dy)
     return
   var width = grab.bounds.width
   var height = grab.bounds.height
@@ -833,8 +861,9 @@ proc updateWindowGrab*(c: Client, grab: WindowGrab, x, y: WireFixed, done: bool)
     c.dropClient()
 
 proc sendDevice(
-    c: Client, id: uint32, event: InputEvent, target: Layer, serial: uint32
+    c: Client, device: Resource, event: InputEvent, target: Layer, serial: uint32
 ) {.lameRaises.} =
+  let id = device.id
   case event.kind
   of seatCapabilities:
     c.send encodeWlSeatCapabilities(id, event.capabilities)
@@ -871,6 +900,8 @@ proc sendDevice(
     c.send encodeWlKeyboardModifiers(
       id, serial, event.depressed, event.latched, event.locked, event.group
     )
+  if device.kind == inputPointer and device.version >= 5:
+    c.send encodeWlPointerFrame(id)
 
 proc deliverInput*(c: Client, event: InputEvent, target: Layer, serial: uint32) =
   if c.closing:
@@ -878,16 +909,30 @@ proc deliverInput*(c: Client, event: InputEvent, target: Layer, serial: uint32) 
   try:
     case event.kind
     of seatCapabilities:
+      if (event.capabilities and SeatPointer) == 0:
+        for i in 0 ..< c.pointers.len:
+          c.pointers[i].listening = false
+      if (event.capabilities and SeatKeyboard) == 0:
+        for i in 0 ..< c.keyboards.len:
+          c.keyboards[i].listening = false
       for i in 0 ..< c.seats.len:
         c.sendDevice(c.seats[i], event, target, serial)
     of pointerEnter, pointerLeave, pointerMotion, pointerButton, pointerAxis:
       for i in 0 ..< c.pointers.len:
-        c.sendDevice(c.pointers[i], event, target, serial)
+        if c.pointers[i].listening:
+          c.sendDevice(c.pointers[i], event, target, serial)
     else:
       for i in 0 ..< c.keyboards.len:
-        c.sendDevice(c.keyboards[i], event, target, serial)
+        if c.keyboards[i].listening:
+          c.sendDevice(c.keyboards[i], event, target, serial)
   except LameError:
     c.dropClient()
+
+proc removeDevice(devices: var seq[Resource], id: uint32) =
+  for i in 0 ..< devices.len:
+    if devices[i].id == id:
+      devices.delete(i)
+      break
 
 proc handleSeat(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
@@ -897,12 +942,13 @@ proc handleSeat(
     let id = packet.decode(decodeWlSeatGetPointer).id
     if (c.seat.supported and SeatPointer) == 0:
       fail(resource.id, 0, "seat has no pointer capability")
-    discard c.register(id, inputPointer)
-    c.pointers.add(id)
+    let device = c.register(id, inputPointer, resource.version)
+    device.listening = (c.seat.capabilities and SeatPointer) != 0
+    c.pointers.add(device)
     let focus = c.seat.pointerFocus
     if c.owns(focus) and focus.mapped:
       c.sendDevice(
-        id,
+        device,
         InputEvent(kind: pointerEnter, x: c.seat.pointerX, y: c.seat.pointerY),
         focus,
         c.seat.pointerSerial,
@@ -911,18 +957,25 @@ proc handleSeat(
     let id = packet.decode(decodeWlSeatGetKeyboard).id
     if (c.seat.supported and SeatKeyboard) == 0:
       fail(resource.id, 0, "seat has no keyboard capability")
-    discard c.register(id, inputKeyboard)
-    c.keyboards.add(id)
+    let device = c.register(id, inputKeyboard, resource.version)
+    device.listening = (c.seat.capabilities and SeatKeyboard) != 0
+    c.keyboards.add(device)
     let keymap = c.seat.keymap()
     if keymap.fd >= 0:
-      c.sendDevice(id, keymap, nil, 0)
+      c.sendDevice(device, keymap, nil, 0)
+    if device.version >= 4:
+      c.send encodeWlKeyboardRepeatInfo(id, 25, 600)
     let focus = c.seat.keyboardFocus
     if c.owns(focus) and focus.mapped:
       let serial = c.seat.keyboardSerial
       c.sendDevice(
-        id, InputEvent(kind: keyboardEnter, keys: c.seat.keys), focus, serial
+        device, InputEvent(kind: keyboardEnter, keys: c.seat.keys), focus, serial
       )
-      c.sendDevice(id, c.seat.modifiers, focus, serial)
+      c.sendDevice(device, c.seat.modifiers, focus, serial)
+  of "release":
+    discard packet.decode(decodeWlSeatRelease)
+    c.seats.removeDevice(resource.id)
+    c.retire(resource.id)
   else:
     discard packet.decode(decodeWlSeatGetTouch)
     fail(resource.id, 0, "seat has no touch capability")
@@ -1017,7 +1070,10 @@ proc dispatch(
       discard c.register(id, registry)
       for index in 0 ..< globals.len:
         if c.advertises(globals[index]):
-          c.send encodeWlRegistryGlobal(id, uint32(index + 1), $globals[index], 1)
+          let kind = globals[index]
+          c.send encodeWlRegistryGlobal(
+            id, uint32(index + 1), $kind, globalVersion(kind)
+          )
   of registry:
     c.bindGlobal(packet, resource)
   of compositor:
@@ -1084,13 +1140,23 @@ proc dispatch(
   of inputSeat:
     c.handleSeat(resource, name, packet)
   of inputPointer:
-    let req = packet.decode(decodeWlPointerSetCursor)
-    let core = c.nullable(req.surface, surface)
-    if core != nil and c.owns(c.seat.pointerFocus) and req.serial == c.seat.pointerSerial:
-      if core.role notin {noRole, cursorRole}:
-        fail(resource.id, 0, "cursor surface already has a role")
-      core.role = cursorRole
-  of callback, output, inputKeyboard:
+    if name == "release":
+      discard packet.decode(decodeWlPointerRelease)
+      c.pointers.removeDevice(resource.id)
+      c.retire(resource.id)
+    else:
+      let req = packet.decode(decodeWlPointerSetCursor)
+      let core = c.nullable(req.surface, surface)
+      if core != nil and resource.listening and c.owns(c.seat.pointerFocus) and
+          req.serial == c.seat.pointerSerial:
+        if core.role notin {noRole, cursorRole}:
+          fail(resource.id, 0, "cursor surface already has a role")
+        core.role = cursorRole
+  of inputKeyboard:
+    discard packet.decode(decodeWlKeyboardRelease)
+    c.keyboards.removeDevice(resource.id)
+    c.retire(resource.id)
+  of callback, output:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
 
 proc dispatchAvailable(c: Client, onCommit: CommitHandler) {.lameRaises.} =

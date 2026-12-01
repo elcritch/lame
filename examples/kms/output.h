@@ -6,10 +6,21 @@
 
 struct lame_output;
 
-struct lame_output *lame_output_open(int fd, const char *connector,
-                                     const char *mode, uint32_t *width,
-                                     uint32_t *height);
-int lame_output_close(struct lame_output *output, bool drain_flip);
+struct lame_output *lame_output_open(int fd, const char *connector, const char *mode,
+                                    const struct lame_output *previous, bool power, bool probe);
+int lame_output_release(struct lame_output *output, bool restore, bool drain_flip);
+void lame_output_destroy(struct lame_output *output);
+void lame_output_inherit_restore(struct lame_output *output, struct lame_output *previous);
+const char *lame_output_name(const struct lame_output *output);
+uint32_t lame_output_connector(const struct lame_output *output);
+void lame_output_mode(const struct lame_output *output, uint32_t *width, uint32_t *height,
+                      uint32_t *refresh_mhz);
+int lame_output_connected(const struct lame_output *output, bool probe);
+bool lame_output_pending(const struct lame_output *output);
+bool lame_output_powered(const struct lame_output *output);
+int lame_output_set_power(struct lame_output *output, bool power);
+int lame_output_resume(struct lame_output *output);
+int lame_output_change_mode(struct lame_output *output, const char *mode);
 int lame_output_dispatch(struct lame_output *output);
 int lame_output_can_present(const struct lame_output *output);
 int lame_output_present(struct lame_output *output, const uint32_t *pixels,

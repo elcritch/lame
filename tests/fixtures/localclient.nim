@@ -74,7 +74,14 @@ proc discover*(
     var pos = HeaderSize
     let name = readUint(bytes, pos)
     let iface = readString(bytes, pos)
-    assert readUint(bytes, pos) == 1
+    let version = readUint(bytes, pos)
+    case iface
+    of "wl_output":
+      assert version == 2
+    of "wl_seat":
+      assert version == 5
+    else:
+      assert version == 1
     result[iface] = name
   discard peer.event(3, 0) # callback.done
   let deleted = peer.event(1, 1)

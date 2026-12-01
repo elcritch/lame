@@ -55,12 +55,16 @@ proc mapWindow(
     width, capabilities: uint32,
     height = 1'u32,
     color = 0'u32,
+    outputId = 0'u32,
+    seatVersion = 1'u32,
 ) {.lameRaises.} =
   let globals = peer.discover(display)
   peer.bindGlobal(globalId(globals, "wl_compositor"), "wl_compositor", compositor)
   peer.bindGlobal(globalId(globals, "wl_shm"), "wl_shm", shmId)
   peer.bindGlobal(globalId(globals, "xdg_wm_base"), "xdg_wm_base", wmBase)
-  peer.bindGlobal(globalId(globals, "wl_seat"), "wl_seat", seatId)
+  peer.bindGlobal(
+    globalId(globals, "wl_seat"), "wl_seat", seatId, version = seatVersion
+  )
   peer.request(compositor, 0, [core])
   peer.request(wmBase, 2, [shell, core])
   peer.request(shell, 1, [toplevel])
@@ -71,6 +75,10 @@ proc mapWindow(
   let caps = peer.event(seatId, 0)
   var pos = HeaderSize
   check caps.readUint(pos) == capabilities
+  if seatVersion >= 2:
+    let name = peer.event(seatId, 1)
+    pos = HeaderSize
+    check name.readString(pos) == "seat0"
   discard peer.event(toplevel, 0)
   let config = peer.event(shell, 0)
   pos = HeaderSize
@@ -92,6 +100,9 @@ proc mapWindow(
   peer.request(seatId, 0, [pointerId])
   peer.exchange(display)
   discard peer.event(buffer, 0)
+  if outputId != 0:
+    peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", outputId, version = 2)
+    peer.exchange(display)
 
 proc receive(peer: Transport, display: DisplayServer) {.lameRaises.} =
   display.step(0)
@@ -449,3 +460,116 @@ suite "nested window management":
       var pos = HeaderSize
       check err.readUint(pos) == toplevel
       check err.readUint(pos) == 2
+
+proc expectOutputMode(
+    peer: Transport, outputId, width, height, refreshMilliHz: uint32
+) {.lameRaises.} =
+  let mode = peer.event(outputId, 1)
+  var pos = HeaderSize
+  check mode.readUint(pos) == 3
+  check mode.readUint(pos) == width
+  check mode.readUint(pos) == height
+  check mode.readUint(pos) == refreshMilliHz
+  discard peer.event(outputId, 2)
+
+suite "live output mode":
+  test "update a bound output in place and keep mapped buffers and frame callbacks":
+    withSeatOutput(display, path, 240, 180, true):
+      const red = 0xffff0000'u32
+      const blue = 0xff0000ff'u32
+      const outputId = keyboardId
+      const frameId = 15'u32
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 120, SeatPointer, 100, red)
+      upper.mapWindow(display, 120, SeatPointer, 100, blue, outputId)
+
+      discard upper.event(outputId, 0)
+      let scale = upper.event(outputId, 3)
+      var pos = HeaderSize
+      check scale.readUint(pos) == 1
+      upper.expectOutputMode(outputId, 240, 180, 60_000)
+      let entered = upper.event(core, 0)
+      pos = HeaderSize
+      check entered.readUint(pos) == outputId
+      check display.pixel(48, 32) == blue
+
+      upper.request(core, 3, [frameId])
+      upper.request(core, 6)
+      upper.exchange(display)
+      check upper.peekHeader().isNone
+      display.setOutputMode(64, 48, 59_940)
+      upper.receive(display)
+      upper.expectOutputMode(outputId, 64, 48, 59_940)
+      let resized = display.compose()
+      check resized.width == 64 and resized.height == 48
+      check resized.pixels[23 * 64 + 31] == red
+      check resized.pixels[24 * 64 + 32] == blue
+      check display.clientCount == 2
+
+      display.setOutputMode(64, 48, 59_940)
+      upper.receive(display)
+      check upper.peekHeader().isNone
+      display.repaint(625)
+      discard upper.readAvailable()
+      let complete = upper.event(frameId, 0)
+      pos = HeaderSize
+      check complete.readUint(pos) == 625
+      discard upper.event(1, 1)
+
+      upper.request(core, 1, [0'u32, 0, 0])
+      upper.request(core, 6)
+      upper.exchange(display)
+      let left = upper.event(core, 1)
+      pos = HeaderSize
+      check left.readUint(pos) == outputId
+
+suite "seat capability recovery":
+  test "retire v5 pointer objects after capability loss and focus a replacement":
+    withSeat(display, path):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      peer.mapWindow(display, 6, SeatPointer, seatVersion = 5)
+      display.sendInput(location(pointerEnter, 1))
+      peer.receive(display)
+      peer.expectEnter(1)
+      discard peer.event(pointerId, 5)
+
+      display.sendInput(InputEvent(kind: seatCapabilities))
+      peer.receive(display)
+      discard peer.event(pointerId, 1)
+      discard peer.event(pointerId, 5)
+      let paused = peer.event(seatId, 0)
+      var pos = HeaderSize
+      check paused.readUint(pos) == 0
+
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      display.sendInput(location(pointerEnter, 2))
+      peer.receive(display)
+      let resumed = peer.event(seatId, 0)
+      pos = HeaderSize
+      check resumed.readUint(pos) == SeatPointer
+      check peer.peekHeader().isNone
+
+      peer.request(pointerId, 1)
+      peer.request(seatId, 0, [keyboardId])
+      peer.exchange(display)
+      let deleted = peer.event(1, 1)
+      pos = HeaderSize
+      check deleted.readUint(pos) == pointerId
+      discard peer.event(keyboardId, 0)
+      discard peer.event(keyboardId, 5)
+      peer.request(seatId, 3)
+      peer.exchange(display)
+      discard peer.event(1, 1)
+      display.sendInput(location(pointerMotion, 3))
+      peer.receive(display)
+      discard peer.event(keyboardId, 2)
+      discard peer.event(keyboardId, 5)

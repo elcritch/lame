@@ -60,7 +60,7 @@ suite "Wayland display over a Unix socket":
     defer:
       faulty.close()
     let globals = faulty.discover(display)
-    faulty.bindGlobal(globalId(globals, "wl_output"), "wl_output", 3, version = 2)
+    faulty.bindGlobal(globalId(globals, "wl_output"), "wl_output", 3, version = 3)
     faulty.exchange(display)
     let err = faulty.event(1, 0)
     var offset = HeaderSize

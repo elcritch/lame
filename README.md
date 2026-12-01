@@ -1,8 +1,8 @@
 # Lame
 
-Lame is a Wayland display server written in Nim. The headless server listens on a Unix socket, handles registry discovery and round trips, and advertises version 1 of `wl_compositor`, `wl_shm`, and a virtual `wl_output`. A client can attach an ARGB8888 or XRGB8888 shared-memory buffer, destroy the pool, and commit the surface. Lame copies the pixels and releases the buffer.
+LAME is a Wayland compositor written in Nim with nested Wayland and standalone DRM/KMS examples built with Nimony. It handles shared-memory windows, xdg-shell toplevels, pointer and keyboard focus, and live output changes. The headless example advertises `wl_compositor` v1, `wl_shm` v1, and `wl_output` v2.
 
-Embedders can observe attachments through `newDisplayServer(socketPath, onCommit = ...)` and drive the display with `step(timeoutMs)`. Each callback receives the client ID, surface ID, attach offset, and a packed CPU frame, or `none` on detach. This works for inspecting roleless surfaces. Input dispatch is planned. [Implementation plan](PLAN.md)
+Embedders can observe attachments through `newDisplayServer(socketPath, onCommit = ...)` and drive the display with `step(timeoutMs)`. Each callback receives the client ID, surface ID, attach offset, and a packed CPU frame, or `none` on detach. Set `enableInput = true` to expose a virtual `wl_seat` v5 fed by the backend. [Implementation plan](PLAN.md)
 
 ## Run the window demo on macOS
 
@@ -107,10 +107,44 @@ LIBSEAT_BACKEND=seatd build/lame-standalone --drm /dev/dri/card0 \
 
 The backend logs the selected mode and CRTC, page flips, and the restoration result. When the seat is deactivated, LAME keeps client connections open and reopens the display and input devices on return.
 
+LAME keeps windows and client connections when the connector disconnects. Frame callbacks
+and input pause while the output is unavailable. On reconnect LAME restores its last mode
+when the monitor still advertises it, then resumes presenting.
+
+To control the output while LAME is running, start it with a control file and signal
+the process after changing the file. The file accepts a mode name, `off`, or `on`.
+
+```sh
+control="$XDG_RUNTIME_DIR/lame-output"
+LIBSEAT_BACKEND=seatd build/lame-standalone --drm /dev/dri/card0 \
+  --connector DP-3 --mode 1920x1080@60 --output-control "$control" &
+lame_pid=$!
+# After LAME prints its Wayland socket path
+printf '%s\n' 3840x2160@60 > "$control"
+kill -HUP "$lame_pid"
+```
+
+Changing the mode updates the existing `wl_output` and keeps mapped windows. An
+unsupported mode leaves the current mode in use. `off` blanks the output and `on`
+restores it at the selected mode.
+
 In a Linux guest with a VirtIO GPU, the standalone compositor presented changing
 frames at 1280×800 and delivered evdev pointer motion and key events to a client.
-On FreeBSD, physical scanout was verified on an AMD Radeon 780M using `amdgpu`,
-including keyboard and pointer delivery and an away-and-back VT switch.
+On FreeBSD, a stock Alacritty session and `simple-shm` survived 1080p and 4K mode changes,
+DRM output off/on, a simulated DisplayPort disconnect, and a VT switch on a physical
+AMD Radeon 780M.
+
+The KMS lifecycle test uses mock DRM and seat interfaces. It covers rejected modes,
+pending page flips, power, connector loss, and VT reactivation without a physical display.
+
+```sh
+mkdir -p build
+cc -std=gnu17 -Wall -Wextra -Werror $(pkg-config --cflags libseat libdrm libinput xkbcommon) \
+  -Iexamples/kms examples/kms/output.c examples/kms/session.c \
+  tests/kms/mock_drm.c tests/kms/test_live_output.c \
+  $(pkg-config --libs libseat libdrm libinput xkbcommon) -o build/test-kms-output
+build/test-kms-output
+```
 
 ## Try experimental xdg-shell
 
