@@ -843,6 +843,29 @@ const interfaces* = [
     ],
     events: @[
     ]),
+  InterfaceInfo(name: "zxdg_decoration_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_toplevel_decoration", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zxdg_toplevel_decoration_v1"),
+        ArgumentInfo(name: "toplevel", kind: akObject, interfaceName: "xdg_toplevel"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zxdg_toplevel_decoration_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_mode", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "mode", kind: akUint, enumName: "mode"),
+      ]),
+      MessageInfo(name: "unset_mode", opcode: 2, since: 1),
+    ],
+    events: @[
+      MessageInfo(name: "configure", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "mode", kind: akUint, enumName: "mode"),
+      ]),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -881,6 +904,8 @@ func interfaceIndex(name: string): int =
   of "xdg_activation_v1": 31
   of "xdg_activation_token_v1": 32
   of "wp_single_pixel_buffer_manager_v1": 33
+  of "zxdg_decoration_manager_v1": 34
+  of "zxdg_toplevel_decoration_v1": 35
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -2867,3 +2892,52 @@ proc decodeWpSinglePixelBufferManagerV1CreateU32RgbaBuffer*(bytes: openArray[byt
   result.b = readUint(bytes, pos)
   result.a = readUint(bytes, pos)
   finishRequest(bytes, pos)
+
+type ZxdgDecorationManagerV1DestroyRequest* = object
+
+proc decodeZxdgDecorationManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgDecorationManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZxdgDecorationManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZxdgDecorationManagerV1GetToplevelDecorationRequest* = object
+  id*: uint32
+  toplevel*: uint32
+
+proc decodeZxdgDecorationManagerV1GetToplevelDecoration*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgDecorationManagerV1GetToplevelDecorationRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZxdgDecorationManagerV1GetToplevelDecorationRequest()
+  result.id = readObjectId(bytes, pos)
+  result.toplevel = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZxdgToplevelDecorationV1DestroyRequest* = object
+
+proc decodeZxdgToplevelDecorationV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgToplevelDecorationV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZxdgToplevelDecorationV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZxdgToplevelDecorationV1SetModeRequest* = object
+  mode*: uint32
+
+proc decodeZxdgToplevelDecorationV1SetMode*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgToplevelDecorationV1SetModeRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZxdgToplevelDecorationV1SetModeRequest()
+  result.mode = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZxdgToplevelDecorationV1UnsetModeRequest* = object
+
+proc decodeZxdgToplevelDecorationV1UnsetMode*(bytes: openArray[byte], fds: openArray[cint] = []): ZxdgToplevelDecorationV1UnsetModeRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = ZxdgToplevelDecorationV1UnsetModeRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZxdgToplevelDecorationV1Configure*(
+  objectId: uint32,
+  mode: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(mode)
+  result.finishMessage()
