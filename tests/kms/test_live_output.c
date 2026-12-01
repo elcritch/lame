@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 static void check_mode(struct lame_session *session, uint32_t width, uint32_t height) {
@@ -30,6 +31,7 @@ int main(void) {
   assert(lame_session_start(session, &width, &height, &stopping) == 0);
   assert(width == 640 && height == 480);
   check_mode(session, 640, 480);
+  assert(lame_session_presentation_clock(session) == CLOCK_MONOTONIC);
 
   assert(lame_session_request_output(session, "1280x720@75") == 0);
   assert(lame_session_step(session) >= 0);
@@ -47,6 +49,9 @@ int main(void) {
   assert(pixels);
   assert(setenv("LAME_MOCK_DELAY_FLIP", "1", 1) == 0);
   assert(lame_session_present(session, pixels, -1, -1) == 0);
+  struct lame_presentation_sample sample;
+  assert(lame_session_presentation_pending(session));
+  assert(!lame_session_take_presentation(session, &sample));
   assert(lame_session_request_output(session, "off") == 0);
   assert(lame_session_request_output(session, "1280x720@60") == 0);
   assert(lame_session_request_output(session, "") < 0);
@@ -54,6 +59,14 @@ int main(void) {
   check_mode(session, 640, 480);
   wait_for_presentation(session, true);
   check_mode(session, 1280, 720);
+  assert(!lame_session_presentation_pending(session));
+  assert(lame_session_take_presentation(session, &sample));
+  assert(!lame_session_take_presentation(session, &sample));
+  struct timespec now;
+  assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+  assert(sample.seconds <= (uint64_t)now.tv_sec && sample.seconds + 2 >= (uint64_t)now.tv_sec);
+  assert(sample.nanoseconds < 1000000000 && sample.refresh == 16666666);
+  assert(sample.sequence == 1 && sample.flags == 5);
   assert(unsetenv("LAME_MOCK_DELAY_FLIP") == 0);
 
   unsigned generation = lame_session_generation(session);

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
@@ -36,7 +37,11 @@ struct lame_output {
   struct scanout buffers[2];
   struct lame_renderer *renderer;
   unsigned front;
-  uint64_t flips;
+  uint64_t flips, sequence;
+  int timestamp_clock;
+  int64_t submitted_ns, submitted_offset;
+  struct lame_presentation_sample sample;
+  bool sample_ready;
   bool modeset, powered, pending, presented;
 };
 
@@ -331,6 +336,10 @@ static struct lame_output *open_output(int fd, const char *connector_name, const
     return NULL;
   output->fd = fd;
   output->renderer = renderer;
+  uint64_t monotonic = 0;
+  output->timestamp_clock = -1;
+  if (drmGetCap(fd, DRM_CAP_TIMESTAMP_MONOTONIC, &monotonic) == 0 && monotonic <= 1)
+    output->timestamp_clock = monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME;
 
   drmModeRes *resources = drmModeGetResources(fd);
   if (!resources)
@@ -582,18 +591,105 @@ int lame_output_change_mode(struct lame_output *output, const char *request) {
   return 0;
 }
 
+#define NSEC_PER_SEC INT64_C(1000000000)
+
+static int64_t clock_ns(clockid_t clock) {
+  struct timespec time;
+  if (clock_gettime(clock, &time) < 0 || time.tv_sec < 0 ||
+      (uint64_t)time.tv_sec > (uint64_t)(INT64_MAX - time.tv_nsec) / NSEC_PER_SEC)
+    return -1;
+  return (int64_t)time.tv_sec * NSEC_PER_SEC + time.tv_nsec;
+}
+
+static int64_t read_presentation_clock(int clock, int64_t *offset) {
+  *offset = 0;
+  if (clock < 0)
+    return -1;
+  int64_t before = clock_ns(CLOCK_MONOTONIC);
+  if (before < 0 || clock == CLOCK_MONOTONIC)
+    return before;
+  int64_t realtime = clock_ns(CLOCK_REALTIME);
+  int64_t after = clock_ns(CLOCK_MONOTONIC);
+  // Reject a bracket wide enough that scheduling delays dominate the estimate.
+  if (realtime < 0 || after < before || after - before > 1000000)
+    return -1;
+  *offset = realtime - (before + (after - before) / 2);
+  return after;
+}
+
+static bool sample_flip(struct lame_output *output, unsigned sec, unsigned usec) {
+  if (output->submitted_ns < 0 || usec >= 1000000)
+    return false;
+  int64_t offset;
+  int64_t now = read_presentation_clock(output->timestamp_clock, &offset);
+  if (now < 0 || (offset > 0 && now > INT64_MAX - offset))
+    return false;
+
+  // A realtime clock step during the flip makes the conversion ambiguous.
+  int64_t previous_offset = output->submitted_offset;
+  uint64_t drift = offset >= previous_offset ?
+    (uint64_t)offset - (uint64_t)previous_offset : (uint64_t)previous_offset - (uint64_t)offset;
+  if (drift > 5000000)
+    return false;
+
+  // The legacy event transports only the low 32 seconds bits.
+  int64_t reference_sec = (now + offset) / NSEC_PER_SEC;
+  int64_t delta = (int64_t)sec - (uint32_t)reference_sec;
+  if (delta > INT32_MAX)
+    delta -= INT64_C(1) << 32;
+  else if (delta < INT32_MIN)
+    delta += INT64_C(1) << 32;
+  int64_t event_sec = reference_sec + delta;
+  int64_t fraction = (int64_t)usec * 1000;
+  if (event_sec < 0 || event_sec > (INT64_MAX - fraction) / NSEC_PER_SEC)
+    return false;
+  int64_t event_ns = event_sec * NSEC_PER_SEC + fraction;
+  if (event_ns < offset || (offset < 0 && event_ns > INT64_MAX + offset))
+    return false;
+  event_ns -= offset;
+  // A kernel vblank estimate can be slightly earlier than the submission.
+  if (event_ns > now || event_ns < output->submitted_ns - 100000000)
+    return false;
+
+  uint32_t refresh_mhz = mode_refresh_mhz(&output->mode);
+  uint64_t period = refresh_mhz ? UINT64_C(1000000000000) / refresh_mhz : 0;
+  output->sample = (struct lame_presentation_sample) {
+    .seconds = (uint64_t)(event_ns / NSEC_PER_SEC),
+    .sequence = output->sequence,
+    .nanoseconds = (uint32_t)(event_ns % NSEC_PER_SEC),
+    .refresh = period <= UINT32_MAX ? (uint32_t)period : 0,
+    .flags = 0x1 | 0x4, // Synchronized DRM flip with a completion event.
+  };
+  return true;
+}
+
 static void page_flip(int fd, unsigned frame, unsigned sec, unsigned usec, void *data) {
   (void)fd;
-  (void)frame;
-  (void)sec;
-  (void)usec;
   struct lame_output *output = data;
   output->front ^= 1;
   output->pending = false;
   output->presented = true;
-  if (++output->flips == 1)
+  if (output->flips == 0) {
+    output->sequence = frame;
     fprintf(stderr, "KMS first page flip on %s crtc=%u sequence=%u\n",
             output->name, output->crtc, frame);
+  } else {
+    output->sequence += frame - (uint32_t)output->sequence;
+  }
+  output->flips++;
+  output->sample_ready = sample_flip(output, sec, usec);
+}
+
+int lame_output_presentation_clock(const struct lame_output *output) {
+  return output && output->timestamp_clock >= 0 ? CLOCK_MONOTONIC : -1;
+}
+
+bool lame_output_take_presentation(struct lame_output *output, struct lame_presentation_sample *sample) {
+  if (!output || !output->sample_ready)
+    return false;
+  *sample = output->sample;
+  output->sample_ready = false;
+  return true;
 }
 
 int lame_output_dispatch(struct lame_output *output) {
@@ -636,6 +732,8 @@ static void paint_cursor(const struct lame_output *output, struct scanout *buffe
 }
 
 static int flip(struct lame_output *output, const struct scanout *buffer) {
+  output->submitted_ns =
+    read_presentation_clock(output->timestamp_clock, &output->submitted_offset);
   if (drmModePageFlip(output->fd, output->crtc, buffer->fb, DRM_MODE_PAGE_FLIP_EVENT, output) < 0)
     return -1;
   output->pending = true;

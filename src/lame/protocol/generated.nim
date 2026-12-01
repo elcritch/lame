@@ -1017,6 +1017,37 @@ const interfaces* = [
       MessageInfo(name: "active", opcode: 0, since: 1),
       MessageInfo(name: "inactive", opcode: 1, since: 1),
     ]),
+  InterfaceInfo(name: "wp_presentation", version: 2,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "feedback", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+        ArgumentInfo(name: "callback", kind: akNewId, interfaceName: "wp_presentation_feedback"),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "clock_id", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "clk_id", kind: akUint),
+      ]),
+    ]),
+  InterfaceInfo(name: "wp_presentation_feedback", version: 2,
+    requests: @[
+    ],
+    events: @[
+      MessageInfo(name: "sync_output", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "output", kind: akObject, interfaceName: "wl_output"),
+      ]),
+      MessageInfo(name: "presented", opcode: 1, since: 1, isDestructor: true, args: @[
+        ArgumentInfo(name: "tv_sec_hi", kind: akUint),
+        ArgumentInfo(name: "tv_sec_lo", kind: akUint),
+        ArgumentInfo(name: "tv_nsec", kind: akUint),
+        ArgumentInfo(name: "refresh", kind: akUint),
+        ArgumentInfo(name: "seq_hi", kind: akUint),
+        ArgumentInfo(name: "seq_lo", kind: akUint),
+        ArgumentInfo(name: "flags", kind: akUint, enumName: "kind"),
+      ]),
+      MessageInfo(name: "discarded", opcode: 2, since: 1, isDestructor: true),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1069,6 +1100,8 @@ func interfaceIndex(name: string): int =
   of "wp_fractional_scale_v1": 45
   of "zwp_keyboard_shortcuts_inhibit_manager_v1": 46
   of "zwp_keyboard_shortcuts_inhibitor_v1": 47
+  of "wp_presentation": 48
+  of "wp_presentation_feedback": 49
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -3412,4 +3445,64 @@ proc encodeZwpKeyboardShortcutsInhibitorV1Inactive*(
   objectId: uint32
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+type WpPresentationDestroyRequest* = object
+
+proc decodeWpPresentationDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): WpPresentationDestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = WpPresentationDestroyRequest()
+  finishRequest(bytes, pos)
+
+type WpPresentationFeedbackRequest* = object
+  surface*: uint32
+  callback*: uint32
+
+proc decodeWpPresentationFeedback*(bytes: openArray[byte], fds: openArray[cint] = []): WpPresentationFeedbackRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = WpPresentationFeedbackRequest()
+  result.surface = readObjectId(bytes, pos)
+  result.callback = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+proc encodeWpPresentationClockId*(
+  objectId: uint32,
+  clkId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(clkId)
+  result.finishMessage()
+
+proc encodeWpPresentationFeedbackSyncOutput*(
+  objectId: uint32,
+  output: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addObjectId(output)
+  result.finishMessage()
+
+proc encodeWpPresentationFeedbackPresented*(
+  objectId: uint32,
+  tvSecHi: uint32,
+  tvSecLo: uint32,
+  tvNsec: uint32,
+  refresh: uint32,
+  seqHi: uint32,
+  seqLo: uint32,
+  flags: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(tvSecHi)
+  result.addUint(tvSecLo)
+  result.addUint(tvNsec)
+  result.addUint(refresh)
+  result.addUint(seqHi)
+  result.addUint(seqLo)
+  result.addUint(flags)
+  result.finishMessage()
+
+proc encodeWpPresentationFeedbackDiscarded*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
   result.finishMessage()

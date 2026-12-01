@@ -10,7 +10,9 @@ when not (defined(nimony) and (defined(linux) or defined(bsd))):
 {.compile("kms/session.c", "-Wall -Wextra").}
 {.passC: "-Iexamples".}
 
-import std/[cmdline, envvars, monotimes, oserrors, strutils, syncio, times, volatile]
+import
+  std/
+    [cmdline, envvars, monotimes, options, oserrors, strutils, syncio, times, volatile]
 from std/posix/posix import O_RDONLY
 import lame/[server, shm, wire]
 import lame/private/[oscompat, posixcompat]
@@ -25,6 +27,12 @@ type
     time, capabilities, code, state: uint32
     x, y: int32
     depressed, latched, locked, group: uint32
+
+  NativePresentation {.
+    importc: "struct lame_presentation_sample", header: "kms/session.h"
+  .} = object
+    seconds, sequence: uint64
+    nanoseconds, refresh, flags: uint32
 
   Configuration = object
     card, connector, mode, socket, outputControl: string
@@ -70,6 +78,18 @@ proc keymap(
 ): cint {.importc: "lame_session_keymap".}
 
 proc canPresent(session: ptr Session): cint {.importc: "lame_session_can_present".}
+proc presentationClock(
+  session: ptr Session
+): cint {.importc: "lame_session_presentation_clock".}
+
+proc presentationPending(
+  session: ptr Session
+): cint {.importc: "lame_session_presentation_pending".}
+
+proc takePresentation(
+  session: ptr Session, sample: var NativePresentation
+): cint {.importc: "lame_session_take_presentation".}
+
 proc getRenderer(
   session: ptr Session
 ): nil ptr NativeRenderer {.importc: "lame_session_renderer".}
@@ -312,6 +332,10 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   defer:
     display.close()
 
+  let clock = session.presentationClock()
+  if clock >= 0:
+    display.setPresentationClock(uint32(clock))
+
   let nativeRenderer = session.getRenderer()
   if nativeRenderer != nil:
     display.setRenderer(nativeRenderer.backend())
@@ -335,6 +359,22 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       session.reloadOutput(config.outputControl)
     let presented = session.stepSession()
     presented.check(session)
+    if clock >= 0:
+      var sample = NativePresentation()
+      if session.takePresentation(sample) != 0:
+        display.finishPresentation(
+          some(
+            PresentationSample(
+              seconds: sample.seconds,
+              sequence: sample.sequence,
+              nanoseconds: sample.nanoseconds,
+              refresh: sample.refresh,
+              flags: sample.flags,
+            )
+          )
+        )
+      elif session.presentationPending() == 0:
+        display.finishPresentation(default(Option[PresentationSample]))
     let nextGeneration = session.generation()
     if sessionGeneration != nextGeneration:
       sessionGeneration = nextGeneration
@@ -378,7 +418,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           -1.cint
       let revision = display.sceneRevision()
       let epoch = session.outputEpoch()
-      if revision != lastRevision or epoch != lastEpoch or x != lastX or y != lastY:
+      if revision != lastRevision or epoch != lastEpoch or x != lastX or y != lastY or
+          display.hasPendingPresentation():
         if nativeRenderer != nil:
           session.beginGpu().check(session)
           display.drawTextures()
@@ -387,6 +428,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           if revision != lastRevision:
             cachedFrame = display.compose()
           session.present(addr cachedFrame.pixels[0], x, y).check(session)
+        if clock >= 0 and session.presentationPending() != 0:
+          display.submitPresentation()
         lastRevision = revision
         lastEpoch = epoch
         lastX = x

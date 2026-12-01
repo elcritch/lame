@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -96,9 +97,9 @@ int libseat_close_seat(struct libseat *seat) {
 
 int drmGetCap(int fd, uint64_t cap, uint64_t *value) {
   (void)fd;
-  if (cap != DRM_CAP_DUMB_BUFFER)
+  if (cap != DRM_CAP_DUMB_BUFFER && cap != DRM_CAP_TIMESTAMP_MONOTONIC)
     abort();
-  *value = 1;
+  *value = !(cap == DRM_CAP_TIMESTAMP_MONOTONIC && getenv("LAME_MOCK_REALTIME_TIMESTAMP"));
   return 0;
 }
 
@@ -279,7 +280,12 @@ int drmHandleEvent(int fd, drmEventContextPtr ctx) {
   if (flip_data) {
     if (fd != flip_fd || !ctx->page_flip_handler)
       abort();
-    ctx->page_flip_handler(fd, ++flipped, 0, 0, flip_data);
+    struct timespec time;
+    clockid_t clock = getenv("LAME_MOCK_REALTIME_TIMESTAMP") ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+    if (clock_gettime(clock, &time) < 0)
+      abort();
+    ctx->page_flip_handler(fd, ++flipped, (unsigned)time.tv_sec,
+                           (unsigned)(time.tv_nsec / 1000), flip_data);
     flip_data = NULL;
   }
   return 0;

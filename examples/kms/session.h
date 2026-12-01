@@ -3,6 +3,7 @@
 
 #include <signal.h>
 #include <stdint.h>
+#include "presentation.h"
 
 struct lame_session;
 struct lame_renderer;
@@ -38,6 +39,9 @@ int lame_session_request_output(struct lame_session *session, const char *reques
 int lame_session_event(struct lame_session *session, struct lame_input_event *event);
 int lame_session_keymap(const struct lame_session *session, uint32_t *size);
 int lame_session_can_present(const struct lame_session *session);
+int lame_session_presentation_clock(const struct lame_session *session);
+int lame_session_presentation_pending(const struct lame_session *session);
+int lame_session_take_presentation(struct lame_session *session, struct lame_presentation_sample *sample);
 #ifdef LAME_GPU
 struct lame_renderer *lame_session_renderer(const struct lame_session *session);
 int lame_session_begin_gpu(struct lame_session *session);

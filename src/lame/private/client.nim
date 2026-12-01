@@ -6,7 +6,7 @@ when defined(nimony):
 
 import std/[monotimes, options, tables]
 import ../[input, protocol, shm, transport, wire]
-import ./[activation, dmabuf, rendering, scene, seat, xdgshell]
+import ./[activation, dmabuf, presentation, rendering, scene, seat, xdgshell]
 when not defined(nimony):
   import ./errors
 include ./errorpragmas
@@ -71,6 +71,8 @@ type
     fractionalScale = "wp_fractional_scale_v1"
     shortcutManager = "zwp_keyboard_shortcuts_inhibit_manager_v1"
     shortcutInhibitor = "zwp_keyboard_shortcuts_inhibitor_v1"
+    presentationManager = "wp_presentation"
+    presentationFeedback = "wp_presentation_feedback"
 
   SurfaceRole = enum
     noRole
@@ -90,7 +92,7 @@ type
     x, y, scale, transform: int32
     viewportState: BufferViewport
     dx, dy: int64
-    frames: seq[uint32]
+    frames, feedback: seq[uint32]
 
   Resource = ref object
     id, version: uint32
@@ -121,7 +123,7 @@ type
       role: SurfaceRole
       pendingBuffer: Resource
       x, y: int32
-      pendingFrames, committedFrames: seq[uint32]
+      pendingFrames, committedFrames, pendingFeedback: seq[uint32]
       xdgSurfaceId, roleId: uint32
       mapping: XdgMapping
       pendingGeometry, geometry: Option[Rect]
@@ -183,6 +185,7 @@ type
     transport*: Transport
     objects: Table[uint32, Resource]
     freeServerIds: seq[uint32]
+    submittedFeedback: seq[uint32]
     bufferedWork*, closing*: bool
     eof, experimentalXdgShell: bool
     mappedSurfaces, popupStack: seq[Resource]
@@ -211,7 +214,7 @@ const
     compositor, shmGlobal, output, xdgWmBase, inputSeat, dataManager, subcompositor,
     dmaBufGlobal, activationGlobal, singlePixelManager, xdgDecorationManager,
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
-    shortcutManager,
+    shortcutManager, presentationManager,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -401,6 +404,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.seat != nil
   of dmaBufGlobal:
     c.scene.renderer.dmaBuf.formats.len > 0
+  of presentationManager:
+    c.scene.presentationEnabled
   else:
     true
 
@@ -418,6 +423,8 @@ func globalVersion(c: Client, kind: Kind): uint32 =
     3'u32
   of dmaBufGlobal:
     if c.scene.renderer.dmaBuf.tableFd >= 0: 5'u32 else: 3'u32
+  of presentationManager:
+    2'u32
   else:
     1'u32
 
@@ -499,6 +506,8 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
   of shmGlobal:
     c.send encodeWlShmFormat(id, ShmArgb8888)
     c.send encodeWlShmFormat(id, ShmXrgb8888)
+  of presentationManager:
+    c.send encodeWpPresentationClockId(id, c.scene.presentationClock)
   of dmaBufGlobal:
     if bound.version < 4:
       c.advertiseDmaBufFormats(bound)
@@ -630,7 +639,19 @@ proc showSurface(
     for i in 0 ..< c.outputs.len:
       c.send encodeWlSurfaceEnter(core.id, c.outputs[i].id)
 
+proc discardFeedback(c: Client, feedback: var seq[uint32]) {.lameRaises.} =
+  for i in 0 ..< feedback.len:
+    let id = feedback[i]
+    c.send encodeWpPresentationFeedbackDiscarded(id)
+    c.retire(id)
+  feedback.setLen(0)
+
+proc discardLayerFeedback(c: Client, core: Resource) {.lameRaises.} =
+  if core.layer != nil:
+    c.discardFeedback(core.layer.presentationFeedback)
+
 proc hideSurface(c: Client, core: Resource, notify = true) {.lameRaises.} =
+  c.discardLayerFeedback(core)
   if core.layer != nil and core.layer.mapped:
     if notify:
       for i in 0 ..< c.outputs.len:
@@ -704,6 +725,7 @@ proc takePending(core: Resource): SurfaceState =
     inputRegionChanged: core.inputRegionChanged,
     inputRegion: core.pendingInputRegion,
     frames: move(core.pendingFrames),
+    feedback: move(core.pendingFeedback),
   )
   core.attaching = false
   core.pendingBuffer = nil
@@ -711,7 +733,9 @@ proc takePending(core: Resource): SurfaceState =
   core.pendingInputRegion = nil
 
 proc cacheSurface(c: Client, core: Resource) {.lameRaises.} =
-  let pending = core.takePending()
+  var pending = core.takePending()
+  c.discardFeedback(core.cachedState.feedback)
+  core.cachedState.feedback = move(pending.feedback)
   if pending.attaching:
     if core.cachedState.buffer != pending.buffer:
       c.releaseBuffer(core.cachedState.buffer)
@@ -743,6 +767,7 @@ proc applySurfaceState(
     parent: Layer,
     changes: var CommitBatch,
 ) {.lameRaises.} =
+  c.discardLayerFeedback(core)
   if state.inputRegionChanged:
     core.activeInputRegion = state.inputRegion
   for i in 0 ..< state.frames.len:
@@ -800,6 +825,10 @@ proc applySurfaceState(
     let (width, height) = core.layer.surfaceDimensions()
     core.content.width = width
     core.content.height = height
+    core.layer.presentationFeedback = state.feedback
+  else:
+    var feedback = state.feedback
+    c.discardFeedback(feedback)
   if state.attaching:
     core.hasBuffer = attached != nil
   if state.attaching and changes.observer != nil:
@@ -2488,6 +2517,40 @@ proc repaint*(c: Client, timeMs: uint32): bool =
   except LameError:
     result = false
 
+proc submitPresentation*(c: Client, layer: Layer) =
+  for i in 0 ..< layer.presentationFeedback.len:
+    c.submittedFeedback.add(layer.presentationFeedback[i])
+  layer.presentationFeedback.setLen(0)
+
+proc finishPresentation*(c: Client, sample: Option[PresentationSample]): bool =
+  if c.closing or c.submittedFeedback.len == 0:
+    return true
+  try:
+    for i in 0 ..< c.submittedFeedback.len:
+      let id = c.submittedFeedback[i]
+      if sample.isSome:
+        for j in 0 ..< c.outputs.len:
+          c.send encodeWpPresentationFeedbackSyncOutput(id, c.outputs[j].id)
+        let timing = sample.get()
+        c.send encodeWpPresentationFeedbackPresented(
+          id,
+          uint32(timing.seconds shr 32),
+          uint32(timing.seconds and uint64(high(uint32))),
+          timing.nanoseconds,
+          timing.refresh,
+          uint32(timing.sequence shr 32),
+          uint32(timing.sequence and uint64(high(uint32))),
+          timing.flags,
+        )
+      else:
+        c.send encodeWpPresentationFeedbackDiscarded(id)
+      c.retire(id)
+    c.submittedFeedback.setLen(0)
+    c.transport.flush()
+    result = true
+  except LameError:
+    result = false
+
 proc handleSubcompositor(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
@@ -2546,6 +2609,7 @@ proc forgetSubsurfaceParent(c: Client, core: Resource) {.lameRaises.} =
   c.releaseBuffer(core.cachedState.buffer)
   for i in 0 ..< core.cachedState.frames.len:
     c.retire(core.cachedState.frames[i])
+  c.discardFeedback(core.cachedState.feedback)
   core.cachedState = SurfaceState()
   core.cachedCommit = false
   core.parentId = 0
@@ -2755,6 +2819,8 @@ proc handleSurface(
       c.objects.getOrDefault(resource.viewportId).extensionCore = nil
     if resource.fractionalScaleId != 0:
       c.objects.getOrDefault(resource.fractionalScaleId).extensionCore = nil
+    c.discardFeedback(resource.pendingFeedback)
+    c.discardFeedback(resource.cachedState.feedback)
     if resource.identity != nil:
       resource.identity.alive = false
     c.retire(resource.id)
@@ -3037,12 +3103,21 @@ proc dispatch(
           )
   of registry:
     c.bindGlobal(packet, resource)
+  of presentationManager:
+    if name == "destroy":
+      discard packet.decode(decodeWpPresentationDestroy)
+      c.retire(resource.id)
+    else:
+      let req = packet.decode(decodeWpPresentationFeedback)
+      let core = c.nullable(req.surface, surface)
+      let callback = c.register(req.callback, presentationFeedback, resource.version)
+      core.pendingFeedback.add(callback.id)
   of compositor:
     if name == "create_surface":
       let id = packet.decode(decodeWlCompositorCreateSurface).id
       let core = c.register(id, surface, resource.version)
       core.pendingScale = 1
-      if c.seat != nil:
+      if c.seat != nil or c.scene.presentationEnabled:
         core.identity = SurfaceIdentity(clientId: c.id, surfaceId: id, alive: true)
     else:
       let bounds = c.register(packet.decode(decodeWlCompositorCreateRegion).id, region)
@@ -3182,7 +3257,7 @@ proc dispatch(
     discard packet.decode(decodeZxdgOutputV1Destroy)
     c.xdgOutputs.removeDevice(resource.id)
     c.retire(resource.id)
-  of callback, output:
+  of callback, output, presentationFeedback:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
 
 proc dispatchAvailable(c: Client, onCommit: CommitHandler) {.lameRaises.} =

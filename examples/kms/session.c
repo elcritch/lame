@@ -60,6 +60,8 @@ struct lame_session {
   char selected_connector[32], *request;
   unsigned path_count, generation, output_epoch, pointers, keyboards;
   uint32_t width, height, refresh_mhz, keymap_size;
+  struct lame_presentation_sample presentation;
+  bool presentation_ready;
   int drm_fd, drm_id, keymap;
   bool enabled, pending_disable, connected, power_requested, inherit_restore, resume_pending;
   int lost_access;
@@ -410,6 +412,8 @@ static int release_output(struct lame_session *session, bool restore) {
     return 0;
   int error = lame_output_release(session->output, restore, !session->lost_access) < 0 ?
     errno : 0;
+  if (lame_output_take_presentation(session->output, &session->presentation))
+    session->presentation_ready = true;
   // A queued page flip can still contain the output pointer until the fd is closed.
   if (close_drm(session) < 0) {
     int release_error = errno;
@@ -775,6 +779,7 @@ static int settle_output(struct lame_session *session, uint64_t now) {
 }
 
 int lame_session_step(struct lame_session *session) {
+  session->presentation_ready = false;
   if (libseat_dispatch(session->seat, 0) < 0 && errno != EINTR)
     return fail(session, "dispatch libseat");
   if (session->pending_disable && acknowledge_disable(session) < 0)
@@ -805,6 +810,8 @@ int lame_session_step(struct lame_session *session) {
   int presented = lame_output_dispatch(session->output);
   if (presented < 0)
     return handle_display_error(session, now, "dispatch KMS page flip");
+  if (presented > 0 && lame_output_take_presentation(session->output, &session->presentation))
+    session->presentation_ready = true;
   if (!lame_output_pending(session->output)) {
     session->flip_deadline = 0;
   } else if (!session->flip_deadline) {
@@ -976,6 +983,22 @@ int lame_session_keymap(const struct lame_session *session, uint32_t *size) {
 int lame_session_can_present(const struct lame_session *session) {
   return session->connected && !session->request && !session->lost_access &&
     !session->resume_pending && lame_output_can_present(session->output);
+}
+
+int lame_session_presentation_clock(const struct lame_session *session) {
+  return lame_output_presentation_clock(session->output);
+}
+
+int lame_session_presentation_pending(const struct lame_session *session) {
+  return session->drm_fd >= 0 && session->output && lame_output_pending(session->output);
+}
+
+int lame_session_take_presentation(struct lame_session *session, struct lame_presentation_sample *sample) {
+  if (!session->presentation_ready)
+    return 0;
+  *sample = session->presentation;
+  session->presentation_ready = false;
+  return 1;
 }
 
 static int presentation_error(struct lame_session *session) {

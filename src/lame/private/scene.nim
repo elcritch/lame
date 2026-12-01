@@ -35,6 +35,7 @@ type
     transform*: int32
     viewport*: BufferViewport
     identity*: SurfaceIdentity
+    presentationFeedback*: seq[uint32]
     originX*, originY*: int64
     bounds*: Rect
     positionGeneration*: uint32
@@ -50,6 +51,8 @@ type
     revision*: uint64
     refreshMilliHz*: int32 = 60_000
     manageWindows*: bool
+    presentationEnabled*: bool
+    presentationClock*: uint32
     renderer*: Renderer
     pendingDmaBufPlanes*: int
     nextWindow: int
@@ -402,6 +405,23 @@ func compositionStart*(scene: Scene): tuple[first: int, opaque: bool] =
         dec first
       return (first, true)
   (0, false)
+
+func intersectsOutput(scene: Scene, layer: Layer): bool =
+  let (width, height) = layer.surfaceDimensions()
+  width > 0 and height > 0 and layer.x < scene.width and layer.y < scene.height and
+    layer.x + width > 0 and layer.y + height > 0
+
+iterator presentationLayers*(scene: Scene): Layer =
+  let (first, _) = scene.compositionStart()
+  for i in first ..< scene.layers.len:
+    let layer = scene.layers[i]
+    if layer.presentationFeedback.len > 0 and layer.visible() and
+        scene.intersectsOutput(layer):
+      yield layer
+  for i in 0 ..< scene.dragLayers.len:
+    let layer = scene.dragLayers[i]
+    if layer.presentationFeedback.len > 0 and scene.intersectsOutput(layer):
+      yield layer
 
 func hitTest*(scene: Scene, x, y: WireFixed): Layer =
   let pixelX = int64(int32(x)) shr 8

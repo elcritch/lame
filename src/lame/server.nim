@@ -3,7 +3,7 @@
 when defined(nimony):
   {.feature: "lenientnils".}
 
-import std/[monotimes, oserrors, times]
+import std/[monotimes, options, oserrors, times]
 when defined(nimony):
   import ./private/posixcompat as systemPosix
 else:
@@ -12,10 +12,11 @@ when not defined(nimony):
   import ./private/errors
 include ./private/errorpragmas
 import ./private/oscompat
-import ./private/[client, displaysocket, rendering, scene, seat, seatrouter]
+import
+  ./private/[client, displaysocket, presentation, rendering, scene, seat, seatrouter]
 import ./[input, shm, transport]
 
-export SurfaceCommit, CommitHandler
+export SurfaceCommit, CommitHandler, PresentationSample
 export input
 
 type DisplayServer* = ref object
@@ -25,7 +26,7 @@ type DisplayServer* = ref object
   clients: seq[Client]
   nextClient: uint64
   onCommit: CommitHandler
-  stepping, experimentalXdgShell: bool
+  stepping, experimentalXdgShell, presentationInFlight: bool
   retryAcceptAt: MonoTime
 
 proc newDisplayServer*(
@@ -179,6 +180,54 @@ proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
   for i in countdown(server.clients.high, 0):
     let c = server.clients[i]
     if not c.repaint(timeMs):
+      c.close()
+      server.clients.delete(i)
+  if server.seat != nil:
+    refreshInput(server.scene, server.seat, server.clients)
+
+proc setPresentationClock*(server: DisplayServer, clockId: uint32) {.lameRaises.} =
+  ## Enables presentation feedback with a host-supplied POSIX clock. Call
+  ## before the first client is accepted and report only completed frames.
+  if server.endpoint.fd < 0 or server.stepping or server.nextClient != 0:
+    failWire("set the presentation clock before accepting clients")
+  server.scene.presentationClock = clockId
+  server.scene.presentationEnabled = true
+
+proc hasPendingPresentation*(server: DisplayServer): bool =
+  ## True if at least one visible commit is awaiting a display submission.
+  for layer in server.scene.presentationLayers():
+    return true
+  false
+
+proc submitPresentation*(server: DisplayServer) {.lameRaises.} =
+  ## Captures feedback for the scene the host just submitted to the output.
+  if not server.scene.presentationEnabled:
+    return
+  if server.endpoint.fd < 0 or server.stepping or server.presentationInFlight:
+    failWire("presentation submission requires an idle display")
+  for layer in server.scene.presentationLayers():
+    for i in 0 ..< server.clients.len:
+      let c = server.clients[i]
+      if c.connected(layer.identity.clientId):
+        c.submitPresentation(layer)
+        server.presentationInFlight = true
+        break
+
+proc finishPresentation*(
+    server: DisplayServer, sample: Option[PresentationSample]
+) {.lameRaises.} =
+  ## Reports the output's realized timestamp, or discards a lost submission.
+  if not server.presentationInFlight:
+    return
+  if server.endpoint.fd < 0 or server.stepping:
+    failWire("cannot finish a presentation during a display step")
+  if sample.isSome and
+      (sample.get().nanoseconds >= 1_000_000_000 or sample.get().flags > 15):
+    failWire("invalid presentation sample")
+  server.presentationInFlight = false
+  for i in countdown(server.clients.high, 0):
+    let c = server.clients[i]
+    if not c.finishPresentation(sample):
       c.close()
       server.clients.delete(i)
   if server.seat != nil:

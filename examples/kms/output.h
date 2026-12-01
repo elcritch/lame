@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "presentation.h"
 
 struct lame_output;
 struct lame_renderer;
@@ -30,6 +31,8 @@ int lame_output_set_power(struct lame_output *output, bool power);
 int lame_output_resume(struct lame_output *output);
 int lame_output_change_mode(struct lame_output *output, const char *mode);
 int lame_output_dispatch(struct lame_output *output);
+int lame_output_presentation_clock(const struct lame_output *output);
+bool lame_output_take_presentation(struct lame_output *output, struct lame_presentation_sample *sample);
 int lame_output_can_present(const struct lame_output *output);
 int lame_output_present(struct lame_output *output, const uint32_t *pixels,
                         int cursor_x, int cursor_y);
