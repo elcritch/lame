@@ -6,7 +6,7 @@ when defined(nimony):
 
 import ../shm
 import ../wire
-import ./[rendering, xdgshell]
+import ./[layershell, rendering, xdgshell]
 include ./errorpragmas
 
 const CursorShapeCount* = 36
@@ -56,6 +56,8 @@ type
     bounds*: Rect
     positionGeneration*: uint32
     windowMode*: WindowMode
+    band*: LayerBand = windowBand
+    keyboard*: LayerKeyboard
     minimized*: bool
     shortcutsInhibited*: bool
     modal: bool
@@ -68,7 +70,17 @@ type
     layer: Layer
     hotspotX, hotspotY: int32
 
+  DesktopSurface* = ref object
+    initialized*: bool
+    state*: LayerShellState
+    layer*: Layer
+    placement*: LayerPlacement
+
   Scene* = ref object
+    desktopDirty*: bool
+    desktopSurfaces: seq[DesktopSurface]
+    arrangedWorkArea: Rect
+    hasWorkArea: bool
     cursorManaged: bool
     cursorShapeVersion*, cursorShape*: uint32
     cursorVisible*: bool
@@ -223,26 +235,53 @@ proc storeImage*(scene: Scene, current: var Layer, image: RenderImage): bool =
   scene.bytes = retainedBytes + bytes
   true
 
+func outputBounds(scene: Scene): Rect =
+  Rect(width: scene.width, height: scene.height)
+
+func workArea*(scene: Scene): Rect =
+  if scene.hasWorkArea:
+    scene.arrangedWorkArea
+  else:
+    scene.outputBounds()
+
+func bandEnd(layers: openArray[Layer], band: LayerBand): int =
+  for i in 0 ..< layers.len:
+    if layers[i].rootLayer().band > band:
+      return i
+  layers.len
+
+proc insertLayers(layers: var seq[Layer], group: openArray[Layer], index: int) =
+  when defined(nimony):
+    assert index >= 0
+    layers.insert(group, index)
+  else:
+    for i in 0 ..< group.len:
+      layers.insert(group[i], index + i)
+
 proc show*(
     scene: Scene,
     layer, parent, subsurfaceRoot: Layer,
     popupX = 0'i64,
     popupY = 0'i64,
     dragIcon = false,
+    band = windowBand,
 ) =
   if parent == nil:
+    layer.band = band
     layer.bounds = Rect()
     layer.dragIcon = dragIcon
     if dragIcon:
       scene.dragLayers.add(layer)
     else:
-      if scene.manageWindows:
+      if scene.manageWindows and band == windowBand:
+        let area = scene.workArea()
         layer.bounds.x =
-          min(int64(scene.nextWindow * 48), max(0'i64, int64(scene.width) - 48))
+          area.x + min(int64(scene.nextWindow * 48), max(0'i64, area.width - 48))
         layer.bounds.y =
-          min(int64(scene.nextWindow * 32), max(0'i64, int64(scene.height) - 32))
+          area.y + min(int64(scene.nextWindow * 32), max(0'i64, area.height - 32))
         scene.nextWindow = (scene.nextWindow + 1) mod 8
-      scene.layers.add(layer)
+      let index = bandEnd(scene.layers, band)
+      scene.layers.insertLayers([layer], index)
   else:
     layer.toplevel = parent.rootLayer()
     layer.subsurfaceRoot = subsurfaceRoot
@@ -304,17 +343,35 @@ func windowGroup(layer: Layer): Layer =
 
 proc raiseWindow*(scene: Scene, layer: Layer) =
   let group = layer.windowGroup()
-  if scene.layers.len == 0 or scene.layers[scene.layers.high].windowGroup() == group:
+  if group == nil or group.band != windowBand:
     return
-  var ordered: seq[Layer] = @[]
+  let top = bandEnd(scene.layers, windowBand) - 1
+  if top < 0 or scene.layers[top].windowGroup() == group:
+    return
+  var ordered, moved: seq[Layer] = @[]
   for i in 0 ..< scene.layers.len:
-    if scene.layers[i].windowGroup() != group:
-      ordered.add(scene.layers[i])
-  for i in 0 ..< scene.layers.len:
-    if scene.layers[i].windowGroup() == group:
-      ordered.add(scene.layers[i])
+    let candidate = scene.layers[i]
+    if candidate.windowGroup() == group:
+      moved.add(candidate)
+    else:
+      ordered.add(candidate)
+  ordered.insertLayers(moved, bandEnd(ordered, windowBand))
   scene.layers = ordered
   scene.markChanged()
+
+proc setLayerBand(scene: Scene, root: Layer, band: LayerBand) =
+  if root.band != band:
+    var ordered, moved: seq[Layer] = @[]
+    for i in 0 ..< scene.layers.len:
+      let layer = scene.layers[i]
+      if layer.rootLayer() == root:
+        moved.add(layer)
+      else:
+        ordered.add(layer)
+    root.band = band
+    ordered.insertLayers(moved, bandEnd(ordered, band))
+    scene.layers = ordered
+    scene.markChanged()
 
 proc setTransient*(scene: Scene, child, parent: Layer) =
   if child == nil or child.transientFor == parent:
@@ -357,12 +414,79 @@ proc restore*(scene: Scene, layer: Layer) =
     window = window.transientFor
 
 proc positionWindow*(scene: Scene, root: Layer, x, y: int64) =
-  let visibleX = min(32'i64, min(root.bounds.width, int64(scene.width)))
-  let visibleY = min(24'i64, min(root.bounds.height, int64(scene.height)))
-  let left = clamp(x, visibleX - root.bounds.width, int64(scene.width) - visibleX)
-  let top = clamp(y, 0'i64, int64(scene.height) - visibleY)
+  let area = scene.workArea()
+  let visibleX = min(32'i64, min(root.bounds.width, area.width))
+  let visibleY = min(24'i64, min(root.bounds.height, area.height))
+  let left =
+    clamp(x, area.x + visibleX - root.bounds.width, area.x + area.width - visibleX)
+  let top = clamp(y, area.y, area.y + area.height - visibleY)
   if left != root.bounds.x or top != root.bounds.y:
     scene.moveWindow(root, left, top)
+
+func canFocusKeyboard*(layer: Layer): bool =
+  layer.visible() and
+    (layer.rootLayer().band == windowBand or layer.rootLayer().keyboard != keyboardNone)
+
+func exclusiveKeyboardLayer*(scene: Scene): Layer =
+  for i in countdown(scene.layers.high, 0):
+    let layer = scene.layers[i]
+    if layer.rootLayer().band < topBand:
+      break
+    if layer == layer.rootLayer() and layer.visible() and
+        layer.keyboard == keyboardExclusive:
+      return layer
+  nil
+
+proc addDesktopSurface*(scene: Scene, desktop: DesktopSurface) =
+  scene.desktopSurfaces.add(desktop)
+
+proc removeDesktopSurface*(scene: Scene, desktop: DesktopSurface) =
+  for i in 0 ..< scene.desktopSurfaces.len:
+    if scene.desktopSurfaces[i] == desktop:
+      scene.desktopSurfaces.delete(i)
+      if desktop.initialized:
+        scene.desktopDirty = true
+      break
+
+proc arrangeDesktopLayer(scene: Scene, desktop: DesktopSurface, area: Rect) =
+  let layer = desktop.layer
+  let (surfaceWidth, surfaceHeight) = layer.surfaceDimensions()
+  desktop.placement = placeLayer(desktop.state, area, surfaceWidth, surfaceHeight)
+  if layer != nil and layer.mapped:
+    scene.setLayerBand(layer, desktop.state.band)
+    layer.keyboard = desktop.state.keyboard
+    let bounds = desktop.placement.bounds
+    scene.moveWindow(layer, bounds.x, bounds.y)
+    layer.bounds = bounds
+
+proc arrangeDesktop*(scene: Scene): bool =
+  scene.desktopDirty = false
+  let previous = scene.workArea()
+  let output = scene.outputBounds()
+  var available = output
+  for band in countdown(overlayBand, backgroundBand):
+    for i in 0 ..< scene.desktopSurfaces.len:
+      let desktop = scene.desktopSurfaces[i]
+      if desktop.initialized and desktop.state.band == band and desktop.layer != nil:
+        let edge = desktop.state.reservationEdge()
+        if edge != 0:
+          scene.arrangeDesktopLayer(desktop, available)
+          available.reserve(desktop.state, edge)
+  for i in 0 ..< scene.desktopSurfaces.len:
+    let desktop = scene.desktopSurfaces[i]
+    if desktop.initialized and
+        (desktop.layer == nil or desktop.state.reservationEdge() == 0):
+      let area = if desktop.state.exclusiveZone < 0: output else: available
+      scene.arrangeDesktopLayer(desktop, area)
+  scene.arrangedWorkArea = available
+  scene.hasWorkArea = true
+  result = available != previous
+  if result and scene.manageWindows:
+    for i in 0 ..< scene.layers.len:
+      let layer = scene.layers[i]
+      if layer == layer.rootLayer() and layer.band == windowBand and
+          layer.windowMode == windowed:
+        scene.positionWindow(layer, layer.bounds.x, layer.bounds.y)
 
 proc setModal*(scene: Scene, layer: Layer, modal: bool) =
   if layer != nil and layer.mapped and layer.modal != modal:
@@ -388,7 +512,8 @@ func nextWindow*(scene: Scene, current: Layer): Layer =
   var found = root == nil
   for i in countdown(scene.layers.high, 0):
     let layer = scene.layers[i]
-    if layer == layer.rootLayer() and scene.modalTarget(layer) == nil:
+    if layer == layer.rootLayer() and layer.band == windowBand and
+        scene.modalTarget(layer) == nil:
       if first == nil:
         first = layer
       if found:
@@ -398,6 +523,9 @@ func nextWindow*(scene: Scene, current: Layer): Layer =
 
 proc setMode*(scene: Scene, width, height, refreshMilliHz: int32) =
   let resized = width != scene.width or height != scene.height
+  if resized and not scene.hasWorkArea:
+    scene.arrangedWorkArea = scene.outputBounds()
+    scene.hasWorkArea = true
   scene.width = width
   scene.height = height
   scene.refreshMilliHz = refreshMilliHz
@@ -405,11 +533,8 @@ proc setMode*(scene: Scene, width, height, refreshMilliHz: int32) =
     scene.markChanged()
     if scene.cursorLayer != nil:
       inc scene.cursorRevision
-  if resized and scene.manageWindows:
-    for i in 0 ..< scene.layers.len:
-      let layer = scene.layers[i]
-      if layer.toplevel == nil:
-        scene.positionWindow(layer, layer.bounds.x, layer.bounds.y)
+  if resized:
+    scene.desktopDirty = true
 
 proc removeLayer(layers: var seq[Layer], layer: Layer) =
   for i in 0 ..< layers.len:
@@ -601,8 +726,9 @@ func hitTest*(scene: Scene, x, y: WireFixed): Layer =
 
 func topLayer*(scene: Scene): Layer =
   for i in countdown(scene.layers.high, 0):
-    if scene.layers[i].visible():
-      return scene.layers[i]
+    let layer = scene.layers[i]
+    if layer.rootLayer().band == windowBand and layer.visible():
+      return layer
   nil
 
 func over(source, destination: uint32): uint32 {.inline.} =

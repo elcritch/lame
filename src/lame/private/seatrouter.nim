@@ -4,7 +4,7 @@ when defined(nimony):
   {.feature: "lenientnils".}
 
 import ../input
-import ./[client, pointerconstraint, scene, seat]
+import ./[client, layershell, pointerconstraint, scene, seat]
 when not defined(nimony):
   from ./errors import failWire
 include ./errorpragmas
@@ -176,18 +176,29 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
 
 proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let active = seat.keyboardInside and seat.keymap().fd >= 0
-  if active and not seat.selected.visible():
-    seat.selected = seat.pointerFocus.keyboardLayer()
-    if not seat.selected.visible():
+  if active and not seat.selected.canFocusKeyboard():
+    let pointer = seat.pointerFocus.keyboardLayer()
+    if pointer.canFocusKeyboard() and pointer.rootLayer().band == windowBand:
+      seat.selected = pointer
+    else:
       seat.selected = scene.topLayer().keyboardLayer()
+  let exclusive =
+    if active:
+      scene.exclusiveKeyboardLayer()
+    else:
+      nil
   var target = if active: seat.selected else: nil
   if active:
-    let modal = scene.modalTarget(target)
-    if modal != nil:
-      target = modal
+    if exclusive != nil:
+      target = exclusive
+    else:
+      let modal = scene.modalTarget(target)
+      if modal != nil:
+        target = modal
     for i in countdown(seat.popupGrabs.high, 0):
       let layer = seat.popupGrabs[i].layer
-      if layer.visible() and scene.modalTarget(layer) == nil:
+      if layer.canFocusKeyboard() and scene.modalTarget(layer) == nil and
+          (exclusive == nil or layer.rootLayer() == exclusive):
         target = layer
         break
   let previous = seat.keyboardFocus
@@ -238,6 +249,9 @@ proc switchWindow(
     scene: Scene, seat: Seat, clients: openArray[Client], event: InputEvent
 ): bool =
   if not scene.manageWindows or event.code != 15: # KEY_TAB
+    return false
+  if scene.exclusiveKeyboardLayer() != nil:
+    seat.switchingWindow = false
     return false
   if event.state == 0:
     let switching = seat.switchingWindow
@@ -294,6 +308,9 @@ proc pointerButton(
           scene.raiseWindow(hit)
         seat.selected = hit.keyboardLayer()
         refreshKeyboard(scene, seat, clients)
+      elif seat.selected != nil and seat.selected.rootLayer().band != windowBand:
+        seat.selected = nil
+        refreshKeyboard(scene, seat, clients)
     return
   var index = -1
   for i in 0 ..< seat.buttons.len:
@@ -305,7 +322,11 @@ proc pointerButton(
     if not changingWindow and not seat.discardDragButtons:
       if scene.manageWindows:
         scene.raiseWindow(target)
-      seat.selected = target.keyboardLayer()
+      let candidate = target.keyboardLayer()
+      if candidate.canFocusKeyboard():
+        seat.selected = candidate
+      elif seat.selected != nil and seat.selected.rootLayer().band != windowBand:
+        seat.selected = nil
       refreshKeyboard(scene, seat, clients)
   elif event.state == 0 and index >= 0:
     seat.buttons.delete(index)

@@ -1258,6 +1258,62 @@ const interfaces* = [
     events: @[
       MessageInfo(name: "destroyed", opcode: 0, since: 1),
     ]),
+  InterfaceInfo(name: "zwlr_layer_shell_v1", version: 5,
+    requests: @[
+      MessageInfo(name: "get_layer_surface", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwlr_layer_surface_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+        ArgumentInfo(name: "output", kind: akObject, nullable: true, interfaceName: "wl_output"),
+        ArgumentInfo(name: "layer", kind: akUint, enumName: "layer"),
+        ArgumentInfo(name: "namespace", kind: akString),
+      ]),
+      MessageInfo(name: "destroy", opcode: 1, since: 3, isDestructor: true),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zwlr_layer_surface_v1", version: 5,
+    requests: @[
+      MessageInfo(name: "set_size", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "width", kind: akUint),
+        ArgumentInfo(name: "height", kind: akUint),
+      ]),
+      MessageInfo(name: "set_anchor", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "anchor", kind: akUint, enumName: "anchor"),
+      ]),
+      MessageInfo(name: "set_exclusive_zone", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "zone", kind: akInt),
+      ]),
+      MessageInfo(name: "set_margin", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "top", kind: akInt),
+        ArgumentInfo(name: "right", kind: akInt),
+        ArgumentInfo(name: "bottom", kind: akInt),
+        ArgumentInfo(name: "left", kind: akInt),
+      ]),
+      MessageInfo(name: "set_keyboard_interactivity", opcode: 4, since: 1, args: @[
+        ArgumentInfo(name: "keyboard_interactivity", kind: akUint, enumName: "keyboard_interactivity"),
+      ]),
+      MessageInfo(name: "get_popup", opcode: 5, since: 1, args: @[
+        ArgumentInfo(name: "popup", kind: akObject, interfaceName: "xdg_popup"),
+      ]),
+      MessageInfo(name: "ack_configure", opcode: 6, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+      ]),
+      MessageInfo(name: "destroy", opcode: 7, since: 1, isDestructor: true),
+      MessageInfo(name: "set_layer", opcode: 8, since: 2, args: @[
+        ArgumentInfo(name: "layer", kind: akUint, enumName: "zwlr_layer_shell_v1.layer"),
+      ]),
+      MessageInfo(name: "set_exclusive_edge", opcode: 9, since: 5, args: @[
+        ArgumentInfo(name: "edge", kind: akUint, enumName: "anchor"),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "configure", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "width", kind: akUint),
+        ArgumentInfo(name: "height", kind: akUint),
+      ]),
+      MessageInfo(name: "closed", opcode: 1, since: 1),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1331,6 +1387,8 @@ func interfaceIndex(name: string): int =
   of "zxdg_importer_v2": 66
   of "zxdg_exported_v2": 67
   of "zxdg_imported_v2": 68
+  of "zwlr_layer_shell_v1": 69
+  of "zwlr_layer_surface_v1": 70
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -4155,4 +4213,142 @@ proc encodeZxdgImportedV2Destroyed*(
   objectId: uint32
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+type ZwlrLayerShellV1GetLayerSurfaceRequest* = object
+  id*: uint32
+  surface*: uint32
+  output*: uint32
+  layer*: uint32
+  namespace*: string
+
+proc decodeZwlrLayerShellV1GetLayerSurface*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerShellV1GetLayerSurfaceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ZwlrLayerShellV1GetLayerSurfaceRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  result.output = readObjectId(bytes, pos, true)
+  result.layer = readUint(bytes, pos)
+  result.namespace = readString(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwlrLayerShellV1DestroyRequest* = object
+
+proc decodeZwlrLayerShellV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerShellV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ZwlrLayerShellV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwlrLayerSurfaceV1SetSizeRequest* = object
+  width*: uint32
+  height*: uint32
+
+proc decodeZwlrLayerSurfaceV1SetSize*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerSurfaceV1SetSizeRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ZwlrLayerSurfaceV1SetSizeRequest()
+  result.width = readUint(bytes, pos)
+  result.height = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwlrLayerSurfaceV1SetAnchorRequest* = object
+  anchor*: uint32
+
+proc decodeZwlrLayerSurfaceV1SetAnchor*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerSurfaceV1SetAnchorRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwlrLayerSurfaceV1SetAnchorRequest()
+  result.anchor = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwlrLayerSurfaceV1SetExclusiveZoneRequest* = object
+  zone*: int32
+
+proc decodeZwlrLayerSurfaceV1SetExclusiveZone*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerSurfaceV1SetExclusiveZoneRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = ZwlrLayerSurfaceV1SetExclusiveZoneRequest()
+  result.zone = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type ZwlrLayerSurfaceV1SetMarginRequest* = object
+  top*: int32
+  right*: int32
+  bottom*: int32
+  left*: int32
+
+proc decodeZwlrLayerSurfaceV1SetMargin*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerSurfaceV1SetMarginRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 3, 0)
+  result = ZwlrLayerSurfaceV1SetMarginRequest()
+  result.top = cast[int32](readUint(bytes, pos))
+  result.right = cast[int32](readUint(bytes, pos))
+  result.bottom = cast[int32](readUint(bytes, pos))
+  result.left = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type ZwlrLayerSurfaceV1SetKeyboardInteractivityRequest* = object
+  keyboardInteractivity*: uint32
+
+proc decodeZwlrLayerSurfaceV1SetKeyboardInteractivity*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerSurfaceV1SetKeyboardInteractivityRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 4, 0)
+  result = ZwlrLayerSurfaceV1SetKeyboardInteractivityRequest()
+  result.keyboardInteractivity = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwlrLayerSurfaceV1GetPopupRequest* = object
+  popup*: uint32
+
+proc decodeZwlrLayerSurfaceV1GetPopup*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerSurfaceV1GetPopupRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 5, 0)
+  result = ZwlrLayerSurfaceV1GetPopupRequest()
+  result.popup = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwlrLayerSurfaceV1AckConfigureRequest* = object
+  serial*: uint32
+
+proc decodeZwlrLayerSurfaceV1AckConfigure*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerSurfaceV1AckConfigureRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 6, 0)
+  result = ZwlrLayerSurfaceV1AckConfigureRequest()
+  result.serial = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwlrLayerSurfaceV1DestroyRequest* = object
+
+proc decodeZwlrLayerSurfaceV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerSurfaceV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 7, 0)
+  result = ZwlrLayerSurfaceV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwlrLayerSurfaceV1SetLayerRequest* = object
+  layer*: uint32
+
+proc decodeZwlrLayerSurfaceV1SetLayer*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerSurfaceV1SetLayerRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 8, 0)
+  result = ZwlrLayerSurfaceV1SetLayerRequest()
+  result.layer = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwlrLayerSurfaceV1SetExclusiveEdgeRequest* = object
+  edge*: uint32
+
+proc decodeZwlrLayerSurfaceV1SetExclusiveEdge*(bytes: openArray[byte], fds: openArray[cint] = []): ZwlrLayerSurfaceV1SetExclusiveEdgeRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 9, 0)
+  result = ZwlrLayerSurfaceV1SetExclusiveEdgeRequest()
+  result.edge = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+proc encodeZwlrLayerSurfaceV1Configure*(
+  objectId: uint32,
+  serial: uint32,
+  width: uint32,
+  height: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(serial)
+  result.addUint(width)
+  result.addUint(height)
+  result.finishMessage()
+
+proc encodeZwlrLayerSurfaceV1Closed*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
   result.finishMessage()

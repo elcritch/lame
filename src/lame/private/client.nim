@@ -8,8 +8,8 @@ import std/[monotimes, options, tables, times]
 import ../[input, protocol, shm, transport, wire]
 import
   ./[
-    activation, dmabuf, opaquehandle, pointerconstraint, presentation, rendering, scene,
-    seat, xdgshell,
+    activation, dmabuf, layershell, opaquehandle, pointerconstraint, presentation,
+    rendering, scene, seat, xdgshell,
   ]
 when not defined(nimony):
   import ./errors
@@ -96,6 +96,8 @@ type
     xdgExported = "zxdg_exported_v2"
     xdgImporter = "zxdg_importer_v2"
     xdgImported = "zxdg_imported_v2"
+    layerShell = "zwlr_layer_shell_v1"
+    layerSurface = "zwlr_layer_surface_v1"
 
   SurfaceRole = enum
     noRole
@@ -104,6 +106,7 @@ type
     cursorRole
     dragIconRole
     subsurfaceRole
+    layerShellRole
 
   SizeLimits = object
     minWidth, minHeight, maxWidth, maxHeight: int32
@@ -191,6 +194,12 @@ type
       childX, childY, pendingChildX, pendingChildY: int32
     of subsurface:
       subsurfaceCore: Resource
+    of layerSurface:
+      desktopCore: Resource
+      desktop: DesktopSurface
+      initialBand: LayerBand
+      pendingLayerState: LayerShellState
+      configureWidth, configureHeight: uint32
     of viewport, fractionalScale, alphaModifierSurface:
       extensionCore: Resource
     of xdgWmBase:
@@ -249,7 +258,7 @@ type
     submittedFeedback: seq[uint32]
     bufferedWork*, closing*: bool
     eof, experimentalXdgShell, idleInhibitAdvertised: bool
-    mappedSurfaces, popupStack: seq[Resource]
+    mappedSurfaces, popupStack, desktopRoles: seq[Resource]
     scene: Scene
     seat: Seat
     toplevels: ToplevelRegistry
@@ -280,7 +289,7 @@ const
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
     shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
     relativePointerManager, alphaModifier, cursorShapeManager, idleNotifier,
-    pointerConstraints, xdgExporter, xdgImporter,
+    pointerConstraints, xdgExporter, xdgImporter, layerShell,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -465,7 +474,8 @@ proc retire(c: Client, id: uint32) {.lameRaises.} =
 
 func advertises(c: Client, kind: Kind): bool =
   case kind
-  of xdgWmBase, xdgDecorationManager, xdgDialogManager, xdgExporter, xdgImporter:
+  of xdgWmBase, xdgDecorationManager, xdgDialogManager, xdgExporter, xdgImporter,
+      layerShell:
     c.experimentalXdgShell
   of activationGlobal:
     c.experimentalXdgShell and c.seat != nil and c.scene.manageWindows
@@ -502,7 +512,7 @@ func globalVersion(c: Client, kind: Kind): uint32 =
     2'u32
   of cursorShapeManager:
     c.scene.cursorShapeVersion
-  of inputSeat:
+  of inputSeat, layerShell:
     5'u32
   of dataManager, xdgOutputManager:
     3'u32
@@ -634,6 +644,20 @@ func windowGeometry(c: Client, core: Resource): Rect =
 
 proc applyGeometry(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
   if core.layer != nil and core.layer.mapped:
+    if core.role == layerShellRole:
+      let layer = core.layer
+      let x = layer.bounds.x + core.content.x
+      let y = layer.bounds.y + core.content.y
+      if x != layer.x or y != layer.y:
+        c.scene.markChanged()
+      layer.x = x
+      layer.y = y
+      layer.originX = layer.bounds.x
+      layer.originY = layer.bounds.y
+      layer.inputRegion = core.activeInputRegion
+      layer.bounds.width = core.content.width
+      layer.bounds.height = core.content.height
+      return
     if ownCommit and core.pendingGeometry.isSome:
       let bounds = intersect(c.surfaceBounds(core), core.pendingGeometry.get)
       if bounds.width == 0 or bounds.height == 0:
@@ -706,6 +730,11 @@ proc showSurface(
     c: Client, core: Resource, parent, subsurfaceRoot: Layer
 ) {.lameRaises.} =
   if not core.layer.mapped:
+    let band =
+      if core.role == layerShellRole:
+        c.objects.getOrDefault(core.roleId).desktop.state.band
+      else:
+        windowBand
     c.scene.show(
       core.layer,
       parent,
@@ -713,6 +742,7 @@ proc showSurface(
       core.popupX,
       core.popupY,
       dragIcon = core.role == dragIconRole,
+      band = band,
     )
     c.mappedSurfaces.add(core)
     if core.role == toplevelRole:
@@ -1184,6 +1214,8 @@ proc dismissChildren(c: Client, core: Resource) {.lameRaises.} =
       c.dismissPopup(popup)
 
 proc requireTopmost(c: Client, popup: Resource, mappedOnly = false) {.lameRaises.} =
+  if popup.popupRoot == nil:
+    return
   for i in countdown(c.popupStack.high, 0):
     let candidate = c.popupStack[i]
     if candidate == popup:
@@ -1194,19 +1226,39 @@ proc requireTopmost(c: Client, popup: Resource, mappedOnly = false) {.lameRaises
         popup.shellSurface.wmBase.id, XdgNotTopmostPopup, "popup is below another popup"
       )
 
-proc sendSurfaceConfigure(
-    c: Client, core: Resource, window = WindowConfigure()
-) {.lameRaises.} =
-  if not core.mapping.canConfigure():
-    fail(1, 2, "too many outstanding xdg_surface configures")
+proc nextConfigureSerial(c: Client): uint32 =
   if c.seat == nil:
     inc c.configureSerial
     if c.configureSerial == 0:
       inc c.configureSerial
   else:
     c.configureSerial = c.seat.nextSerial()
-  c.send encodeXdgSurfaceConfigure(core.xdgSurfaceId, c.configureSerial)
-  core.mapping.sentConfigure(c.configureSerial, window)
+  c.configureSerial
+
+proc sendSurfaceConfigure(
+    c: Client, core: Resource, window = WindowConfigure()
+) {.lameRaises.} =
+  if not core.mapping.canConfigure():
+    fail(1, 2, "too many outstanding xdg_surface configures")
+  let serial = c.nextConfigureSerial()
+  c.send encodeXdgSurfaceConfigure(core.xdgSurfaceId, serial)
+  core.mapping.sentConfigure(serial, window)
+
+proc sendLayerConfigure(c: Client, role: Resource) {.lameRaises.} =
+  let core = role.desktopCore
+  let placement = role.desktop.placement
+  if not core.mapping.needsConfigure and role.configureWidth == placement.configureWidth and
+      role.configureHeight == placement.configureHeight:
+    return
+  if not core.mapping.canConfigure():
+    fail(1, 2, "too many outstanding layer surface configures")
+  let serial = c.nextConfigureSerial()
+  role.configureWidth = placement.configureWidth
+  role.configureHeight = placement.configureHeight
+  c.send encodeZwlrLayerSurfaceV1Configure(
+    role.id, serial, role.configureWidth, role.configureHeight
+  )
+  core.mapping.sentConfigure(serial)
 
 proc sendToplevelConfigure(
     c: Client, role: Resource, configureDecoration = false
@@ -1225,10 +1277,11 @@ proc sendToplevelConfigure(
     var bytes = default(array[12, byte])
     copyMem(addr bytes[0], addr capabilities[0], count * sizeof(uint32))
     c.send encodeXdgToplevelWmCapabilities(role.id, bytes.toOpenArray(0, count * 4 - 1))
+  let area = c.scene.workArea()
   if role.version >= 4 and
-      (role.boundsWidth != c.scene.width or role.boundsHeight != c.scene.height):
-    role.boundsWidth = c.scene.width
-    role.boundsHeight = c.scene.height
+      (role.boundsWidth != int32(area.width) or role.boundsHeight != int32(area.height)):
+    role.boundsWidth = int32(area.width)
+    role.boundsHeight = int32(area.height)
     c.send encodeXdgToplevelConfigureBounds(
       role.id, role.boundsWidth, role.boundsHeight
     )
@@ -1298,9 +1351,16 @@ proc configureWindowMode(c: Client, role: Resource) {.lameRaises.} =
         c.seat.buttons.setLen(0)
         c.seat.buttonSerial = 0
     window.positionGeneration = layer.positionGeneration
-  if mode != windowed:
+  if mode == fullscreen:
     window.width = c.scene.width
     window.height = c.scene.height
+    window.place = true
+  elif mode == maximized:
+    let area = c.scene.workArea()
+    window.width = int32(area.width)
+    window.height = int32(area.height)
+    window.x = area.x
+    window.y = area.y
     window.place = true
   elif role.normalBounds.width > 0 and (changed or prior.place):
     let normal = role.normalBounds
@@ -1348,7 +1408,7 @@ proc sendPopupConfigure(
   let wmId = popup.shellSurface.wmBase.id
   if reactive and not core.mapping.canConfigure():
     return
-  if not parent.mapping.isMapped:
+  if parent == nil or not parent.mapping.isMapped:
     fail(wmId, XdgInvalidPopupParent, "popup parent must be mapped")
   var rules = popup.popupRules
   var bounds = parent.layer.bounds
@@ -1402,6 +1462,31 @@ proc commitSizeLimits(role: Resource) {.lameRaises.} =
     fail(role.id, XdgInvalidToplevelSize, "maximum size is smaller than minimum size")
   role.limits = bounds
 
+proc commitLayerState(c: Client, core, role: Resource) {.lameRaises.} =
+  let desktop = role.desktop
+  if core.mapping.isMapped and core.attaching and core.pendingBuffer == nil:
+    c.dismissChildren(core)
+    c.unmap(core)
+    role.pendingLayerState = LayerShellState(band: role.initialBand)
+    desktop.state = role.pendingLayerState
+    desktop.layer = nil
+    desktop.initialized = false
+  else:
+    let state = role.pendingLayerState
+    if not state.validSize():
+      fail(role.id, LayerInvalidSize, "automatic dimensions require opposite anchors")
+    if state.exclusiveEdge != 0 and (state.anchor and state.exclusiveEdge) == 0:
+      fail(role.id, LayerInvalidEdge, "exclusive edge must be anchored")
+    desktop.state = state
+    desktop.initialized = true
+    if core.attaching and core.pendingBuffer != nil:
+      if not core.mapping.canAttach:
+        fail(
+          role.id, LayerInvalidSurface, "ack configure before attaching a layer buffer"
+        )
+      core.mapping.commitBuffer(true)
+  c.scene.desktopDirty = true
+
 proc commitSurface(
     c: Client, resource: Resource, onCommit: CommitHandler
 ) {.lameRaises.} =
@@ -1411,6 +1496,8 @@ proc commitSurface(
     return
   var changes = CommitBatch(observer: onCommit)
   var parentLayer: Layer = nil
+  if resource.role == layerShellRole and resource.roleId != 0:
+    c.commitLayerState(resource, c.lookup(resource.roleId))
   if resource.xdgSurfaceId != 0:
     if resource.roleId == 0:
       fail(resource.xdgSurfaceId, XdgNotConstructed, "xdg_surface has no role object")
@@ -1467,6 +1554,8 @@ proc commitSurface(
     c.applySurfaceState(resource, resource.takePending(), parentLayer, changes)
   c.applyChildCommits(resource, false, true, changes)
   c.updateSurfaceTree(resource, true)
+  if resource.role == layerShellRole and resource.roleId != 0:
+    c.objects.getOrDefault(resource.roleId).desktop.layer = resource.layer
   c.updatePopups()
   c.notifyAttachments(changes)
 
@@ -1637,9 +1726,11 @@ proc createPopup(
     fail(shell.id, XdgAlreadyConstructed, "xdg_surface already has a role")
   let parentShell = c.nullable(req.parent, xdgSurface)
   let wmId = shell.wmBase.id
-  if parentShell == nil or parentShell == shell or parentShell.coreSurface.roleId == 0:
+  if parentShell != nil and (
+    parentShell == shell or parentShell.coreSurface.roleId == 0
+  ):
     fail(wmId, XdgInvalidPopupParent, "popup requires a parent with a role")
-  let parent = parentShell.coreSurface
+  let parent: Resource = if parentShell == nil: nil else: parentShell.coreSurface
   let rules = c.nullable(req.positioner, xdgPositioner).positioner
   if not rules.complete:
     fail(
@@ -1647,7 +1738,7 @@ proc createPopup(
     )
 
   let root =
-    if parent.role == popupRole:
+    if parent != nil and parent.role == popupRole:
       c.lookup(parent.roleId).popupRoot
     else:
       parent
@@ -1954,6 +2045,10 @@ proc handlePopup(
       fail(resource.id, 0, "popup grab must precede mapping")
     let seat = c.seat
     let parent = resource.popupParent
+    if parent == nil:
+      fail(
+        resource.shellSurface.wmBase.id, XdgInvalidPopupParent, "popup has no parent"
+      )
     let parentRole = c.objects.getOrDefault(parent.roleId)
     var nestedSerial = false
     if parentRole != nil and parentRole.kind == xdgPopup:
@@ -2021,6 +2116,9 @@ proc clearOwnedResources(c: Client) =
       c.forgetToplevel(resource)
   for _, resource in objects:
     case resource.kind
+    of layerSurface:
+      c.scene.removeDesktopSurface(resource.desktop)
+      resource.desktop.layer = nil
     of surface:
       c.scene.remove(resource.layer)
       if resource.identity != nil:
@@ -2040,6 +2138,7 @@ proc clearOwnedResources(c: Client) =
       discard
   c.mappedSurfaces.setLen(0)
   c.popupStack.setLen(0)
+  c.desktopRoles.setLen(0)
 
 proc clearOwnedSelections(c: Client) =
   if c.seat != nil:
@@ -2230,6 +2329,29 @@ proc outputModeChanged*(c: Client, resized: bool) =
         c.updatePopups()
     except LameError:
       c.dropClient()
+
+proc desktopLayoutChanged*(c: Client, workAreaChanged: bool) =
+  if c.closing:
+    return
+  try:
+    for i in 0 ..< c.desktopRoles.len:
+      let role = c.desktopRoles[i]
+      if role.desktop.initialized:
+        c.sendLayerConfigure(role)
+    if workAreaChanged:
+      let objects = c.objects
+      for _, role in objects:
+        if role.kind == xdgToplevel and
+            not role.shellSurface.coreSurface.mapping.needsConfigure:
+          if role.window.mode == maximized:
+            c.configureWindowMode(role)
+          elif role.version >= 4 and role.window.mode == windowed:
+            c.sendToplevelConfigure(role)
+    c.updatePopups()
+    if c.transport.wantsWrite:
+      c.transport.flush()
+  except LameError:
+    c.dropClient()
 
 proc updateSuspension*(c: Client) =
   if not c.closing:
@@ -3266,6 +3388,12 @@ proc handleSurface(
         "use wl_surface.offset with surface version 5 or later",
       )
     let attached = c.nullable(req.buffer, buffer)
+    if attached != nil and resource.role == layerShellRole and resource.roleId != 0 and
+        not resource.mapping.canAttach:
+      fail(
+        resource.roleId, LayerInvalidSurface,
+        "ack configure before attaching a layer buffer",
+      )
     if attached != nil and resource.xdgSurfaceId != 0:
       if resource.role == toplevelRole and resource.roleId != 0:
         let role = c.objects.getOrDefault(resource.roleId)
@@ -3324,7 +3452,8 @@ proc handleSurface(
     resource.pendingFrames.add(id)
   of "destroy":
     discard packet.decode(decodeWlSurfaceDestroy)
-    if resource.xdgSurfaceId != 0 or resource.subsurfaceId != 0:
+    if resource.xdgSurfaceId != 0 or resource.subsurfaceId != 0 or
+        (resource.role == layerShellRole and resource.roleId != 0):
       fail(resource.id, WlDefunctRole, "destroy role objects before wl_surface")
     let constraint = resource.pointerConstraint
     if constraint != nil:
@@ -3693,6 +3822,106 @@ proc createIdleNotification(
   timer.inputIdleOnly = inputOnly
   c.idleNotifications.add(timer)
 
+proc handleLayerShell(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeZwlrLayerShellV1Destroy)
+    c.retire(resource.id)
+  else:
+    let req = packet.decode(decodeZwlrLayerShellV1GetLayerSurface)
+    let core = c.nullable(req.surface, surface)
+    discard c.nullable(req.output, output)
+    if req.layer > 3:
+      fail(resource.id, LayerInvalidBand, "unknown layer shell band")
+    if core.xdgSurfaceId != 0 or core.roleId != 0 or
+        core.role notin {noRole, layerShellRole}:
+      fail(resource.id, LayerRoleError, "wl_surface already has a role")
+    if core.hasBuffer or core.pendingBuffer != nil:
+      fail(resource.id, LayerAlreadyConstructed, "wl_surface already has a buffer")
+    let band = toBand(req.layer)
+    let role = c.register(req.id, layerSurface, resource.version)
+    role.desktopCore = core
+    role.initialBand = band
+    role.pendingLayerState = LayerShellState(band: band)
+    role.desktop = DesktopSurface(state: role.pendingLayerState)
+    core.role = layerShellRole
+    core.roleId = role.id
+    c.desktopRoles.add(role)
+    c.scene.addDesktopSurface(role.desktop)
+
+proc handleLayerSurface(
+    c: Client, role: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let core = role.desktopCore
+  case name
+  of "set_size":
+    let req = packet.decode(decodeZwlrLayerSurfaceV1SetSize)
+    role.pendingLayerState.width = req.width
+    role.pendingLayerState.height = req.height
+  of "set_anchor":
+    let req = packet.decode(decodeZwlrLayerSurfaceV1SetAnchor)
+    if (req.anchor and not AnchorMask) != 0:
+      fail(role.id, LayerInvalidAnchor, "invalid layer surface anchors")
+    role.pendingLayerState.anchor = req.anchor
+  of "set_exclusive_zone":
+    let req = packet.decode(decodeZwlrLayerSurfaceV1SetExclusiveZone)
+    role.pendingLayerState.exclusiveZone = req.zone
+  of "set_margin":
+    let req = packet.decode(decodeZwlrLayerSurfaceV1SetMargin)
+    role.pendingLayerState.margins =
+      LayerMargins(top: req.top, right: req.right, bottom: req.bottom, left: req.left)
+  of "set_keyboard_interactivity":
+    let req = packet.decode(decodeZwlrLayerSurfaceV1SetKeyboardInteractivity)
+    let latest = if role.version >= 4: 2'u32 else: 1'u32
+    if req.keyboardInteractivity > latest:
+      fail(role.id, LayerInvalidKeyboard, "unknown layer shell keyboard mode")
+    role.pendingLayerState.keyboard = LayerKeyboard(req.keyboardInteractivity)
+  of "get_popup":
+    let req = packet.decode(decodeZwlrLayerSurfaceV1GetPopup)
+    let popup = c.nullable(req.popup, xdgPopup)
+    let popupCore = popup.shellSurface.coreSurface
+    if popup.popupParent != nil or not popupCore.mapping.needsConfigure or
+        popup.dismissed:
+      fail(
+        popup.shellSurface.wmBase.id, XdgInvalidPopupParent,
+        "popup already has a parent",
+      )
+    popup.popupParent = core
+    popup.popupRoot = core
+    for i in 0 ..< c.popupStack.len:
+      let nested = c.popupStack[i]
+      if nested.popupRoot == nil and c.descendsFrom(nested, popupCore):
+        nested.popupRoot = core
+  of "ack_configure":
+    let req = packet.decode(decodeZwlrLayerSurfaceV1AckConfigure)
+    if not core.mapping.acknowledge(req.serial):
+      fail(role.id, LayerInvalidSurface, "unknown or consumed layer configure serial")
+  of "set_layer":
+    let req = packet.decode(decodeZwlrLayerSurfaceV1SetLayer)
+    if req.layer > 3:
+      fail(role.id, LayerInvalidSurface, "unknown layer shell band")
+    role.pendingLayerState.band = toBand(req.layer)
+  of "set_exclusive_edge":
+    let req = packet.decode(decodeZwlrLayerSurfaceV1SetExclusiveEdge)
+    if req.edge notin [0'u32, AnchorTop, AnchorBottom, AnchorLeft, AnchorRight]:
+      fail(role.id, LayerInvalidEdge, "exclusive edge must select one anchor")
+    role.pendingLayerState.exclusiveEdge = req.edge
+  else:
+    discard packet.decode(decodeZwlrLayerSurfaceV1Destroy)
+    c.dismissChildren(core)
+    c.unmap(core)
+    c.scene.removeDesktopSurface(role.desktop)
+    role.desktop.layer = nil
+    core.mapping = XdgMapping()
+    core.hasBuffer = false
+    core.attaching = false
+    core.pendingBuffer = nil
+    core.roleId = 0
+    c.retireFrameCallbacks(core)
+    c.desktopRoles.removeDevice(role.id)
+    c.retire(role.id)
+
 proc dispatch(
     c: Client,
     resource: Resource,
@@ -3823,6 +4052,10 @@ proc dispatch(
     c.handleXdgImporter(resource, name, packet)
   of xdgImported:
     c.handleXdgImported(resource, name, packet)
+  of layerShell:
+    c.handleLayerShell(resource, name, packet)
+  of layerSurface:
+    c.handleLayerSurface(resource, name, packet)
   of xdgSurface:
     c.handleXdgSurface(resource, name, packet)
   of xdgToplevel:

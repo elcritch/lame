@@ -183,6 +183,12 @@ proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
       {pointerMotion, pointerRelativeMotion, pointerButton, pointerAxis, keyboardKey}:
     server.updateIdleNotifications(true)
 
+proc layoutDesktop(server: DisplayServer, notifyWindows = true) =
+  while server.scene.desktopDirty:
+    let changed = server.scene.arrangeDesktop()
+    for i in 0 ..< server.clients.len:
+      server.clients[i].desktopLayoutChanged(changed and notifyWindows)
+
 proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   ## Waits up to `timeoutMs` milliseconds and services ready clients once.
   ## Zero polls immediately. The default waits for activity.
@@ -195,6 +201,7 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   server.stepping = true
   defer:
     server.stepping = false
+  server.layoutDesktop()
   var polls = newSeq[TPollfd](1 + server.clients.len)
   polls[0] = TPollfd(fd: server.endpoint.fd, events: POLLIN)
   var timeout = timeoutMs
@@ -238,6 +245,7 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
       server.clients.delete(i)
   if (polls[0].revents and POLLIN) != 0:
     server.acceptClients()
+  server.layoutDesktop()
   if server.toplevels.suspensionChanged:
     server.toplevels.suspensionChanged = false
     for i in 0 ..< server.clients.len:
@@ -330,6 +338,7 @@ proc setOutputMode*(
     return
   let resized = width != int(scene.width) or height != int(scene.height)
   scene.setMode(int32(width), int32(height), int32(refreshMilliHz))
+  server.layoutDesktop(notifyWindows = false)
   for i in 0 ..< server.clients.len:
     server.clients[i].outputModeChanged(resized)
   if server.seat != nil:

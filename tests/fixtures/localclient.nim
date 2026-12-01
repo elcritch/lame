@@ -82,7 +82,7 @@ proc discover*(
       assert version == 4
     of "wl_shm":
       assert version == 2
-    of "wl_seat":
+    of "wl_seat", "zwlr_layer_shell_v1":
       assert version == 5
     of "wl_data_device_manager", "zxdg_output_manager_v1":
       assert version == 3
