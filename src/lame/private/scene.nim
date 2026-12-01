@@ -25,24 +25,35 @@ type
     alive*: bool
 
   Layer* = ref object
-    group: uint64
+    toplevel: Layer
     x*, y*: int64
     frame: ShmFrame
     identity*: SurfaceIdentity
     originX*, originY*: int64
+    bounds*: Rect
+    positionGeneration*: uint32
     inputRegion*: InputRegion
     mapped*: bool
 
   Scene* = ref object
     width*, height*: int32
-    nextGroup: uint64
+    manageWindows*: bool
+    nextWindow: int
     bytes: int
     layers: seq[Layer]
 
 const maxSceneBytes = 2 * MaxShmFrameBytes
 
+func rootLayer*(layer: Layer): Layer =
+  if layer != nil and layer.toplevel != nil: layer.toplevel else: layer
+
 proc setFrame*(
-    scene: Scene, current: var Layer, parent: Layer, frame: sink ShmFrame
+    scene: Scene,
+    current: var Layer,
+    parent: Layer,
+    frame: sink ShmFrame,
+    popupX = 0'i64,
+    popupY = 0'i64,
 ): bool =
   let previousBytes =
     if current == nil:
@@ -56,14 +67,22 @@ proc setFrame*(
 
   if current == nil:
     if parent == nil:
-      inc scene.nextGroup
-      current = Layer(group: scene.nextGroup)
+      current = Layer()
+      if scene.manageWindows:
+        current.bounds.x =
+          min(int64(scene.nextWindow * 48), max(0'i64, int64(scene.width) - 48))
+        current.bounds.y =
+          min(int64(scene.nextWindow * 32), max(0'i64, int64(scene.height) - 32))
+        scene.nextWindow = (scene.nextWindow + 1) mod 8
       scene.layers.add(current)
     else:
-      current = Layer(group: parent.group)
+      current = Layer(
+        toplevel: parent.rootLayer(),
+        bounds: Rect(x: parent.bounds.x + popupX, y: parent.bounds.y + popupY),
+      )
       # A popup belongs above its parent group and below later toplevels.
       var index = scene.layers.len
-      while index > 0 and scene.layers[index - 1].group > parent.group:
+      while index > 0 and scene.layers[index - 1].rootLayer() != current.toplevel:
         dec index
       when defined(nimony):
         assert index >= 0
@@ -74,6 +93,32 @@ proc setFrame*(
   current.mapped = true
   scene.bytes = retainedBytes + frameBytes
   true
+
+proc raiseWindow*(scene: Scene, layer: Layer) =
+  let root = layer.rootLayer()
+  if scene.layers.len == 0 or scene.layers[scene.layers.high].rootLayer() == root:
+    return
+  var ordered: seq[Layer] = @[]
+  for i in 0 ..< scene.layers.len:
+    if scene.layers[i].rootLayer() != root:
+      ordered.add(scene.layers[i])
+  for i in 0 ..< scene.layers.len:
+    if scene.layers[i].rootLayer() == root:
+      ordered.add(scene.layers[i])
+  scene.layers = ordered
+
+proc moveWindow*(scene: Scene, root: Layer, x, y: int64) =
+  let dx = x - root.bounds.x
+  let dy = y - root.bounds.y
+  for i in 0 ..< scene.layers.len:
+    let layer = scene.layers[i]
+    if layer.rootLayer() == root:
+      layer.bounds.x += dx
+      layer.bounds.y += dy
+      layer.x += dx
+      layer.y += dy
+      layer.originX += dx
+      layer.originY += dy
 
 proc remove*(scene: Scene, layer: var Layer) =
   if layer != nil:

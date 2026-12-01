@@ -35,6 +35,7 @@ proc newDisplayServer*(
     onCommit: CommitHandler = nil,
     experimentalXdgShell = false,
     enableInput = false,
+    manageWindows = false,
 ): DisplayServer {.lameRaises.} =
   ## Listens at an absolute socket path in an existing private runtime directory.
   ## `onCommit` runs inside `step` and observes copied attachments, including
@@ -43,11 +44,14 @@ proc newDisplayServer*(
   ## calls `repaint` when mapped surfaces can draw their next frame.
   ## `enableInput` publishes a seat fed by `sendInput`. Use it with xdg-shell
   ## so applications can map surfaces that receive focus.
+  ## `manageWindows` cascades new toplevels and enables click-to-raise and
+  ## pointer-driven move and resize when a seat is available.
   if int64(width) > high(int32) or int64(height) > high(int32):
     failWire("output dimensions exceed the Wayland integer range")
   let server = DisplayServer(
     endpoint: openDisplaySocket(socketPath),
-    scene: Scene(width: int32(width), height: int32(height)),
+    scene:
+      Scene(width: int32(width), height: int32(height), manageWindows: manageWindows),
     onCommit: onCommit,
     experimentalXdgShell: experimentalXdgShell,
   )

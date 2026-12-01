@@ -8,7 +8,7 @@ else:
   {.pragma: untypedTemplate.}
   {.pragma: lameRaises.}
 
-import std/[options, os]
+import std/[endians, options, os]
 import lame/[server, shm, transport, wire]
 import fixtures/localclient
 
@@ -25,20 +25,36 @@ const
   pointerId = 13'u32
   keyboardId = 14'u32
 
-template withSeat(display, path, body: untyped) {.untypedTemplate.} =
+template withSeatOutput(
+    display, path, width, height, manage, body: untyped
+) {.untypedTemplate.} =
   block:
     let dir = createTempDir("lame-seat-", "")
     defer:
       removeDir(dir)
     let path = dir / "display"
-    let display =
-      newDisplayServer(path, 8, 8, experimentalXdgShell = true, enableInput = true)
+    let display = newDisplayServer(
+      path,
+      width,
+      height,
+      experimentalXdgShell = true,
+      enableInput = true,
+      manageWindows = manage,
+    )
     defer:
       display.close()
     body
 
+template withSeat(display, path, body: untyped) {.untypedTemplate.} =
+  withSeatOutput(display, path, 8, 8, false):
+    body
+
 proc mapWindow(
-    peer: Transport, display: DisplayServer, width, capabilities: uint32
+    peer: Transport,
+    display: DisplayServer,
+    width, capabilities: uint32,
+    height = 1'u32,
+    color = 0'u32,
 ) {.lameRaises.} =
   let globals = peer.discover(display)
   peer.bindGlobal(globalId(globals, "wl_compositor"), "wl_compositor", compositor)
@@ -64,11 +80,13 @@ proc mapWindow(
   defer:
     file.close()
   removeFile(path)
-  var pixels = newSeq[uint32](int(width))
+  var pixels = newSeq[uint32](int(width * height))
+  for i in 0 ..< pixels.len:
+    littleEndian32(addr pixels[i], addr color)
   check file.writeBuffer(addr pixels[0], pixels.len * 4) == pixels.len * 4
   file.flushFile()
-  peer.request(shmId, 0, [pool, width * 4], [getFileHandle(file)])
-  peer.request(pool, 0, [buffer, 0, width, 1'u32, width * 4, ShmArgb8888])
+  peer.request(shmId, 0, [pool, width * height * 4], [getFileHandle(file)])
+  peer.request(pool, 0, [buffer, 0, width, height, width * 4, ShmArgb8888])
   peer.request(core, 1, [buffer, 0, 0])
   peer.request(core, 6)
   peer.request(seatId, 0, [pointerId])
@@ -109,6 +127,18 @@ proc readKeymap(peer: Transport) {.lameRaises.} =
   var contents = default(array[4, char])
   check read(fd, addr contents[0], 4) == 4
   check contents == ['m', 'a', 'p', '\0']
+
+proc installKeymap(display: DisplayServer) {.lameRaises.} =
+  let (file, path) = createTempFile("lame-keymap-", ".bin")
+  defer:
+    file.close()
+  removeFile(path)
+  let bytes = ['m', 'a', 'p', '\0']
+  check file.writeBuffer(addr bytes[0], 4) == 4
+  file.flushFile()
+  display.sendInput(
+    InputEvent(kind: keyboardKeymap, format: 1, size: 4, fd: getFileHandle(file))
+  )
 
 suite "virtual Wayland seat":
   test "send button release to the grabbed surface and then transfer pointer focus":
@@ -221,17 +251,7 @@ suite "virtual Wayland seat":
       lower.mapWindow(display, 6, caps)
       upper.mapWindow(display, 2, caps)
 
-      block:
-        let (file, path) = createTempFile("lame-keymap-", ".bin")
-        defer:
-          file.close()
-        removeFile(path)
-        let bytes = ['m', 'a', 'p', '\0']
-        check file.writeBuffer(addr bytes[0], 4) == 4
-        file.flushFile()
-        display.sendInput(
-          InputEvent(kind: keyboardKeymap, format: 1, size: 4, fd: getFileHandle(file))
-        )
+      display.installKeymap()
       lower.request(seatId, 1, [keyboardId])
       lower.exchange(display)
       lower.readKeymap()
@@ -276,3 +296,156 @@ suite "virtual Wayland seat":
       lower.receive(display)
       discard lower.event(keyboardId, 2)
       check lower.peekHeader().isNone
+
+proc point(kind: InputKind, x, y: int32): InputEvent =
+  if kind == pointerEnter:
+    InputEvent(kind: pointerEnter, x: WireFixed(x * 256), y: WireFixed(y * 256))
+  else:
+    InputEvent(kind: pointerMotion, x: WireFixed(x * 256), y: WireFixed(y * 256))
+
+proc click(display: DisplayServer, state: uint32) {.lameRaises.} =
+  display.sendInput(InputEvent(kind: pointerButton, code: 272, state: state))
+
+proc expectConfigure(
+    peer: Transport, width, height: uint32, expectedStates: openArray[uint32]
+): uint32 {.lameRaises.} =
+  let config = peer.event(toplevel, 0)
+  var pos = HeaderSize
+  check config.readUint(pos) == width
+  check config.readUint(pos) == height
+  let states = config.readArray(pos)
+  check states.len == expectedStates.len * 4
+  pos = 0
+  for i in 0 ..< expectedStates.len:
+    check states.readUint(pos) == expectedStates[i]
+  let surfaceConfig = peer.event(shell, 0)
+  pos = HeaderSize
+  surfaceConfig.readUint(pos)
+
+proc pixel(display: DisplayServer, x, y: int): uint32 {.lameRaises.} =
+  let frame = display.compose()
+  frame.pixels[y * frame.width + x]
+
+suite "nested window management":
+  test "cascade windows and click an exposed window to raise and activate it":
+    withSeatOutput(display, path, 240, 180, true):
+      const red = 0xffff0000'u32
+      const blue = 0xff0000ff'u32
+      let caps = SeatPointer or SeatKeyboard
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 120, caps, 100, red)
+      upper.mapWindow(display, 120, caps, 100, blue)
+      check display.pixel(30, 20) == red
+      check display.pixel(60, 50) == blue
+      check display.pixel(140, 50) == blue
+
+      display.installKeymap()
+      display.sendInput(point(pointerEnter, 60, 50))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      upper.receive(display)
+      let enter = upper.event(pointerId, 0)
+      var pos = HeaderSize + 8
+      check enter.readUint(pos) == 12'u32 * 256
+      check enter.readUint(pos) == 18'u32 * 256
+      discard upper.expectConfigure(0, 0, [4'u32])
+
+      display.sendInput(point(pointerMotion, 30, 20))
+      display.click(1)
+      display.click(0)
+      upper.receive(display)
+      lower.receive(display)
+      discard upper.event(pointerId, 1)
+      discard upper.expectConfigure(0, 0, [])
+      discard lower.event(pointerId, 0)
+      discard lower.expectConfigure(0, 0, [4'u32])
+      discard lower.event(pointerId, 3)
+      discard lower.event(pointerId, 3)
+      check display.pixel(60, 50) == red
+      check display.pixel(140, 50) == blue
+
+  test "anchor a top-left resize to committed geometry with later configures pending":
+    withSeatOutput(display, path, 240, 180, true):
+      const color = 0xff455667'u32
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      peer.mapWindow(display, 120, SeatPointer, 100, color)
+      display.sendInput(point(pointerEnter, 28, 24))
+      display.click(1)
+      peer.receive(display)
+      discard peer.event(pointerId, 0)
+      let button = peer.event(pointerId, 3)
+      var pos = HeaderSize
+      let pressed = button.readUint(pos)
+
+      peer.request(toplevel, 6, [seatId, pressed + 1, 5])
+      peer.exchange(display)
+      check peer.peekHeader().isNone
+      peer.request(toplevel, 6, [seatId, pressed, 5])
+      peer.exchange(display)
+      let first = peer.expectConfigure(120, 100, [3'u32])
+      discard peer.event(pointerId, 1)
+
+      display.sendInput(point(pointerMotion, 48, 36))
+      display.sendInput(point(pointerMotion, 58, 44))
+      peer.receive(display)
+      let middle = peer.expectConfigure(100, 88, [3'u32])
+      discard peer.expectConfigure(90, 80, [3'u32])
+      check display.pixel(0, 0) == color
+      check display.pixel(119, 99) == color
+
+      peer.request(pool, 0, [keyboardId, 0, 96, 82, 96'u32 * 4, ShmArgb8888])
+      peer.request(shell, 4, [middle])
+      peer.request(core, 1, [keyboardId, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(keyboardId, 0)
+      check display.pixel(23, 18) == 0
+      check display.pixel(24, 17) == 0
+      check display.pixel(24, 18) == color
+      check display.pixel(119, 99) == color
+
+      display.click(0)
+      peer.receive(display)
+      let finished = peer.expectConfigure(90, 80, [])
+      discard peer.event(pointerId, 0)
+      peer.request(shell, 4, [finished])
+      peer.request(core, 6)
+      peer.exchange(display)
+      check display.pixel(119, 99) == color
+      peer.request(shell, 4, [first])
+      peer.exchange(display)
+      let err = peer.event(1, 0)
+      pos = HeaderSize
+      check err.readUint(pos) == shell
+      check err.readUint(pos) == 4
+
+  test "commit size limits together and reject inconsistent bounds":
+    withSeatOutput(display, path, 240, 180, true):
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let peer = connectClient(path)
+      defer:
+        peer.close()
+      peer.mapWindow(display, 120, SeatPointer, 100)
+      peer.request(toplevel, 8, [80'u32, 50])
+      peer.request(toplevel, 7, [70'u32, 0])
+      peer.exchange(display)
+      check peer.peekHeader().isNone
+      peer.request(toplevel, 7, [100'u32, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      check peer.peekHeader().isNone
+      peer.request(toplevel, 7, [70'u32, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      let err = peer.event(1, 0)
+      var pos = HeaderSize
+      check err.readUint(pos) == toplevel
+      check err.readUint(pos) == 2

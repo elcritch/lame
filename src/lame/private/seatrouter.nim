@@ -17,12 +17,35 @@ proc deliver(
         c.deliverInput(event, target, serial)
         break
 
+proc updateActivation(clients: openArray[Client], surface: Layer, active: bool) =
+  let root = surface.rootLayer()
+  if root != nil:
+    for i in 0 ..< clients.len:
+      if clients[i].owns(root):
+        clients[i].updateActivation(root, active)
+        break
+
+proc updateGrab(clients: openArray[Client], seat: Seat, done: bool) =
+  let grab = seat.windowGrab
+  if grab.target != nil:
+    for i in 0 ..< clients.len:
+      if clients[i].owns(grab.target):
+        clients[i].updateWindowGrab(grab, seat.pointerX, seat.pointerY, done)
+        break
+    if done:
+      seat.windowGrab = WindowGrab()
+
 proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let previous = seat.pointerFocus
+  if seat.windowGrab.target != nil and not seat.windowGrab.target.mapped:
+    seat.windowGrab = WindowGrab()
+    seat.buttons.setLen(0)
+    seat.buttonSerial = 0
   if previous != nil and not previous.mapped:
     seat.buttons.setLen(0)
+    seat.buttonSerial = 0
   let target =
-    if seat.pointerInside:
+    if seat.pointerInside and seat.windowGrab.target == nil:
       if seat.buttons.len > 0:
         previous
       else:
@@ -53,6 +76,9 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   seat.keyboardFocus = target
   let serial = seat.nextSerial()
   clients.deliver(previous, InputEvent(kind: keyboardLeave), serial)
+  if scene.manageWindows and previous.rootLayer() != target.rootLayer():
+    clients.updateActivation(previous, false)
+    clients.updateActivation(target, true)
   if target != nil:
     seat.keyboardSerial = serial
     clients.deliver(target, InputEvent(kind: keyboardEnter, keys: seat.keys), serial)
@@ -77,6 +103,51 @@ proc trackKey(seat: Seat, code, state: uint32): bool =
   copyMem(addr seat.keys[first], addr code, 4)
   true
 
+proc resetPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
+  seat.pointerInside = false
+  seat.buttons.setLen(0)
+  seat.buttonSerial = 0
+  clients.updateGrab(seat, true)
+  refreshPointer(scene, seat, clients)
+
+proc pointerButton(
+    scene: Scene, seat: Seat, clients: openArray[Client], event: InputEvent
+) =
+  let target = seat.pointerFocus
+  let changingWindow = seat.windowGrab.target != nil
+  if not changingWindow and (target == nil or not target.mapped):
+    return
+  var index = -1
+  for i in 0 ..< seat.buttons.len:
+    if seat.buttons[i] == event.code:
+      index = i
+      break
+  if event.state == 1 and index < 0:
+    seat.buttons.add(event.code)
+    if not changingWindow:
+      if scene.manageWindows:
+        scene.raiseWindow(target)
+      seat.selected = target
+      refreshKeyboard(scene, seat, clients)
+  elif event.state == 0 and index >= 0:
+    seat.buttons.delete(index)
+    if seat.serialButton == event.code:
+      seat.buttonSerial = 0
+  else:
+    return
+  if changingWindow:
+    if seat.buttons.len == 0:
+      clients.updateGrab(seat, true)
+  else:
+    let serial = seat.nextSerial()
+    if event.state == 1:
+      seat.buttonSerial = serial
+      seat.serialButton = event.code
+      seat.buttonX = seat.pointerX
+      seat.buttonY = seat.pointerY
+    clients.deliver(target, event, serial)
+  refreshPointer(scene, seat, clients)
+
 proc routeInput*(
     scene: Scene, seat: Seat, clients: openArray[Client], event: InputEvent
 ) {.lameRaises.} =
@@ -88,9 +159,7 @@ proc routeInput*(
     seat.capabilities = capabilities
     seat.supported = seat.supported or capabilities
     if (capabilities and SeatPointer) == 0:
-      seat.pointerInside = false
-      seat.buttons.setLen(0)
-      refreshPointer(scene, seat, clients)
+      resetPointer(scene, seat, clients)
     if (capabilities and SeatKeyboard) == 0:
       seat.keyboardInside = false
       seat.keys.setLen(0)
@@ -109,33 +178,16 @@ proc routeInput*(
     let previous = seat.pointerFocus
     seat.pointerX = event.x
     seat.pointerY = event.y
+    if seat.windowGrab.target != nil:
+      clients.updateGrab(seat, false)
     refreshPointer(scene, seat, clients)
     if event.kind == pointerMotion and seat.pointerFocus == previous:
       clients.deliver(previous, event)
     refreshKeyboard(scene, seat, clients)
   of pointerLeave:
-    seat.pointerInside = false
-    seat.buttons.setLen(0)
-    refreshPointer(scene, seat, clients)
+    resetPointer(scene, seat, clients)
   of pointerButton:
-    let target = seat.pointerFocus
-    if target == nil or not target.mapped:
-      return
-    var index = -1
-    for i in 0 ..< seat.buttons.len:
-      if seat.buttons[i] == event.code:
-        index = i
-        break
-    if event.state == 1 and index < 0:
-      seat.buttons.add(event.code)
-      seat.selected = target
-      refreshKeyboard(scene, seat, clients)
-    elif event.state == 0 and index >= 0:
-      seat.buttons.delete(index)
-    else:
-      return
-    clients.deliver(target, event, seat.nextSerial())
-    refreshPointer(scene, seat, clients)
+    pointerButton(scene, seat, clients, event)
   of pointerAxis:
     clients.deliver(seat.pointerFocus, event)
   of keyboardKeymap:

@@ -41,7 +41,12 @@ func scaleCoordinate(position: WireFixed, source, destination: int): WireFixed =
 proc run() {.lameRaises.} =
   let path = downstreamPath()
   let display = newDisplayServer(
-    path, width, height, experimentalXdgShell = true, enableInput = true
+    path,
+    width,
+    height,
+    experimentalXdgShell = true,
+    enableInput = true,
+    manageWindows = true,
   )
   defer:
     display.close()

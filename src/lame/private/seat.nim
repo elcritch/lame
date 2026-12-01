@@ -8,7 +8,7 @@ else:
 
 import std/oserrors
 import ../[input, wire]
-import ./[oscompat, scene]
+import ./[oscompat, scene, xdgshell]
 include ./errorpragmas
 
 type
@@ -17,6 +17,12 @@ type
     format, size: uint32
 
   Keymap = ref KeymapStorage
+
+  WindowGrab* = object
+    target*: Layer
+    edges*: uint32 ## Zero represents an interactive move.
+    pointerX*, pointerY*: int64
+    bounds*: Rect
 
   Seat* = ref object
     capabilities*, supported*: uint32
@@ -27,6 +33,9 @@ type
     keys*: seq[byte]
     modifiers*: InputEvent
     serial, pointerSerial*, keyboardSerial*: uint32
+    buttonSerial*, serialButton*: uint32
+    buttonX*, buttonY*: WireFixed
+    windowGrab*: WindowGrab
     keymap: Keymap
 
 proc `=destroy`(map: KeymapStorage) =

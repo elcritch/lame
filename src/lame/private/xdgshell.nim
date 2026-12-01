@@ -1,4 +1,4 @@
-## Initial xdg-toplevel configure, mapping, and remapping.
+## xdg-shell configure state, mapping, and popup geometry.
 
 type
   Rect* = object
@@ -10,9 +10,21 @@ type
     readyToMap
     mapped
 
+  WindowConfigure* = object
+    width*, height*: int32
+    resizing*, activated*: bool
+    anchorRight*, anchorBottom*: bool
+    right*, bottom*: int64
+    positionGeneration*: uint32
+
+  Configure = object
+    serial: uint32
+    window: WindowConfigure
+
   XdgMapping* = object
     phase: MappingPhase
-    serial: uint32 # Only the initial configure can be outstanding.
+    pending: seq[Configure]
+    acknowledged: WindowConfigure
 
 const
   XdgRole* = 0'u32
@@ -24,6 +36,11 @@ const
   XdgInvalidSerial* = 4'u32
   XdgInvalidSize* = 5'u32
   XdgDefunctRole* = 6'u32
+  XdgInvalidResizeEdge* = 0'u32
+  XdgInvalidToplevelSize* = 2'u32
+  XdgStateResizing* = 3'u32
+  XdgStateActivated* = 4'u32
+  MaxPendingConfigures* = 256
 
 func needsConfigure*(mapping: XdgMapping): bool {.inline.} =
   mapping.phase == awaitingCommit
@@ -34,14 +51,31 @@ func canAttach*(mapping: XdgMapping): bool {.inline.} =
 func isMapped*(mapping: XdgMapping): bool {.inline.} =
   mapping.phase == mapped
 
-proc sentConfigure*(mapping: var XdgMapping, serial: uint32) =
-  mapping = XdgMapping(phase: awaitingAck, serial: serial)
+func canConfigure*(mapping: XdgMapping): bool =
+  mapping.pending.len < MaxPendingConfigures
+
+proc sentConfigure*(
+    mapping: var XdgMapping, serial: uint32, window = WindowConfigure()
+) =
+  mapping.pending.add(Configure(serial: serial, window: window))
+  if mapping.phase == awaitingCommit:
+    mapping.phase = awaitingAck
 
 proc acknowledge*(mapping: var XdgMapping, serial: uint32): bool =
-  if mapping.phase != awaitingAck or serial != mapping.serial:
-    return false
-  mapping = XdgMapping(phase: readyToMap)
-  true
+  for i in 0 ..< mapping.pending.len:
+    if mapping.pending[i].serial == serial:
+      mapping.acknowledged = mapping.pending[i].window
+      for j in i + 1 ..< mapping.pending.len:
+        mapping.pending[j - i - 1] = mapping.pending[j]
+      mapping.pending.setLen(mapping.pending.len - i - 1)
+      if mapping.phase == awaitingAck:
+        mapping.phase = readyToMap
+      return true
+  false
+
+proc takeConfigure*(mapping: var XdgMapping): WindowConfigure =
+  result = mapping.acknowledged
+  mapping.acknowledged = WindowConfigure()
 
 proc commitBuffer*(mapping: var XdgMapping, hasBuffer: bool) =
   if hasBuffer:

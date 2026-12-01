@@ -47,6 +47,9 @@ type
     popupRole
     cursorRole
 
+  SizeLimits = object
+    minWidth, minHeight, maxWidth, maxHeight: int32
+
   Resource = ref object
     id, version: uint32
     case kind: Kind
@@ -67,7 +70,7 @@ type
       mapping: XdgMapping
       pendingGeometry, geometry: Option[Rect]
       content: Rect
-      windowX, windowY: int64
+      popupX, popupY: int64
       layer: Layer
       identity: SurfaceIdentity
       pendingInputRegion, activeInputRegion: InputRegion
@@ -78,6 +81,8 @@ type
       wmBase, coreSurface: Resource
     of xdgToplevel, xdgPopup:
       shellSurface: Resource
+      window: WindowConfigure
+      limits, pendingLimits: SizeLimits
       popupParent, popupRoot: Resource
       popupRules: XdgPositioner
       dismissed: bool
@@ -213,9 +218,9 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
     discard
 
 func windowGeometry(core: Resource): Rect =
-  core.geometry.get(core.content)
+  intersect(core.content, core.geometry.get(core.content))
 
-proc applyGeometry(core: Resource) {.lameRaises.} =
+proc applyGeometry(c: Client, core: Resource) {.lameRaises.} =
   if core.layer != nil:
     if core.pendingGeometry.isSome:
       let bounds = intersect(core.content, core.pendingGeometry.get)
@@ -223,20 +228,42 @@ proc applyGeometry(core: Resource) {.lameRaises.} =
         fail(
           core.xdgSurfaceId, XdgInvalidSize, "window geometry falls outside the buffer"
         )
-      core.geometry = some(bounds)
+      core.geometry = core.pendingGeometry
       core.pendingGeometry = default(Option[Rect])
     let bounds = core.windowGeometry()
-    core.layer.x = core.windowX + core.content.x - bounds.x
-    core.layer.y = core.windowY + core.content.y - bounds.y
-    core.layer.originX = core.windowX - bounds.x
-    core.layer.originY = core.windowY - bounds.y
-    core.layer.inputRegion = core.activeInputRegion
+    let configured = core.mapping.takeConfigure()
+    let layer = core.layer
+    if configured.positionGeneration == layer.positionGeneration and
+        (configured.anchorRight or configured.anchorBottom):
+      let x =
+        if configured.anchorRight:
+          configured.right - bounds.width
+        else:
+          layer.bounds.x
+      let y =
+        if configured.anchorBottom:
+          configured.bottom - bounds.height
+        else:
+          layer.bounds.y
+      c.scene.moveWindow(layer, x, y)
+    layer.bounds.width = bounds.width
+    layer.bounds.height = bounds.height
+    layer.x = layer.bounds.x + core.content.x - bounds.x
+    layer.y = layer.bounds.y + core.content.y - bounds.y
+    layer.originX = layer.bounds.x - bounds.x
+    layer.originY = layer.bounds.y - bounds.y
+    layer.inputRegion = core.activeInputRegion
+    if configured.width > 0 and not configured.resizing and
+        configured.positionGeneration == layer.positionGeneration:
+      let role = c.objects.getOrDefault(core.roleId)
+      if role != nil and role.kind == xdgToplevel and not role.window.resizing:
+        role.window = WindowConfigure(activated: role.window.activated)
 
 proc commitAttachment(
     c: Client, resource: Resource, parent: Layer, onCommit: CommitHandler
 ) {.lameRaises.} =
   if not resource.attaching:
-    resource.applyGeometry()
+    c.applyGeometry(resource)
     return
   let attached = resource.pendingBuffer
   var commit =
@@ -260,10 +287,12 @@ proc commitAttachment(
         width: int64(frame.width),
         height: int64(frame.height),
       )
-      if not c.scene.setFrame(resource.layer, parent, frame):
+      if not c.scene.setFrame(
+        resource.layer, parent, frame, resource.popupX, resource.popupY
+      ):
         fail(1, 2, "display surface memory limit reached")
       resource.layer.identity = resource.identity
-      resource.applyGeometry()
+      c.applyGeometry(resource)
     if live:
       c.send encodeWlBufferRelease(attached.id)
   resource.hasBuffer = attached != nil
@@ -323,33 +352,11 @@ proc requireTopmost(c: Client, popup: Resource, mappedOnly = false) {.lameRaises
         popup.shellSurface.wmBase.id, XdgNotTopmostPopup, "popup is below another popup"
       )
 
-proc sendConfigure(c: Client, core, popup: Resource) {.lameRaises.} =
-  if popup == nil:
-    c.send encodeXdgToplevelConfigure(core.roleId, 0, 0, [])
-  else:
-    let parent = popup.popupParent
-    let wmId = popup.shellSurface.wmBase.id
-    if not parent.mapping.isMapped:
-      fail(wmId, XdgInvalidPopupParent, "popup parent must be mapped")
-    let geometry = parent.windowGeometry()
-    if not popup.popupRules.anchorFits(geometry):
-      fail(
-        wmId, XdgInvalidPositioner, "popup anchor rectangle falls outside its parent"
-      )
-
-    let rect = popup.popupRules.placePopup(
-      parent.windowX, parent.windowY, c.scene.width, c.scene.height
-    )
-    if not rect.adjacent(geometry) or rect.x < int64(low(int32)) or
-        rect.x > int64(high(int32)) or rect.y < int64(low(int32)) or
-        rect.y > int64(high(int32)):
-      fail(wmId, XdgInvalidPositioner, "popup placement must touch its parent")
-    core.windowX = parent.windowX + rect.x
-    core.windowY = parent.windowY + rect.y
-    c.send encodeXdgPopupConfigure(
-      popup.id, int32(rect.x), int32(rect.y), int32(rect.width), int32(rect.height)
-    )
-
+proc sendSurfaceConfigure(
+    c: Client, core: Resource, window = WindowConfigure()
+) {.lameRaises.} =
+  if not core.mapping.canConfigure():
+    fail(1, 2, "too many outstanding xdg_surface configures")
   if c.seat == nil:
     inc c.configureSerial
     if c.configureSerial == 0:
@@ -357,7 +364,56 @@ proc sendConfigure(c: Client, core, popup: Resource) {.lameRaises.} =
   else:
     c.configureSerial = c.seat.nextSerial()
   c.send encodeXdgSurfaceConfigure(core.xdgSurfaceId, c.configureSerial)
-  core.mapping.sentConfigure(c.configureSerial)
+  core.mapping.sentConfigure(c.configureSerial, window)
+
+proc sendToplevelConfigure(c: Client, role: Resource) {.lameRaises.} =
+  let core = role.shellSurface.coreSurface
+  if not core.mapping.canConfigure():
+    fail(1, 2, "too many outstanding xdg_surface configures")
+  let window = role.window
+  var states = default(array[8, byte])
+  var count = 0
+  if window.resizing:
+    let state = XdgStateResizing
+    copyMem(addr states[count], addr state, sizeof(state))
+    count += sizeof(state)
+  if window.activated:
+    let state = XdgStateActivated
+    copyMem(addr states[count], addr state, sizeof(state))
+    count += sizeof(state)
+  c.send encodeXdgToplevelConfigure(
+    role.id, window.width, window.height, states.toOpenArray(0, count - 1)
+  )
+  c.sendSurfaceConfigure(core, window)
+
+proc sendPopupConfigure(c: Client, core, popup: Resource) {.lameRaises.} =
+  let parent = popup.popupParent
+  let wmId = popup.shellSurface.wmBase.id
+  if not parent.mapping.isMapped:
+    fail(wmId, XdgInvalidPopupParent, "popup parent must be mapped")
+  let geometry = parent.windowGeometry()
+  if not popup.popupRules.anchorFits(geometry):
+    fail(wmId, XdgInvalidPositioner, "popup anchor rectangle falls outside its parent")
+  let rect = popup.popupRules.placePopup(
+    parent.layer.bounds.x, parent.layer.bounds.y, c.scene.width, c.scene.height
+  )
+  if not rect.adjacent(geometry) or rect.x < int64(low(int32)) or
+      rect.x > int64(high(int32)) or rect.y < int64(low(int32)) or
+      rect.y > int64(high(int32)):
+    fail(wmId, XdgInvalidPositioner, "popup placement must touch its parent")
+  core.popupX = rect.x
+  core.popupY = rect.y
+  c.send encodeXdgPopupConfigure(
+    popup.id, int32(rect.x), int32(rect.y), int32(rect.width), int32(rect.height)
+  )
+  c.sendSurfaceConfigure(core)
+
+proc commitSizeLimits(role: Resource) {.lameRaises.} =
+  let bounds = role.pendingLimits
+  if (bounds.maxWidth > 0 and bounds.maxWidth < bounds.minWidth) or
+      (bounds.maxHeight > 0 and bounds.maxHeight < bounds.minHeight):
+    fail(role.id, XdgInvalidToplevelSize, "maximum size is smaller than minimum size")
+  role.limits = bounds
 
 proc commitSurface(
     c: Client, resource: Resource, onCommit: CommitHandler
@@ -370,14 +426,16 @@ proc commitSurface(
   if resource.xdgSurfaceId != 0:
     if resource.roleId == 0:
       fail(resource.xdgSurfaceId, XdgNotConstructed, "xdg_surface has no role object")
-    let popup =
-      if resource.role == popupRole:
-        c.lookup(resource.roleId)
-      else:
-        nil
+    let role = c.lookup(resource.roleId)
+    let popup = if resource.role == popupRole: role else: nil
     if popup == nil or not popup.dismissed:
+      if popup == nil:
+        role.commitSizeLimits()
       if resource.mapping.needsConfigure:
-        c.sendConfigure(resource, popup)
+        if popup == nil:
+          c.sendToplevelConfigure(role)
+        else:
+          c.sendPopupConfigure(resource, popup)
       elif resource.attaching:
         if resource.pendingBuffer == nil:
           if resource.mapping.isMapped:
@@ -388,6 +446,9 @@ proc commitSurface(
               resource.attaching = true
             else:
               c.unmap(resource)
+              role.window = WindowConfigure()
+              role.limits = SizeLimits()
+              role.pendingLimits = SizeLimits()
         else:
           if popup != nil:
             if not popup.popupParent.mapping.isMapped:
@@ -582,6 +643,40 @@ proc destroyRole(c: Client, resource: Resource) {.lameRaises.} =
   c.retireFrameCallbacks(core)
   c.retire(resource.id)
 
+proc startWindowGrab(
+    c: Client, role: Resource, seatId, serial, edges: uint32
+) {.lameRaises.} =
+  let bound = c.lookup(seatId)
+  if bound.kind != inputSeat:
+    fail(1, 1, "window grab requires a wl_seat")
+  let seat = c.seat
+  let target = role.shellSurface.coreSurface.layer
+  if not c.scene.manageWindows or seat == nil or target == nil or serial == 0 or
+      serial != seat.buttonSerial or seat.buttons.len == 0 or
+      seat.pointerFocus.rootLayer() != target or seat.windowGrab.target != nil:
+    return
+  seat.buttonSerial = 0
+  inc target.positionGeneration
+  seat.windowGrab = WindowGrab(
+    target: target,
+    edges: edges,
+    bounds: target.bounds,
+    pointerX: int64(int32(seat.buttonX)) shr 8,
+    pointerY: int64(int32(seat.buttonY)) shr 8,
+  )
+  let active = role.window.activated
+  role.window = WindowConfigure(activated: active)
+  if edges != 0:
+    role.window.resizing = true
+    role.window.width = int32(target.bounds.width)
+    role.window.height = int32(target.bounds.height)
+    role.window.anchorRight = (edges and 4) != 0
+    role.window.anchorBottom = (edges and 1) != 0
+    role.window.right = target.bounds.x + target.bounds.width
+    role.window.bottom = target.bounds.y + target.bounds.height
+    role.window.positionGeneration = target.positionGeneration
+    c.sendToplevelConfigure(role)
+
 proc handleXdgToplevel(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
@@ -593,6 +688,30 @@ proc handleXdgToplevel(
     discard packet.decode(decodeXdgToplevelSetTitle)
   of "set_app_id":
     discard packet.decode(decodeXdgToplevelSetAppId)
+  of "set_min_size":
+    let req = packet.decode(decodeXdgToplevelSetMinSize)
+    if req.width < 0 or req.height < 0:
+      fail(resource.id, XdgInvalidToplevelSize, "minimum size must be nonnegative")
+    resource.pendingLimits.minWidth = req.width
+    resource.pendingLimits.minHeight = req.height
+  of "set_max_size":
+    let req = packet.decode(decodeXdgToplevelSetMaxSize)
+    if req.width < 0 or req.height < 0:
+      fail(resource.id, XdgInvalidToplevelSize, "maximum size must be nonnegative")
+    resource.pendingLimits.maxWidth = req.width
+    resource.pendingLimits.maxHeight = req.height
+  of "move":
+    let req = packet.decode(decodeXdgToplevelMove)
+    c.startWindowGrab(resource, req.seat, req.serial, 0)
+  of "resize":
+    let req = packet.decode(decodeXdgToplevelResize)
+    case req.edges
+    of 0:
+      discard
+    of 1, 2, 4, 5, 6, 8, 9, 10:
+      c.startWindowGrab(resource, req.seat, req.serial, req.edges)
+    else:
+      fail(resource.id, XdgInvalidResizeEdge, "invalid resize edge")
   else:
     fail(1, 1, "unsupported experimental xdg_toplevel request")
 
@@ -630,6 +749,88 @@ proc close*(c: Client) =
 func owns*(c: Client, target: Layer): bool =
   target != nil and target.identity != nil and target.identity.alive and
     target.identity.clientId == c.id and not c.closing
+
+func toplevelAt(c: Client, layer: Layer): Resource =
+  if not c.owns(layer) or not layer.mapped:
+    return nil
+  let core = c.objects.getOrDefault(layer.identity.surfaceId)
+  if core != nil and core.kind == surface and core.layer == layer and
+      core.role == toplevelRole:
+    return c.objects.getOrDefault(core.roleId)
+  nil
+
+proc dropClient(c: Client) =
+  c.closing = true
+  c.clearMapped()
+
+proc updateActivation*(c: Client, layer: Layer, active: bool) =
+  let role = c.toplevelAt(layer)
+  if role != nil and role.window.activated != active:
+    role.window.activated = active
+    try:
+      c.sendToplevelConfigure(role)
+    except LameError:
+      c.dropClient()
+
+func resizeDimension(size: int64, low, high, output: int32): int32 =
+  let minimum = min(output, max(low, 1))
+  let maximum =
+    if high == 0:
+      output
+    else:
+      min(high, output)
+  int32(clamp(size, int64(minimum), int64(max(minimum, maximum))))
+
+proc updateWindowGrab*(c: Client, grab: WindowGrab, x, y: WireFixed, done: bool) =
+  let layer = grab.target
+  let role = c.toplevelAt(layer)
+  if role == nil:
+    return
+  let dx = (int64(int32(x)) shr 8) - grab.pointerX
+  let dy = (int64(int32(y)) shr 8) - grab.pointerY
+  if grab.edges == 0:
+    let visibleX = min(32'i64, min(layer.bounds.width, int64(c.scene.width)))
+    let visibleY = min(24'i64, min(layer.bounds.height, int64(c.scene.height)))
+    c.scene.moveWindow(
+      layer,
+      clamp(
+        grab.bounds.x + dx,
+        visibleX - layer.bounds.width,
+        int64(c.scene.width) - visibleX,
+      ),
+      clamp(grab.bounds.y + dy, 0'i64, int64(c.scene.height) - visibleY),
+    )
+    return
+  var width = grab.bounds.width
+  var height = grab.bounds.height
+  if (grab.edges and 4) != 0:
+    width -= dx
+  elif (grab.edges and 8) != 0:
+    width += dx
+  if (grab.edges and 1) != 0:
+    height -= dy
+  elif (grab.edges and 2) != 0:
+    height += dy
+  let bounds = role.limits
+  let w =
+    if (grab.edges and 12) != 0:
+      resizeDimension(width, bounds.minWidth, bounds.maxWidth, c.scene.width)
+    else:
+      int32(width)
+  let h =
+    if (grab.edges and 3) != 0:
+      resizeDimension(height, bounds.minHeight, bounds.maxHeight, c.scene.height)
+    else:
+      int32(height)
+  if not done and role.window.width == w and role.window.height == h:
+    return
+  role.window.width = w
+  role.window.height = h
+  role.window.resizing = not done
+  try:
+    c.sendToplevelConfigure(role)
+  except LameError:
+    c.dropClient()
 
 proc sendDevice(
     c: Client, id: uint32, event: InputEvent, target: Layer, serial: uint32
@@ -686,8 +887,7 @@ proc deliverInput*(c: Client, event: InputEvent, target: Layer, serial: uint32) 
       for i in 0 ..< c.keyboards.len:
         c.sendDevice(c.keyboards[i], event, target, serial)
   except LameError:
-    c.closing = true
-    c.clearMapped()
+    c.dropClient()
 
 proc handleSeat(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
