@@ -434,7 +434,13 @@ proc drawTexture(renderer: Renderer, layer: Layer) =
   if layer.image != nil:
     let (width, height) = layer.surfaceDimensions()
     renderer.drawImage(
-      layer.image, layer.x, layer.y, int32(width), int32(height), layer.scale, layer.transform
+      layer.image,
+      layer.x,
+      layer.y,
+      int32(width),
+      int32(height),
+      layer.scale,
+      layer.transform,
     )
 
 proc drawTextures*(scene: Scene) =

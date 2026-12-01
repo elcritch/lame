@@ -4,7 +4,9 @@ when not (defined(nimony) and (defined(linux) or defined(bsd))):
   {.error: "Build this standalone example with Nimony's C backend on Linux or BSD.".}
 
 {.feature: "assumeSync".}
+{.passC: "-DLAME_GPU".}
 {.compile("kms/output.c", "-Wall -Wextra").}
+{.compile("kms/renderer.c", "-Wall -Wextra").}
 {.compile("kms/session.c", "-Wall -Wextra").}
 {.passC: "-Iexamples".}
 
@@ -12,6 +14,7 @@ import std/[cmdline, envvars, monotimes, oserrors, strutils, syncio, times, vola
 from std/posix/posix import O_RDONLY
 import lame/[server, shm, wire]
 import lame/private/[oscompat, posixcompat]
+import ./kms/renderer
 include ../src/lame/private/errorpragmas
 
 type
@@ -67,6 +70,15 @@ proc keymap(
 ): cint {.importc: "lame_session_keymap".}
 
 proc canPresent(session: ptr Session): cint {.importc: "lame_session_can_present".}
+proc getRenderer(
+  session: ptr Session
+): nil ptr NativeRenderer {.importc: "lame_session_renderer".}
+
+proc beginGpu(session: ptr Session): cint {.importc: "lame_session_begin_gpu".}
+proc presentGpu(
+  session: ptr Session, cursorX, cursorY: cint
+): cint {.importc: "lame_session_present_gpu".}
+
 proc present(
   session: ptr Session, pixels: ptr uint32, cursorX, cursorY: cint
 ): cint {.importc: "lame_session_present".}
@@ -300,6 +312,10 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   defer:
     display.close()
 
+  let nativeRenderer = session.getRenderer()
+  if nativeRenderer != nil:
+    display.setRenderer(nativeRenderer.backend())
+
   var refreshMilliHz = 0'u32
   session.outputMode(outputWidth, outputHeight, refreshMilliHz)
   display.applyOutputMode(outputWidth, outputHeight, refreshMilliHz)
@@ -363,9 +379,14 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       let revision = display.sceneRevision()
       let epoch = session.outputEpoch()
       if revision != lastRevision or epoch != lastEpoch or x != lastX or y != lastY:
-        if revision != lastRevision:
-          cachedFrame = display.compose()
-        session.present(addr cachedFrame.pixels[0], x, y).check(session)
+        if nativeRenderer != nil:
+          session.beginGpu().check(session)
+          display.drawTextures()
+          session.presentGpu(x, y).check(session)
+        else:
+          if revision != lastRevision:
+            cachedFrame = display.compose()
+          session.present(addr cachedFrame.pixels[0], x, y).check(session)
         lastRevision = revision
         lastEpoch = epoch
         lastX = x
