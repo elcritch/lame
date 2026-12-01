@@ -116,6 +116,15 @@ proc acceptClients(server: DisplayServer) {.lameRaises.} =
         server.nextClient, peer, server.scene, server.experimentalXdgShell, server.seat
       )
 
+proc enableRelativePointer*(server: DisplayServer) {.lameRaises.} =
+  ## Publishes relative pointer objects before accepting clients. The host
+  ## delivers accelerated and unaccelerated deltas with `pointerRelativeMotion`.
+  if server.endpoint.fd < 0 or server.seat == nil or server.nextClient != 0:
+    failWire(
+      "enable relative pointer motion before accepting clients on an input display"
+    )
+  server.scene.relativePointerEnabled = true
+
 proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
   ## Routes host events to the virtual seat. Pointer coordinates use output
   ## pixels in Wayland fixed-point units. Call this from the display event loop.

@@ -26,6 +26,10 @@ type
     kind: cint
     time, capabilities, code, state: uint32
     x, y: int32
+    relativeTime {.importc: "relative_time".}: uint64
+    dx, dy: int32
+    dxUnaccel {.importc: "dx_unaccel".}: int32
+    dyUnaccel {.importc: "dy_unaccel".}: int32
     depressed, latched, locked, group: uint32
 
   NativePresentation {.
@@ -230,6 +234,15 @@ proc dispatchInput(
       display.sendInput(
         InputEvent(kind: pointerMotion, motionTime: event.time, x: input.x, y: input.y)
       )
+      if event.relativeTime != 0:
+        display.sendInput InputEvent(
+          kind: pointerRelativeMotion,
+          motionUsec: event.relativeTime,
+          dx: WireFixed(event.dx),
+          dy: WireFixed(event.dy),
+          dxUnaccel: WireFixed(event.dxUnaccel),
+          dyUnaccel: WireFixed(event.dyUnaccel),
+        )
     elif event.kind == buttonEvent:
       display.sendInput(
         InputEvent(
@@ -331,6 +344,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   )
   defer:
     display.close()
+  display.enableRelativePointer()
 
   let clock = session.presentationClock()
   if clock >= 0:

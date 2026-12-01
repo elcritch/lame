@@ -1082,6 +1082,30 @@ const interfaces* = [
     ],
     events: @[
     ]),
+  InterfaceInfo(name: "zwp_relative_pointer_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_relative_pointer", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_relative_pointer_v1"),
+        ArgumentInfo(name: "pointer", kind: akObject, interfaceName: "wl_pointer"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zwp_relative_pointer_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "relative_motion", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "utime_hi", kind: akUint),
+        ArgumentInfo(name: "utime_lo", kind: akUint),
+        ArgumentInfo(name: "dx", kind: akFixed),
+        ArgumentInfo(name: "dy", kind: akFixed),
+        ArgumentInfo(name: "dx_unaccel", kind: akFixed),
+        ArgumentInfo(name: "dy_unaccel", kind: akFixed),
+      ]),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1140,6 +1164,8 @@ func interfaceIndex(name: string): int =
   of "zwp_idle_inhibitor_v1": 51
   of "xdg_wm_dialog_v1": 52
   of "xdg_dialog_v1": 53
+  of "zwp_relative_pointer_manager_v1": 54
+  of "zwp_relative_pointer_v1": 55
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -3608,3 +3634,46 @@ proc decodeXdgDialogV1UnsetModal*(bytes: openArray[byte], fds: openArray[cint] =
   let pos = startRequest(bytes, fds, 2, 0)
   result = XdgDialogV1UnsetModalRequest()
   finishRequest(bytes, pos)
+
+type ZwpRelativePointerManagerV1DestroyRequest* = object
+
+proc decodeZwpRelativePointerManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpRelativePointerManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpRelativePointerManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpRelativePointerManagerV1GetRelativePointerRequest* = object
+  id*: uint32
+  pointer*: uint32
+
+proc decodeZwpRelativePointerManagerV1GetRelativePointer*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpRelativePointerManagerV1GetRelativePointerRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpRelativePointerManagerV1GetRelativePointerRequest()
+  result.id = readObjectId(bytes, pos)
+  result.pointer = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpRelativePointerV1DestroyRequest* = object
+
+proc decodeZwpRelativePointerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpRelativePointerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpRelativePointerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpRelativePointerV1RelativeMotion*(
+  objectId: uint32,
+  utimeHi: uint32,
+  utimeLo: uint32,
+  dx: WireFixed,
+  dy: WireFixed,
+  dxUnaccel: WireFixed,
+  dyUnaccel: WireFixed
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(utimeHi)
+  result.addUint(utimeLo)
+  result.addUint(cast[uint32](int32(dx)))
+  result.addUint(cast[uint32](int32(dy)))
+  result.addUint(cast[uint32](int32(dxUnaccel)))
+  result.addUint(cast[uint32](int32(dyUnaccel)))
+  result.finishMessage()

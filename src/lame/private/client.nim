@@ -53,6 +53,8 @@ type
     xdgDecoration = "zxdg_toplevel_decoration_v1"
     xdgDialogManager = "xdg_wm_dialog_v1"
     xdgDialog = "xdg_dialog_v1"
+    relativePointerManager = "zwp_relative_pointer_manager_v1"
+    relativePointer = "zwp_relative_pointer_v1"
     subcompositor = "wl_subcompositor"
     subsurface = "wl_subsurface"
     dmaBufGlobal = "zwp_linux_dmabuf_v1"
@@ -111,6 +113,8 @@ type
       params: DmaBufParams
     of inputPointer, inputKeyboard:
       listening: bool
+    of relativePointer:
+      relativePointerBase: Resource
     of dataSource, dataOffer, primarySource, primaryOffer:
       transferSource: DataSource
       dragOffer: DragOffer
@@ -211,6 +215,7 @@ type
     advertisedSelection, advertisedPrimarySelection: DataSource
     selectionSerials: array[64, uint32]
     shortcutInhibitors: seq[Resource]
+    relativePointers: seq[Resource]
     nextSelectionSerial, pendingDmaBufPlanes: int
 
 when defined(nimony):
@@ -227,6 +232,7 @@ const
     dmaBufGlobal, activationGlobal, singlePixelManager, xdgDecorationManager,
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
     shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
+    relativePointerManager,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -413,6 +419,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.experimentalXdgShell and c.seat != nil and c.scene.manageWindows
   of shortcutManager:
     c.seat != nil and c.scene.manageWindows
+  of relativePointerManager:
+    c.scene.relativePointerEnabled
   of inputSeat, dataManager, primaryManager:
     c.seat != nil
   of dmaBufGlobal:
@@ -2090,6 +2098,8 @@ proc sendDevice(
     c.send encodeWlKeyboardModifiers(
       id, serial, event.depressed, event.latched, event.locked, event.group
     )
+  of pointerRelativeMotion:
+    return
   if device.kind == inputPointer and device.version >= 5:
     c.send encodeWlPointerFrame(id)
   if serial != 0 and c.experimentalXdgShell and c.scene.manageWindows and
@@ -2110,6 +2120,18 @@ proc sendDevice(
     c.selectionSerials[c.nextSelectionSerial] = serial
     c.nextSelectionSerial = (c.nextSelectionSerial + 1) mod c.selectionSerials.len
 
+proc deliverRelativeMotion(c: Client, event: InputEvent) {.lameRaises.} =
+  let highTime = uint32(event.motionUsec shr 32)
+  let lowTime = uint32(event.motionUsec and uint64(high(uint32)))
+  for i in 0 ..< c.relativePointers.len:
+    let relative = c.relativePointers[i]
+    let pointer = relative.relativePointerBase
+    if pointer.listening and c.objects.getOrDefault(pointer.id) == pointer:
+      c.send encodeZwpRelativePointerV1RelativeMotion(
+        relative.id, highTime, lowTime, event.dx, event.dy, event.dxUnaccel,
+        event.dyUnaccel,
+      )
+
 proc deliverInput*(c: Client, event: InputEvent, target: Layer, serial: uint32) =
   if c.closing:
     return
@@ -2128,6 +2150,8 @@ proc deliverInput*(c: Client, event: InputEvent, target: Layer, serial: uint32) 
       for i in 0 ..< c.pointers.len:
         if c.pointers[i].listening:
           c.sendDevice(c.pointers[i], event, target, serial)
+    of pointerRelativeMotion:
+      c.deliverRelativeMotion(event)
     else:
       for i in 0 ..< c.keyboards.len:
         if c.keyboards[i].listening:
@@ -3364,6 +3388,20 @@ proc dispatch(
     if layer != nil:
       layer.shortcutsInhibited = false
     c.shortcutInhibitors.removeDevice(resource.id)
+    c.retire(resource.id)
+  of relativePointerManager:
+    if name == "destroy":
+      discard packet.decode(decodeZwpRelativePointerManagerV1Destroy)
+      c.retire(resource.id)
+    else:
+      let req = packet.decode(decodeZwpRelativePointerManagerV1GetRelativePointer)
+      let pointer = c.nullable(req.pointer, inputPointer)
+      let relative = c.register(req.id, relativePointer)
+      relative.relativePointerBase = pointer
+      c.relativePointers.add(relative)
+  of relativePointer:
+    discard packet.decode(decodeZwpRelativePointerV1Destroy)
+    c.relativePointers.removeDevice(resource.id)
     c.retire(resource.id)
   of primaryManager:
     c.handlePrimaryManager(resource, name, packet)

@@ -20,6 +20,8 @@ struct lame_input_event {
   int kind;
   uint32_t time, capabilities, code, state;
   int32_t x, y;
+  uint64_t relative_time;
+  int32_t dx, dy, dx_unaccel, dy_unaccel;
   uint32_t depressed, latched, locked, group;
 };
 

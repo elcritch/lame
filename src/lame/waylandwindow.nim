@@ -35,6 +35,7 @@ include ./private/errorpragmas
 const
   Display = 1'u32
   IdleInhibitInterface = "zwp_idle_inhibit_manager_v1"
+  RelativePointerInterface = "zwp_relative_pointer_manager_v1"
 
 type
   Buffer = object
@@ -52,6 +53,7 @@ type
     registry, sync, compositor, shm, wmBase, surface, shell, toplevel, callback: uint32
     seat, seatName, seatVersion, pointerId, keyboardId, capabilities: uint32
     idleInhibitName, idleInhibitManager, idleInhibitor: uint32
+    relativePointerName, relativePointerManager, relativePointerId: uint32
     retiredKeyboards: seq[uint32]
     cursorSurface: uint32
     cursorBuffer: Buffer
@@ -169,6 +171,23 @@ proc releaseIdleInhibit(client: WaylandWindow) {.lameRaises.} =
 
 proc showCursor(client: WaylandWindow, serial: uint32) {.lameRaises.}
 
+func supportsRelativePointer*(client: WaylandWindow): bool =
+  client.relativePointerName != 0 and not client.closed
+
+proc updateRelativePointer(client: WaylandWindow) {.lameRaises.} =
+  if client.relativePointerName != 0 and client.pointerId != 0:
+    if client.relativePointerManager == 0:
+      client.relativePointerManager =
+        client.bindGlobal(client.relativePointerName, RelativePointerInterface)
+    if client.relativePointerId == 0:
+      client.relativePointerId = client.allocateId()
+      client.peer.request(
+        client.relativePointerManager, 1, [client.relativePointerId, client.pointerId]
+      )
+  elif client.relativePointerId != 0:
+    client.peer.request(client.relativePointerId, 0)
+    client.relativePointerId = 0
+
 proc emitInput(client: WaylandWindow, event: InputEvent) {.lameRaises.} =
   client.onInput(event, client.width, client.height)
 
@@ -185,6 +204,7 @@ proc updateDevices(client: WaylandWindow, capabilities: uint32) {.lameRaises.} =
       client.peer.request(client.pointerId, 1)
     client.pointerId = 0
     client.pointerInside = false
+  client.updateRelativePointer()
   if (retained and SeatKeyboard) != 0:
     if client.keyboardId == 0:
       client.keyboardId = client.allocateId()
@@ -350,6 +370,10 @@ proc handleEvent(client: WaylandWindow, packet: IncomingMessage) {.lameRaises.} 
       of IdleInhibitInterface:
         if client.idleInhibitName == 0:
           client.idleInhibitName = global
+      of RelativePointerInterface:
+        if client.onInput != nil and client.relativePointerName == 0:
+          client.relativePointerName = global
+          client.updateRelativePointer()
       else:
         discard
   elif sender == client.registry and opcode == 1:
@@ -362,10 +386,31 @@ proc handleEvent(client: WaylandWindow, packet: IncomingMessage) {.lameRaises.} 
       client.seatName = 0
     elif global == client.idleInhibitName:
       client.releaseIdleInhibit()
+    elif global == client.relativePointerName:
+      client.relativePointerName = 0
+      client.updateRelativePointer()
+      if client.relativePointerManager != 0:
+        client.peer.request(client.relativePointerManager, 0)
+        client.relativePointerManager = 0
   elif sender == client.seat and opcode == 0:
     client.updateDevices(bytes.readUint(pos))
   elif sender == client.pointerId:
     client.handlePointer(opcode, bytes)
+  elif sender == client.relativePointerId and opcode == 0 and client.pointerInside:
+    let highTime = uint64(bytes.readUint(pos))
+    let lowTime = uint64(bytes.readUint(pos))
+    let dx = WireFixed(cast[int32](bytes.readUint(pos)))
+    let dy = WireFixed(cast[int32](bytes.readUint(pos)))
+    let dxUnaccel = WireFixed(cast[int32](bytes.readUint(pos)))
+    let dyUnaccel = WireFixed(cast[int32](bytes.readUint(pos)))
+    client.emitInput InputEvent(
+      kind: pointerRelativeMotion,
+      motionUsec: (highTime shl 32) or lowTime,
+      dx: dx,
+      dy: dy,
+      dxUnaccel: dxUnaccel,
+      dyUnaccel: dyUnaccel,
+    )
   elif sender == client.keyboardId:
     client.handleKeyboard(opcode, bytes, packet)
   elif sender == client.sync and opcode == 0:

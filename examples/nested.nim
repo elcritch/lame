@@ -68,12 +68,19 @@ proc run() {.lameRaises.} =
           routed.value = scaleCoordinate(event.value, hostHeight, height)
         else:
           routed.value = scaleCoordinate(event.value, hostWidth, width)
+      of pointerRelativeMotion:
+        routed.dx = scaleCoordinate(event.dx, hostWidth, width)
+        routed.dy = scaleCoordinate(event.dy, hostHeight, height)
+        routed.dxUnaccel = scaleCoordinate(event.dxUnaccel, hostWidth, width)
+        routed.dyUnaccel = scaleCoordinate(event.dyUnaccel, hostHeight, height)
       else:
         discard
       display.sendInput(routed),
   )
   defer:
     window.close()
+  if window.supportsRelativePointer():
+    display.enableRelativePointer()
   echo "WAYLAND_DISPLAY=", path
   stdout.flushFile()
 

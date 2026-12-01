@@ -350,6 +350,9 @@ proc routeInput*(
     pointerButton(scene, seat, clients, event)
   of pointerAxis:
     clients.deliver(seat.pointerFocus, event)
+  of pointerRelativeMotion:
+    if scene.relativePointerEnabled and seat.drag == nil:
+      clients.deliver(seat.pointerFocus, event)
   of keyboardKeymap:
     if (seat.capabilities and SeatKeyboard) != 0:
       seat.saveKeymap(event)

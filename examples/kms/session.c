@@ -884,14 +884,31 @@ static double clamp_position(double position, uint32_t size) {
   return position < 0 ? 0 : (position > max ? max : position);
 }
 
+static int32_t fixed_motion(double pixels) {
+  double fixed = pixels * 256;
+  if (fixed < INT32_MIN)
+    return INT32_MIN;
+  if (fixed > INT32_MAX)
+    return INT32_MAX;
+  return (int32_t)fixed;
+}
+
 static int pointer_event(struct lame_session *session, enum libinput_event_type type,
                          struct libinput_event_pointer *event, struct lame_input_event *result) {
   result->time = libinput_event_pointer_get_time(event);
   switch (type) {
-  case LIBINPUT_EVENT_POINTER_MOTION:
-    session->x += libinput_event_pointer_get_dx(event);
-    session->y += libinput_event_pointer_get_dy(event);
+  case LIBINPUT_EVENT_POINTER_MOTION: {
+    double dx = libinput_event_pointer_get_dx(event);
+    double dy = libinput_event_pointer_get_dy(event);
+    session->x += dx;
+    session->y += dy;
+    result->relative_time = libinput_event_pointer_get_time_usec(event);
+    result->dx = fixed_motion(dx);
+    result->dy = fixed_motion(dy);
+    result->dx_unaccel = fixed_motion(libinput_event_pointer_get_dx_unaccelerated(event));
+    result->dy_unaccel = fixed_motion(libinput_event_pointer_get_dy_unaccelerated(event));
     break;
+  }
   case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE:
     session->x = libinput_event_pointer_get_absolute_x_transformed(event, session->width);
     session->y = libinput_event_pointer_get_absolute_y_transformed(event, session->height);

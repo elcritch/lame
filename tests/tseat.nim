@@ -69,6 +69,7 @@ proc mapWindow(
     bindSubcompositor = false,
     bindActivation = false,
     bindShortcutInhibit = false,
+    bindRelativePointer = false,
     xdgVersion = 1'u32,
     bindKeyboard = false,
     bindDialogManager = false,
@@ -135,6 +136,14 @@ proc mapWindow(
       "zwp_keyboard_shortcuts_inhibit_manager_v1",
       15,
     )
+    peer.exchange(display)
+  if bindRelativePointer:
+    peer.bindGlobal(
+      globalId(globals, "zwp_relative_pointer_manager_v1"),
+      "zwp_relative_pointer_manager_v1",
+      14,
+    )
+    peer.request(14, 1, [15'u32, pointerId])
     peer.exchange(display)
   if outputId != 0:
     peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", outputId, version = 2)
@@ -998,6 +1007,57 @@ suite "Wayland shortcut inhibition":
       display.sendInput(InputEvent(kind: keyboardKey, code: 42, state: 0))
       display.sendInput(InputEvent(kind: keyboardKey, code: 56, state: 0))
       check display.pixel(60, 42) == red
+
+suite "Wayland relative pointer":
+  test "deliver raw and accelerated deltas exclusively to the pointer focus":
+    withSeatOutput(display, path, 240, 180, true):
+      display.enableRelativePointer()
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(
+        display, 120, SeatPointer, 100, seatVersion = 5, bindRelativePointer = true
+      )
+      upper.mapWindow(
+        display, 120, SeatPointer, 100, seatVersion = 5, bindRelativePointer = true
+      )
+      display.sendInput(point(pointerEnter, 60, 42))
+      upper.receive(display)
+      discard upper.event(pointerId, 0)
+      discard upper.event(pointerId, 5)
+
+      let motion = InputEvent(
+        kind: pointerRelativeMotion,
+        motionUsec: 0x1234_5678_89ab_cdef'u64,
+        dx: WireFixed(1024),
+        dy: WireFixed(-512),
+        dxUnaccel: WireFixed(512),
+        dyUnaccel: WireFixed(-256),
+      )
+      display.sendInput(motion)
+      lower.receive(display)
+      check lower.peekHeader().isNone
+      upper.receive(display)
+      let delta = upper.event(15, 0)
+      var pos = HeaderSize
+      check delta.readUint(pos) == 0x1234_5678'u32
+      check delta.readUint(pos) == 0x89ab_cdef'u32
+      check delta.readUint(pos) == 1024
+      check cast[int32](delta.readUint(pos)) == -512
+      check delta.readUint(pos) == 512
+      check cast[int32](delta.readUint(pos)) == -256
+      check upper.peekHeader().isNone
+
+      upper.request(pointerId, 1)
+      upper.exchange(display)
+      discard upper.event(1, 1)
+      display.sendInput(motion)
+      upper.receive(display)
+      check upper.peekHeader().isNone
 
 suite "live output mode":
   test "update a bound output in place and keep mapped buffers and frame callbacks":

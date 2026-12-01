@@ -19,6 +19,7 @@ type
     keyboardLeave
     keyboardKey
     keyboardModifiers
+    pointerRelativeMotion
 
   InputEvent* = object
     case kind*: InputKind
@@ -32,6 +33,9 @@ type
     of pointerAxis:
       axisTime*, axis*: uint32
       value*: WireFixed
+    of pointerRelativeMotion:
+      motionUsec*: uint64
+      dx*, dy*, dxUnaccel*, dyUnaccel*: WireFixed
     of keyboardKeymap:
       format*, size*: uint32
       fd*: cint ## Borrowed for the duration of delivery.
