@@ -60,7 +60,7 @@ type
     cursorShapeManager, cursorShapeDevice, cursorShapeVersion: uint32
     cursorShape: uint32 = 1
     pointerSerial: uint32
-    textInputName, textInputManager, textInputId: uint32
+    textInputName, textInputManager, textInputId, textInputBarrier: uint32
     textInputGeneration: uint64
     textInputFocus, textInputSent: bool
     textInputSerial: uint32
@@ -226,8 +226,8 @@ proc updateRelativePointer(client: WaylandWindow) {.lameRaises.} =
     client.relativePointerId = 0
 
 func supportsTextInput*(client: WaylandWindow): bool =
-  ## The host provides text input and a keyboard seat for this window.
-  client.textInputId != 0 and not client.closed
+  ## The host has granted text-input focus to this window.
+  client.textInputId != 0 and client.textInputFocus and not client.closed
 
 proc retireTextInput(client: WaylandWindow) {.lameRaises.} =
   if client.textInputId != 0:
@@ -237,6 +237,7 @@ proc retireTextInput(client: WaylandWindow) {.lameRaises.} =
     client.peer.request(client.textInputId, 0)
     client.textInputId = 0
   client.textInputGeneration = 0
+  client.textInputBarrier = 0
   client.textInputFocus = false
   client.textInputSent = false
   client.textInputBatch = TextInputBatch()
@@ -266,12 +267,19 @@ proc setTextInput*(
   ## Applies the nested seat's field state to the host text-input object.
   if not client.supportsTextInput():
     return
-  if client.textInputGeneration != 0 and client.textInputGeneration != update.generation:
-    # Keep events already queued for the prior field on its own wire object.
-    client.retireTextInput()
-    client.updateTextInput()
+  if client.textInputSent and client.textInputGeneration != update.generation:
+    # Some hosts only send enter when their keyboard focus changes. Keep the
+    # focused object and drain the disabled field before enabling its successor.
+    client.peer.request(client.textInputId, 2)
+    client.peer.request(client.textInputId, 7)
+    client.textInputSerials.record(TextInputUpdate())
+    client.textInputSerials.forgetPending()
+    client.textInputBatch = TextInputBatch()
+    client.textInputSent = false
+    client.textInputBarrier = client.allocateId()
+    client.peer.request(Display, 0, [client.textInputBarrier])
   client.textInputGeneration = update.generation
-  if update.generation == 0 or not client.textInputFocus:
+  if update.generation == 0 or client.textInputBarrier != 0:
     return
   let id = client.textInputId
   let fresh = not client.textInputSent
@@ -350,7 +358,9 @@ proc handleTextInput(
     let serial = bytes.readUint(pos)
     var batch = move(client.textInputBatch)
     client.textInputBatch = TextInputBatch()
-    if client.textInputFocus and client.textInputSerials.resolve(serial, batch):
+    if client.textInputFocus and client.textInputSent and client.textInputBarrier == 0 and
+        client.textInputSerials.resolve(serial, batch) and
+        batch.generation == client.textInputGeneration:
       client.onTextInput(batch)
   else:
     discard
@@ -597,6 +607,9 @@ proc handleEvent(client: WaylandWindow, packet: IncomingMessage) {.lameRaises.} 
     client.handleTextInput(opcode, bytes)
   elif sender == client.keyboardId:
     client.handleKeyboard(opcode, bytes, packet)
+  elif sender == client.textInputBarrier and opcode == 0:
+    client.textInputBarrier = 0
+    client.textInputBatch = TextInputBatch()
   elif sender == client.sync and opcode == 0:
     client.sync = 0
   elif sender == client.shm and opcode == 0:
