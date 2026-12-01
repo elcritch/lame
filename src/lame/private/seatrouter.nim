@@ -127,6 +127,7 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
   if target == previous:
     return
   seat.pointerFocus = target
+  scene.setCursorShape(1)
   let serial = seat.nextSerial()
   clients.deliver(previous, InputEvent(kind: pointerLeave), serial)
   if target != nil:
@@ -227,6 +228,7 @@ proc switchWindow(
 
 proc resetPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
   seat.pointerInside = false
+  scene.moveCursor(0, 0, false)
   seat.buttons.setLen(0)
   seat.buttonSerial = 0
   seat.discardDragButtons = false
@@ -330,6 +332,9 @@ proc routeInput*(
       )
     seat.pointerX = event.x
     seat.pointerY = event.y
+    scene.moveCursor(
+      int64(int32(event.x)) shr 8, int64(int32(event.y)) shr 8, seat.pointerInside
+    )
     if seat.windowGrab.target != nil:
       clients.updateGrab(seat, false)
     let previousDragTarget: Layer = if seat.drag == nil: nil else: seat.drag.target

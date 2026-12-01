@@ -81,6 +81,8 @@ type
     idleInhibitor = "zwp_idle_inhibitor_v1"
     alphaModifier = "wp_alpha_modifier_v1"
     alphaModifierSurface = "wp_alpha_modifier_surface_v1"
+    cursorShapeManager = "wp_cursor_shape_manager_v1"
+    cursorShapeDevice = "wp_cursor_shape_device_v1"
 
   SurfaceRole = enum
     noRole
@@ -118,6 +120,8 @@ type
       listening: bool
     of relativePointer:
       relativePointerBase: Resource
+    of cursorShapeDevice:
+      cursorPointer: Resource
     of dataSource, dataOffer, primarySource, primaryOffer:
       transferSource: DataSource
       dragOffer: DragOffer
@@ -235,7 +239,7 @@ const
     dmaBufGlobal, activationGlobal, singlePixelManager, xdgDecorationManager,
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
     shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
-    relativePointerManager, alphaModifier,
+    relativePointerManager, alphaModifier, cursorShapeManager,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -434,6 +438,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.scene.presentationEnabled
   of idleInhibitManager:
     c.scene.enableIdleInhibit
+  of cursorShapeManager:
+    c.seat != nil and c.scene.hasCursorTheme()
   else:
     true
 
@@ -445,7 +451,7 @@ func globalVersion(c: Client, kind: Kind): uint32 =
     6'u32
   of output:
     4'u32
-  of shmGlobal:
+  of shmGlobal, cursorShapeManager:
     2'u32
   of inputSeat:
     5'u32
@@ -879,6 +885,10 @@ proc applySurfaceState(
   else:
     var feedback = state.feedback
     c.discardFeedback(feedback)
+  if core.role == cursorRole:
+    c.scene.updateCursorSurface(
+      core.identity, core.layer, core.content.x, core.content.y
+    )
   if state.attaching:
     core.hasBuffer = attached != nil
   if state.attaching and changes.observer != nil:
@@ -1809,6 +1819,9 @@ proc clearDmaBufPlanes(c: Client, params: DmaBufParams) =
   c.scene.pendingDmaBufPlanes -= closed
 
 proc clearOwnedResources(c: Client) =
+  let cursor = c.scene.cursorSurface
+  if cursor != nil and cursor.clientId == c.id:
+    c.scene.setCursorShape(1)
   if c.seat != nil:
     for i in countdown(c.seat.popupGrabs.high, 0):
       if c.seat.popupGrabs[i].clientId == c.id:
@@ -2624,29 +2637,44 @@ proc handleSeat(
     discard packet.decode(decodeWlSeatGetTouch)
     fail(resource.id, 0, "seat has no touch capability")
 
+func activeCursor(c: Client): Resource =
+  let cursor = c.scene.cursorSurface
+  if cursor != nil and cursor.alive and cursor.clientId == c.id and c.scene.cursorVisible:
+    let core = c.objects.getOrDefault(cursor.surfaceId)
+    if core != nil and core.layer != nil:
+      return core
+  nil
+
 func hasPendingFrames*(c: Client): bool =
   if not c.closing:
     for i in 0 ..< c.mappedSurfaces.len:
       let core = c.mappedSurfaces[i]
       if core.committedFrames.len != 0 and core.layer.visible():
         return true
+    let cursor = c.activeCursor()
+    if cursor != nil and cursor.committedFrames.len != 0:
+      return true
   false
+
+proc repaintFrames(c: Client, core: Resource, timeMs: uint32): bool {.lameRaises.} =
+  if core == nil or core.committedFrames.len == 0:
+    return false
+  for i in 0 ..< core.committedFrames.len:
+    let id = core.committedFrames[i]
+    c.send encodeWlCallbackDone(id, timeMs)
+    c.retire(id)
+  core.committedFrames.setLen(0)
+  true
 
 proc repaint*(c: Client, timeMs: uint32): bool =
   if c.closing:
     return true
   try:
-    var queued = false
+    var queued = c.repaintFrames(c.activeCursor(), timeMs)
     for i in 0 ..< c.mappedSurfaces.len:
       let core = c.mappedSurfaces[i]
-      if not core.layer.visible():
-        continue
-      for j in 0 ..< core.committedFrames.len:
-        let id = core.committedFrames[j]
-        c.send encodeWlCallbackDone(id, timeMs)
-        c.retire(id)
+      if core.layer.visible() and c.repaintFrames(core, timeMs):
         queued = true
-      core.committedFrames.setLen(0)
     if queued:
       c.transport.flush()
     result = true
@@ -2989,6 +3017,8 @@ proc handleSurface(
       let childId = resource.pendingChildren[i]
       if childId != 0:
         c.forgetSubsurfaceParent(c.objects.getOrDefault(childId))
+    if resource.identity != nil and c.scene.cursorSurface == resource.identity:
+      c.scene.setCursorShape(1)
     c.scene.remove(resource.layer)
     c.retireFrameCallbacks(resource)
     if resource.viewportId != 0:
@@ -3256,6 +3286,47 @@ proc handleShortcutManager(
     inhibitor.inhibitedSurface = core
     c.shortcutInhibitors.add(inhibitor)
 
+func canSetCursor(c: Client, pointer: Resource, serial: uint32): bool =
+  pointer.listening and serial != 0 and serial == c.seat.pointerSerial and
+    c.owns(c.seat.pointerFocus)
+
+proc handleCursorShapeManager(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "destroy":
+    discard packet.decode(decodeWpCursorShapeManagerV1Destroy)
+    c.retire(resource.id)
+  of "get_pointer":
+    let req = packet.decode(decodeWpCursorShapeManagerV1GetPointer)
+    let pointer = c.nullable(req.pointer, inputPointer)
+    let device = c.register(req.cursorShapeDevice, cursorShapeDevice, resource.version)
+    device.cursorPointer = pointer
+  else:
+    discard packet.decode(decodeWpCursorShapeManagerV1GetTabletToolV2)
+    fail(1, 1, "the seat has no tablet tool device")
+
+proc handleCursorShapeDevice(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeWpCursorShapeDeviceV1Destroy)
+    c.retire(resource.id)
+  else:
+    let req = packet.decode(decodeWpCursorShapeDeviceV1SetShape)
+    let pointer = resource.cursorPointer
+    if not pointer.listening or c.objects.getOrDefault(pointer.id) != pointer:
+      return
+    let lastShape =
+      if resource.version >= 2:
+        uint32(CursorShapeCount)
+      else:
+        34'u32
+    if req.shape < 1 or req.shape > lastShape:
+      fail(resource.id, 1, "unknown cursor shape")
+    if c.canSetCursor(pointer, req.serial):
+      c.scene.setCursorShape(req.shape)
+
 proc dispatch(
     c: Client,
     resource: Resource,
@@ -3394,6 +3465,10 @@ proc dispatch(
     c.handleDialog(resource, name, packet)
   of inputSeat:
     c.handleSeat(resource, name, packet)
+  of cursorShapeManager:
+    c.handleCursorShapeManager(resource, name, packet)
+  of cursorShapeDevice:
+    c.handleCursorShapeDevice(resource, name, packet)
   of inputPointer:
     if name == "release":
       discard packet.decode(decodeWlPointerRelease)
@@ -3402,11 +3477,17 @@ proc dispatch(
     else:
       let req = packet.decode(decodeWlPointerSetCursor)
       let core = c.nullable(req.surface, surface)
-      if core != nil and resource.listening and c.owns(c.seat.pointerFocus) and
-          req.serial == c.seat.pointerSerial:
-        if core.role notin {noRole, cursorRole}:
-          fail(resource.id, 0, "cursor surface already has a role")
-        core.role = cursorRole
+      if c.canSetCursor(resource, req.serial):
+        if core == nil:
+          c.scene.setCursorSurface(nil, nil, 0, 0, 0, 0)
+        else:
+          if core.role notin {noRole, cursorRole} or core.xdgSurfaceId != 0:
+            fail(resource.id, 0, "cursor surface already has a role")
+          core.role = cursorRole
+          c.scene.setCursorSurface(
+            core.identity, core.layer, req.hotspotX, req.hotspotY, core.content.x,
+            core.content.y,
+          )
   of inputKeyboard:
     discard packet.decode(decodeWlKeyboardRelease)
     c.keyboards.removeDevice(resource.id)

@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "presentation.h"
+#include "cursor.h"
 
 struct lame_output;
 struct lame_renderer;
@@ -36,5 +37,7 @@ bool lame_output_take_presentation(struct lame_output *output, struct lame_prese
 int lame_output_can_present(const struct lame_output *output);
 int lame_output_present(struct lame_output *output, const uint32_t *pixels,
                         int cursor_x, int cursor_y);
+int lame_output_present_cursor(struct lame_output *output, const uint32_t *pixels,
+                               int cursor_x, int cursor_y, const struct lame_cursor_overlay *cursor);
 
 #endif

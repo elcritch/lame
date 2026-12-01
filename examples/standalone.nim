@@ -16,7 +16,7 @@ import
 from std/posix/posix import O_RDONLY
 import lame/[server, shm, wire]
 import lame/private/[oscompat, posixcompat]
-import ./kms/renderer
+import ./kms/[cursortheme, renderer]
 include ../src/lame/private/errorpragmas
 
 type
@@ -37,6 +37,10 @@ type
   .} = object
     seconds, sequence: uint64
     nanoseconds, refresh, flags: uint32
+
+  NativeCursor {.importc: "struct lame_cursor_overlay", header: "kms/session.h".} = object
+    pixels: nil ptr uint32
+    x, y, width, height: int32
 
   Configuration = object
     card, connector, mode, socket, outputControl: string
@@ -104,8 +108,11 @@ proc presentGpu(
 ): cint {.importc: "lame_session_present_gpu".}
 
 proc present(
-  session: ptr Session, pixels: ptr uint32, cursorX, cursorY: cint
-): cint {.importc: "lame_session_present".}
+  session: ptr Session,
+  pixels: ptr uint32,
+  cursorX, cursorY: cint,
+  cursor: var NativeCursor,
+): cint {.importc: "lame_session_present_cursor".}
 
 let
   capsEvent {.importc: "LAME_CAPABILITIES".}: cint
@@ -353,6 +360,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   let nativeRenderer = session.getRenderer()
   if nativeRenderer != nil:
     display.setRenderer(nativeRenderer.backend())
+  display.setCursorTheme(loadCursorTheme())
 
   var refreshMilliHz = 0'u32
   session.outputMode(outputWidth, outputHeight, refreshMilliHz)
@@ -362,6 +370,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   let start = getMonoTime()
   var lastFrame = start
   var cachedFrame = ShmFrame()
+  var cursorOverlay = CursorOverlay()
+  var lastCursorRevision = high(uint64)
   var lastRevision = high(uint64)
   var lastEpoch = 0.cuint
   var lastX, lastY = -1.cint
@@ -431,20 +441,40 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         else:
           -1.cint
       let revision = display.sceneRevision()
+      let cursorRevision = display.cursorRevision()
+      let native = display.usesNativeCursor()
+      let nativeX = if native: x else: -1.cint
+      let nativeY = if native: y else: -1.cint
       let epoch = session.outputEpoch()
-      if revision != lastRevision or epoch != lastEpoch or x != lastX or y != lastY or
+      if revision != lastRevision or cursorRevision != lastCursorRevision or
+          epoch != lastEpoch or x != lastX or y != lastY or
           display.hasPendingPresentation():
         if nativeRenderer != nil:
           session.beginGpu().check(session)
           display.drawTextures()
-          session.presentGpu(x, y).check(session)
+          session.presentGpu(nativeX, nativeY).check(session)
         else:
           if revision != lastRevision:
             cachedFrame = display.compose()
-          session.present(addr cachedFrame.pixels[0], x, y).check(session)
+          if cursorRevision != lastCursorRevision:
+            cursorOverlay = display.composeCursor()
+          let frame = cursorOverlay.frame
+          var cursor = NativeCursor()
+          if frame.pixels.len > 0:
+            cursor = NativeCursor(
+              pixels: addr frame.pixels[0],
+              x: cursorOverlay.x,
+              y: cursorOverlay.y,
+              width: int32(frame.width),
+              height: int32(frame.height),
+            )
+          session.present(addr cachedFrame.pixels[0], nativeX, nativeY, cursor).check(
+            session
+          )
         if clock >= 0 and session.presentationPending() != 0:
           display.submitPresentation()
         lastRevision = revision
+        lastCursorRevision = cursorRevision
         lastEpoch = epoch
         lastX = x
         lastY = y

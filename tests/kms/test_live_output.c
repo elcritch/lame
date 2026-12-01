@@ -79,6 +79,17 @@ int main(void) {
   wait_for_presentation(session, true);
   check_mode(session, 1280, 720);
 
+  const uint32_t cursor_pixels[] = {0x80800000, 0};
+  const struct lame_cursor_overlay cursor = {
+    .pixels = cursor_pixels, .x = 63, .y = 32, .width = 2, .height = 1,
+  };
+  pixels[32 * 1280 + 63] = 0xff0000ff;
+  pixels[32 * 1280 + 64] = 0xff123456;
+  assert(setenv("LAME_MOCK_EXPECT_CURSOR", "1", 1) == 0);
+  assert(lame_session_present_cursor(session, pixels, -1, -1, &cursor) == 0);
+  assert(unsetenv("LAME_MOCK_EXPECT_CURSOR") == 0);
+  wait_for_presentation(session, true);
+
   assert(setenv("LAME_MOCK_UNPLUGGED", "1", 1) == 0);
   wait_for_presentation(session, false);
   assert(unsetenv("LAME_MOCK_UNPLUGGED") == 0);

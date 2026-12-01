@@ -1034,6 +1034,13 @@ int lame_session_present(struct lame_session *session, const uint32_t *pixels,
   return 0;
 }
 
+int lame_session_present_cursor(struct lame_session *session, const uint32_t *pixels,
+                                int cursor_x, int cursor_y, const struct lame_cursor_overlay *cursor) {
+  if (lame_output_present_cursor(session->output, pixels, cursor_x, cursor_y, cursor) < 0)
+    return presentation_error(session);
+  return 0;
+}
+
 #ifdef LAME_GPU
 struct lame_renderer *lame_session_renderer(const struct lame_session *session) {
   return session->renderer;

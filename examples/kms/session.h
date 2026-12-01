@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include "presentation.h"
+#include "cursor.h"
 
 struct lame_session;
 struct lame_renderer;
@@ -51,5 +52,7 @@ int lame_session_present_gpu(struct lame_session *session, int cursor_x, int cur
 #endif
 int lame_session_present(struct lame_session *session, const uint32_t *pixels,
                          int cursor_x, int cursor_y);
+int lame_session_present_cursor(struct lame_session *session, const uint32_t *pixels,
+                                int cursor_x, int cursor_y, const struct lame_cursor_overlay *cursor);
 
 #endif

@@ -731,6 +731,35 @@ static void paint_cursor(const struct lame_output *output, struct scanout *buffe
   }
 }
 
+static void paint_cursor_overlay(const struct lame_output *output, struct scanout *buffer,
+                                 const struct lame_cursor_overlay *cursor) {
+  if (cursor->x < 0 || cursor->y < 0 ||
+      cursor->x >= output->mode.hdisplay || cursor->y >= output->mode.vdisplay)
+    return;
+  int width = output->mode.hdisplay - cursor->x;
+  int height = output->mode.vdisplay - cursor->y;
+  if (width > cursor->width)
+    width = cursor->width;
+  if (height > cursor->height)
+    height = cursor->height;
+  for (int y = 0; y < height; y++) {
+    const uint32_t *source = cursor->pixels + (size_t)y * cursor->width;
+    uint8_t *destination = (uint8_t *)buffer->map + (size_t)(cursor->y + y) * buffer->pitch +
+      (size_t)cursor->x * 4;
+    for (int x = 0; x < width; x++, destination += 4) {
+      uint32_t pixel = source[x];
+      if (!(pixel >> 24))
+        continue;
+      unsigned inverse = 255 - (pixel >> 24);
+      for (unsigned channel = 0; channel < 3; channel++) {
+        unsigned foreground = (pixel >> (8 * channel)) & 255;
+        unsigned value = foreground + (destination[channel] * inverse + 127) / 255;
+        destination[channel] = value <= 255 ? value : 255;
+      }
+    }
+  }
+}
+
 static int flip(struct lame_output *output, const struct scanout *buffer) {
   output->submitted_ns =
     read_presentation_clock(output->timestamp_clock, &output->submitted_offset);
@@ -761,8 +790,8 @@ int lame_output_present_gpu(struct lame_output *output, int cursor_x, int cursor
 }
 #endif
 
-int lame_output_present(struct lame_output *output, const uint32_t *pixels,
-                        int cursor_x, int cursor_y) {
+int lame_output_present_cursor(struct lame_output *output, const uint32_t *pixels,
+                               int cursor_x, int cursor_y, const struct lame_cursor_overlay *cursor) {
   if (!lame_output_can_present(output) || output->renderer) {
     errno = EBUSY;
     return -1;
@@ -783,6 +812,14 @@ int lame_output_present(struct lame_output *output, const uint32_t *pixels,
     }
 #endif
   }
-  paint_cursor(output, buffer, cursor_x, cursor_y);
+  if (cursor && cursor->pixels)
+    paint_cursor_overlay(output, buffer, cursor);
+  else
+    paint_cursor(output, buffer, cursor_x, cursor_y);
   return flip(output, buffer);
+}
+
+int lame_output_present(struct lame_output *output, const uint32_t *pixels,
+                        int cursor_x, int cursor_y) {
+  return lame_output_present_cursor(output, pixels, cursor_x, cursor_y, NULL);
 }

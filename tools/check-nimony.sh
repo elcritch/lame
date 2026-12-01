@@ -21,12 +21,16 @@ for example in headless nested simple_shm; do
     -o:"$build/$example" "examples/$example.nim"
 done
 
-kms_cflags=$(pkg-config --cflags libseat libdrm libinput xkbcommon gbm egl glesv2)
-kms_libs=$(pkg-config --libs libseat libdrm libinput xkbcommon gbm egl glesv2)
+kms_cflags=$(pkg-config --cflags libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor)
+kms_libs=$(pkg-config --libs libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor)
 printf '\nBuilding standalone\n'
 "$nimony" c -d:release --path:src --nimcache:"$build/cache" \
   --passC:"$kms_cflags" --passL:"$kms_libs" \
   -o:"$build/standalone" examples/standalone.nim
+
+printf '\nLoading cursor theme fixtures\n'
+"$nimony" c -r --path:src --nimcache:"$build/cache" --outdir:"$build" \
+  --passC:"$kms_cflags" --passL:"$kms_libs" tests/kms/tcursortheme.nim
 
 printf '\nRunning the KMS lifecycle test\n'
 # pkg-config emits separate compiler and linker arguments.

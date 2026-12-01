@@ -9,7 +9,19 @@ import ../wire
 import ./[rendering, xdgshell]
 include ./errorpragmas
 
+const CursorShapeCount* = 36
+
 type
+  CursorImage* = object ## A premultiplied ARGB bitmap and its hotspot in image pixels.
+    frame*: ShmFrame
+    hotspotX*, hotspotY*: int32
+
+  CursorTheme* = array[CursorShapeCount, CursorImage]
+
+  CursorOverlay* = object ## A cursor bitmap clipped to the logical output.
+    frame*: ShmFrame
+    x*, y*: int32
+
   InputRegionOp* = object
     bounds*: Rect
     add*: bool
@@ -52,7 +64,20 @@ type
     mapped*: bool
     dragIcon: bool
 
+  CursorTexture = object
+    layer: Layer
+    hotspotX, hotspotY: int32
+
   Scene* = ref object
+    cursorManaged: bool
+    cursorVisible*: bool
+    cursorUsesNative*: bool = true
+    cursorRevision*: uint64
+    cursorSurface*: SurfaceIdentity
+    cursorLayer: Layer
+    cursorX, cursorY, cursorHotspotX, cursorHotspotY, cursorOffsetX, cursorOffsetY:
+      int64
+    cursorTheme: array[CursorShapeCount, CursorTexture]
     width*, height*: int32
     revision*: uint64
     refreshMilliHz*: int32 = 60_000
@@ -376,6 +401,8 @@ proc setMode*(scene: Scene, width, height, refreshMilliHz: int32) =
   scene.refreshMilliHz = refreshMilliHz
   if resized:
     scene.markChanged()
+    if scene.cursorLayer != nil:
+      inc scene.cursorRevision
   if resized and scene.manageWindows:
     for i in 0 ..< scene.layers.len:
       let layer = scene.layers[i]
@@ -411,6 +438,90 @@ proc remove*(scene: Scene, layer: var Layer) =
     layer.frame = ShmFrame()
     layer.image = nil
     layer = nil
+
+func hasCursorTheme*(scene: Scene): bool =
+  scene.cursorTheme[0].layer != nil
+
+proc selectCursor(
+    scene: Scene,
+    layer: Layer,
+    surface: SurfaceIdentity,
+    native: bool,
+    hotspotX, hotspotY, offsetX, offsetY: int64,
+) =
+  if scene.cursorLayer != layer or scene.cursorSurface != surface or
+      scene.cursorUsesNative != native or scene.cursorHotspotX != hotspotX or
+      scene.cursorHotspotY != hotspotY or scene.cursorOffsetX != offsetX or
+      scene.cursorOffsetY != offsetY:
+    scene.cursorLayer = layer
+    scene.cursorSurface = surface
+    scene.cursorUsesNative = native
+    scene.cursorHotspotX = hotspotX
+    scene.cursorHotspotY = hotspotY
+    scene.cursorOffsetX = offsetX
+    scene.cursorOffsetY = offsetY
+    inc scene.cursorRevision
+
+proc setCursorShape*(scene: Scene, shape: uint32) =
+  let requested = scene.cursorTheme[int(shape) - 1]
+  let texture =
+    if requested.layer != nil:
+      requested
+    else:
+      scene.cursorTheme[0]
+  scene.selectCursor(
+    texture.layer, nil, texture.layer == nil, texture.hotspotX, texture.hotspotY, 0, 0
+  )
+
+proc installCursorTheme*(scene: Scene, theme: sink CursorTheme) =
+  scene.cursorManaged = true
+  for i in 0 ..< theme.len:
+    var layer = scene.cursorTheme[i].layer
+    scene.remove(layer)
+    scene.cursorTheme[i] = CursorTexture()
+    let image = theme[i]
+    let width = image.frame.width
+    let height = image.frame.height
+    if width in 1 .. 256 and height in 1 .. 256 and
+        image.frame.pixels.len == width * height and image.hotspotX >= 0 and
+        image.hotspotX < width and image.hotspotY >= 0 and image.hotspotY < height:
+      if scene.storeFrame(layer, image.frame):
+        scene.cursorTheme[i] = CursorTexture(
+          layer: layer, hotspotX: image.hotspotX, hotspotY: image.hotspotY
+        )
+  scene.setCursorShape(1)
+
+proc setCursorSurface*(
+    scene: Scene,
+    owner: SurfaceIdentity,
+    layer: Layer,
+    hotspotX, hotspotY, bufferX, bufferY: int64,
+) =
+  if scene.cursorManaged:
+    scene.selectCursor(layer, owner, false, hotspotX, hotspotY, bufferX, bufferY)
+
+proc updateCursorSurface*(
+    scene: Scene, owner: SurfaceIdentity, layer: Layer, bufferX, bufferY: int64
+) =
+  if owner != nil and scene.cursorSurface == owner:
+    scene.cursorLayer = layer
+    scene.cursorOffsetX = bufferX
+    scene.cursorOffsetY = bufferY
+    inc scene.cursorRevision
+
+proc moveCursor*(scene: Scene, x, y: int64, visible: bool) =
+  if scene.cursorVisible != visible or scene.cursorX != x or scene.cursorY != y:
+    scene.cursorX = x
+    scene.cursorY = y
+    scene.cursorVisible = visible
+    if scene.cursorLayer != nil:
+      inc scene.cursorRevision
+
+func cursorPosition(scene: Scene): tuple[x, y: int64] =
+  (
+    scene.cursorX - scene.cursorHotspotX + scene.cursorOffsetX,
+    scene.cursorY - scene.cursorHotspotY + scene.cursorOffsetY,
+  )
 
 func accepts(region: InputRegion, x, y: int64): bool =
   if region == nil:
@@ -512,12 +623,14 @@ func applyOpacity(pixel, opacity: uint32): uint32 {.inline.} =
     let scaled = (channel * uint64(opacity) + full div 2) div full
     result = result or (uint32(scaled) shl shift)
 
-proc draw(destination: var ShmFrame, layer: Layer, frame: ShmFrame) =
+proc draw(
+    destination: var ShmFrame, layer: Layer, frame: ShmFrame, originX, originY: int64
+) =
   let (width, height) = layer.surfaceDimensions()
-  let left = max(0'i64, layer.x)
-  let top = max(0'i64, layer.y)
-  let right = min(int64(destination.width), layer.x + int64(width))
-  let bottom = min(int64(destination.height), layer.y + int64(height))
+  let left = max(0'i64, originX)
+  let top = max(0'i64, originY)
+  let right = min(int64(destination.width), originX + int64(width))
+  let bottom = min(int64(destination.height), originY + int64(height))
   if left >= right or top >= bottom:
     return
 
@@ -555,9 +668,9 @@ proc draw(destination: var ShmFrame, layer: Layer, frame: ShmFrame) =
     let xBias = int64(columnStep < 0)
     let yBias = int64(rowStep < 0)
     let xFirst =
-      source.x * (2 * int64(width)) + (2 * (left - layer.x) + 1) * source.width - xBias
+      source.x * (2 * int64(width)) + (2 * (left - originX) + 1) * source.width - xBias
     var ySample =
-      source.y * (2 * int64(height)) + (2 * (top - layer.y) + 1) * source.height - yBias
+      source.y * (2 * int64(height)) + (2 * (top - originY) + 1) * source.height - yBias
     for y in int(top) ..< int(bottom):
       var outputIndex = y * destination.width + int(left)
       let inputRow = start + int(ySample div yDivisor) * rowStep
@@ -575,10 +688,10 @@ proc draw(destination: var ShmFrame, layer: Layer, frame: ShmFrame) =
 
   let dx = columnStep * int(layer.scale)
   let dy = rowStep * int(layer.scale)
-  let startColumn = int(left - layer.x) * dx
+  let startColumn = int(left - originX) * dx
   for y in int(top) ..< int(bottom):
     var outputIndex = y * destination.width + int(left)
-    var inputIndex = start + startColumn + int(int64(y) - layer.y) * dy
+    var inputIndex = start + startColumn + int(int64(y) - originY) * dy
     for x in int(left) ..< int(right):
       destination.pixels[outputIndex] = over(
         applyOpacity(frame.pixels[inputIndex], layer.opacity),
@@ -600,18 +713,46 @@ proc compose*(scene: Scene): ShmFrame {.lameRaises.} =
     let layer = scene.layers[i]
     if layer.visible() and layer.opacity != 0:
       if layer.image == nil:
-        result.draw(layer, layer.frame)
+        result.draw(layer, layer.frame, layer.x, layer.y)
       else:
-        result.draw(layer, scene.renderer.readFrame(layer.image))
+        result.draw(layer, scene.renderer.readFrame(layer.image), layer.x, layer.y)
   for i in 0 ..< scene.dragLayers.len:
     let layer = scene.dragLayers[i]
     if layer.opacity != 0:
       if layer.image == nil:
-        result.draw(layer, layer.frame)
+        result.draw(layer, layer.frame, layer.x, layer.y)
       else:
-        result.draw(layer, scene.renderer.readFrame(layer.image))
+        result.draw(layer, scene.renderer.readFrame(layer.image), layer.x, layer.y)
 
-proc drawTexture(renderer: Renderer, layer: Layer) =
+proc composeCursor*(scene: Scene): CursorOverlay {.lameRaises.} =
+  let layer = scene.cursorLayer
+  if layer == nil or not scene.cursorVisible:
+    return CursorOverlay()
+  let (x, y) = scene.cursorPosition()
+  let (width, height) = layer.surfaceDimensions()
+  let left = max(0'i64, x)
+  let top = max(0'i64, y)
+  let right = min(int64(scene.width), x + width)
+  let bottom = min(int64(scene.height), y + height)
+  if left >= right or top >= bottom:
+    return CursorOverlay()
+  let clippedWidth = int(right - left)
+  let clippedHeight = int(bottom - top)
+  result = CursorOverlay(
+    x: int32(left),
+    y: int32(top),
+    frame: ShmFrame(
+      width: clippedWidth,
+      height: clippedHeight,
+      pixels: newSeq[uint32](clippedWidth * clippedHeight),
+    ),
+  )
+  if layer.image == nil:
+    result.frame.draw(layer, layer.frame, x - left, y - top)
+  else:
+    result.frame.draw(layer, scene.renderer.readFrame(layer.image), x - left, y - top)
+
+proc drawTexture(renderer: Renderer, layer: Layer, x, y: int64) =
   if layer.image != nil and layer.opacity != 0:
     let (width, height) = layer.surfaceDimensions()
     var source = TextureRegion()
@@ -630,8 +771,8 @@ proc drawTexture(renderer: Renderer, layer: Layer) =
       )
     renderer.drawImage(
       layer.image,
-      layer.x,
-      layer.y,
+      x,
+      y,
       int32(width),
       int32(height),
       layer.scale,
@@ -645,6 +786,10 @@ proc drawTextures*(scene: Scene) =
   for i in first ..< scene.layers.len:
     let layer = scene.layers[i]
     if layer.visible():
-      scene.renderer.drawTexture(layer)
+      scene.renderer.drawTexture(layer, layer.x, layer.y)
   for i in 0 ..< scene.dragLayers.len:
-    scene.renderer.drawTexture(scene.dragLayers[i])
+    let layer = scene.dragLayers[i]
+    scene.renderer.drawTexture(layer, layer.x, layer.y)
+  if scene.cursorVisible and scene.cursorLayer != nil:
+    let (x, y) = scene.cursorPosition()
+    scene.renderer.drawTexture(scene.cursorLayer, x, y)

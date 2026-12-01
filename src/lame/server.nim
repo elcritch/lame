@@ -16,7 +16,9 @@ import
   ./private/[client, displaysocket, presentation, rendering, scene, seat, seatrouter]
 import ./[input, shm, transport]
 
-export SurfaceCommit, CommitHandler, PresentationSample
+export
+  SurfaceCommit, CommitHandler, PresentationSample, CursorImage, CursorTheme,
+  CursorOverlay, CursorShapeCount
 export input
 
 type DisplayServer* = ref object
@@ -309,6 +311,30 @@ proc setRenderer*(server: DisplayServer, renderer: Renderer) {.lameRaises.} =
   if server.endpoint.fd < 0 or server.stepping or server.nextClient != 0:
     failWire("set the renderer before accepting clients")
   server.scene.renderer = renderer
+
+proc setCursorTheme*(server: DisplayServer, theme: sink CursorTheme) {.lameRaises.} =
+  ## Enables compositor-rendered cursors. Install the theme after setting any
+  ## renderer and before accepting clients. Include a default image in slot 0
+  ## to advertise cursor shapes. An empty theme keeps the host's default arrow.
+  if server.endpoint.fd < 0 or server.stepping or server.nextClient != 0:
+    failWire("set the cursor theme before accepting clients")
+  server.scene.installCursorTheme(theme)
+
+func usesNativeCursor*(server: DisplayServer): bool =
+  ## True when the host should draw its own default cursor.
+  server.scene.cursorUsesNative
+
+func cursorRevision*(server: DisplayServer): uint64 =
+  ## Changes when the cursor overlay needs to be refreshed.
+  server.scene.cursorRevision
+
+proc composeCursor*(server: DisplayServer): CursorOverlay {.lameRaises.} =
+  ## Returns the cursor overlay for a CPU backend, independently of the scene.
+  if server.endpoint.fd < 0:
+    failWire("display is closed")
+  if not canCompose(server.scene.width, server.scene.height):
+    failWire("output exceeds the framebuffer size limit")
+  server.scene.composeCursor()
 
 proc drawTextures*(server: DisplayServer) {.lameRaises.} =
   ## Draws the mapped scene into the host's current render target.

@@ -1125,6 +1125,30 @@ const interfaces* = [
     ],
     events: @[
     ]),
+  InterfaceInfo(name: "wp_cursor_shape_manager_v1", version: 2,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_pointer", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "cursor_shape_device", kind: akNewId, interfaceName: "wp_cursor_shape_device_v1"),
+        ArgumentInfo(name: "pointer", kind: akObject, interfaceName: "wl_pointer"),
+      ]),
+      MessageInfo(name: "get_tablet_tool_v2", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "cursor_shape_device", kind: akNewId, interfaceName: "wp_cursor_shape_device_v1"),
+        ArgumentInfo(name: "tablet_tool", kind: akObject, interfaceName: "zwp_tablet_tool_v2"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "wp_cursor_shape_device_v1", version: 2,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_shape", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "shape", kind: akUint, enumName: "shape"),
+      ]),
+    ],
+    events: @[
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1187,6 +1211,8 @@ func interfaceIndex(name: string): int =
   of "zwp_relative_pointer_v1": 55
   of "wp_alpha_modifier_v1": 56
   of "wp_alpha_modifier_surface_v1": 57
+  of "wp_cursor_shape_manager_v1": 58
+  of "wp_cursor_shape_device_v1": 59
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -3731,4 +3757,51 @@ proc decodeWpAlphaModifierSurfaceV1SetMultiplier*(bytes: openArray[byte], fds: o
   var pos = startRequest(bytes, fds, 1, 0)
   result = WpAlphaModifierSurfaceV1SetMultiplierRequest()
   result.factor = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type WpCursorShapeManagerV1DestroyRequest* = object
+
+proc decodeWpCursorShapeManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): WpCursorShapeManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = WpCursorShapeManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type WpCursorShapeManagerV1GetPointerRequest* = object
+  cursorShapeDevice*: uint32
+  pointer*: uint32
+
+proc decodeWpCursorShapeManagerV1GetPointer*(bytes: openArray[byte], fds: openArray[cint] = []): WpCursorShapeManagerV1GetPointerRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = WpCursorShapeManagerV1GetPointerRequest()
+  result.cursorShapeDevice = readObjectId(bytes, pos)
+  result.pointer = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type WpCursorShapeManagerV1GetTabletToolV2Request* = object
+  cursorShapeDevice*: uint32
+  tabletTool*: uint32
+
+proc decodeWpCursorShapeManagerV1GetTabletToolV2*(bytes: openArray[byte], fds: openArray[cint] = []): WpCursorShapeManagerV1GetTabletToolV2Request {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = WpCursorShapeManagerV1GetTabletToolV2Request()
+  result.cursorShapeDevice = readObjectId(bytes, pos)
+  result.tabletTool = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type WpCursorShapeDeviceV1DestroyRequest* = object
+
+proc decodeWpCursorShapeDeviceV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): WpCursorShapeDeviceV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = WpCursorShapeDeviceV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type WpCursorShapeDeviceV1SetShapeRequest* = object
+  serial*: uint32
+  shape*: uint32
+
+proc decodeWpCursorShapeDeviceV1SetShape*(bytes: openArray[byte], fds: openArray[cint] = []): WpCursorShapeDeviceV1SetShapeRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = WpCursorShapeDeviceV1SetShapeRequest()
+  result.serial = readUint(bytes, pos)
+  result.shape = readUint(bytes, pos)
   finishRequest(bytes, pos)

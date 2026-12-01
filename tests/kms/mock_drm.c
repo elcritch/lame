@@ -263,6 +263,13 @@ int drmModePageFlip(int fd, uint32_t id, uint32_t fb, uint32_t flags, void *data
     abort();
   if (pixel)
     painted++;
+  if (getenv("LAME_MOCK_EXPECT_CURSOR")) {
+    uint8_t bytes[8];
+    if (pread(fd, bytes, sizeof(bytes), buffer_offset(fb) + 32 * pitches_by_handle[fb] + 63 * 4) != sizeof(bytes) ||
+        bytes[0] != 0x7f || bytes[1] != 0 || bytes[2] != 0x80 ||
+        bytes[4] != 0x56 || bytes[5] != 0x34 || bytes[6] != 0x12)
+      abort();
+  }
   front = (int)fb;
   flip_data = data;
   flip_fd = fd;
