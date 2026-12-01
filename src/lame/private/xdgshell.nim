@@ -1,0 +1,149 @@
+## Initial xdg-toplevel configure, mapping, and remapping.
+
+type
+  Rect* = object
+    x*, y*, width*, height*: int64
+
+  MappingPhase = enum
+    awaitingCommit
+    awaitingAck
+    readyToMap
+    mapped
+
+  XdgMapping* = object
+    phase: MappingPhase
+    serial: uint32 # Only the initial configure can be outstanding.
+
+const
+  XdgRole* = 0'u32
+  XdgDefunctSurfaces* = 1'u32
+  XdgInvalidSurfaceState* = 4'u32
+  XdgNotConstructed* = 1'u32
+  XdgAlreadyConstructed* = 2'u32
+  XdgUnconfiguredBuffer* = 3'u32
+  XdgInvalidSerial* = 4'u32
+  XdgInvalidSize* = 5'u32
+  XdgDefunctRole* = 6'u32
+
+func needsConfigure*(mapping: XdgMapping): bool {.inline.} =
+  mapping.phase == awaitingCommit
+
+func canAttach*(mapping: XdgMapping): bool {.inline.} =
+  mapping.phase in {readyToMap, mapped}
+
+func isMapped*(mapping: XdgMapping): bool {.inline.} =
+  mapping.phase == mapped
+
+proc sentConfigure*(mapping: var XdgMapping, serial: uint32) =
+  mapping = XdgMapping(phase: awaitingAck, serial: serial)
+
+proc acknowledge*(mapping: var XdgMapping, serial: uint32): bool =
+  if mapping.phase != awaitingAck or serial != mapping.serial:
+    return false
+  mapping = XdgMapping(phase: readyToMap)
+  true
+
+proc commitBuffer*(mapping: var XdgMapping, hasBuffer: bool) =
+  if hasBuffer:
+    mapping.phase = mapped
+  elif mapping.isMapped:
+    mapping = XdgMapping()
+
+func intersect*(a, b: Rect): Rect =
+  let x = max(a.x, b.x)
+  let y = max(a.y, b.y)
+  Rect(
+    x: x,
+    y: y,
+    width: max(0'i64, min(a.x + a.width, b.x + b.width) - x),
+    height: max(0'i64, min(a.y + a.height, b.y + b.height) - y),
+  )
+
+type XdgPositioner* = object
+  width*, height*: int64
+  anchorRect*: Rect
+  anchor*, gravity*, adjustments*: uint32
+  offsetX*, offsetY*: int64
+
+const
+  XdgNotTopmostPopup* = 2'u32
+  XdgInvalidPopupParent* = 3'u32
+  XdgInvalidPositioner* = 5'u32
+  horizontal = [0'i64, 0, 0, -1, 1, -1, -1, 1, 1]
+  vertical = [0'i64, -1, 1, 0, 0, -1, 1, -1, 1]
+
+func complete*(rules: XdgPositioner): bool =
+  rules.width > 0 and rules.height > 0 and rules.anchorRect.width > 0 and
+    rules.anchorRect.height > 0
+
+func anchorFits*(rules: XdgPositioner, parent: Rect): bool =
+  let anchor = rules.anchorRect
+  anchor.x >= 0 and anchor.y >= 0 and anchor.x + anchor.width <= parent.width and
+    anchor.y + anchor.height <= parent.height
+
+func anchored(start, size, direction: int64): int64 =
+  start + (direction + 1) * size div 2
+
+func positionAxis(
+    start, length, anchor, gravity, offset, size, parent, outputSize: int64,
+    canFlip, canSlide, canResize: bool,
+): tuple[start, size: int64] =
+  let original = anchored(start, length, anchor) - anchored(0, size, -gravity) + offset
+  let low = -parent
+  let high = outputSize - parent
+  result = (original, size)
+  if original >= low and original + size <= high:
+    return
+
+  if canFlip:
+    let flipped = anchored(start, length, -anchor) - anchored(0, size, gravity) + offset
+    if flipped >= low and flipped + size <= high:
+      return (flipped, size)
+  if canSlide:
+    if size <= outputSize:
+      result.start = clamp(result.start, low, high - size)
+    else:
+      result.start = clamp(result.start, high - size, low)
+  if canResize:
+    let startInside = max(result.start, low)
+    let endInside = min(result.start + size, high)
+    if startInside < endInside:
+      result = (startInside, endInside - startInside)
+
+func placePopup*(
+    rules: XdgPositioner, parentX, parentY: int64, width, height: int32
+): Rect =
+  let rect = rules.anchorRect
+  let flags = rules.adjustments
+  let x = positionAxis(
+    rect.x,
+    rect.width,
+    horizontal[int(rules.anchor)],
+    horizontal[int(rules.gravity)],
+    rules.offsetX,
+    rules.width,
+    parentX,
+    int64(width),
+    (flags and 4) != 0,
+    (flags and 1) != 0,
+    (flags and 16) != 0,
+  )
+  let y = positionAxis(
+    rect.y,
+    rect.height,
+    vertical[int(rules.anchor)],
+    vertical[int(rules.gravity)],
+    rules.offsetY,
+    rules.height,
+    parentY,
+    int64(height),
+    (flags and 8) != 0,
+    (flags and 2) != 0,
+    (flags and 32) != 0,
+  )
+  Rect(x: x.start, y: y.start, width: x.size, height: y.size)
+
+func adjacent*(popup, parent: Rect): bool =
+  let xOverlap = min(popup.x + popup.width, parent.width) - max(popup.x, 0)
+  let yOverlap = min(popup.y + popup.height, parent.height) - max(popup.y, 0)
+  (xOverlap > 0 and yOverlap >= 0) or (yOverlap > 0 and xOverlap >= 0)

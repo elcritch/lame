@@ -1,0 +1,424 @@
+when defined(nimony):
+  include ./fixtures/nimonytest
+  include ./fixtures/nimonyfiles
+  include ../src/lame/private/errorpragmas
+else:
+  import std/[tempfiles, unittest]
+  {.pragma: untypedTemplate.}
+  {.pragma: lameRaises.}
+
+import std/[endians, options, os]
+import lame/private/xdgshell
+import lame/[server, shm, transport, wire]
+import fixtures/localclient
+
+const
+  shmId = 5'u32
+  wmBase = 6'u32
+  core = 7'u32
+  shell = 8'u32
+  toplevel = 9'u32
+  pool = 10'u32
+  buffer = 11'u32
+
+template withShellClient(peer, display, body: untyped) {.untypedTemplate.} =
+  block:
+    let dir = createTempDir("lame-xdg-", "")
+    defer:
+      removeDir(dir)
+    let path = dir / "display"
+    let display = newDisplayServer(path, 6, 4, experimentalXdgShell = true)
+    defer:
+      display.close()
+    let peer = connectClient(path)
+    defer:
+      peer.close()
+
+    let globals = peer.discover(display)
+    peer.bindGlobal(globalId(globals, "wl_compositor"), "wl_compositor", 4)
+    peer.bindGlobal(globalId(globals, "wl_shm"), "wl_shm", shmId)
+    peer.bindGlobal(globalId(globals, "xdg_wm_base"), "xdg_wm_base", wmBase)
+    peer.request(4, 0, [core])
+    peer.exchange(display)
+    discard peer.event(shmId, 0)
+    discard peer.event(shmId, 0)
+    body
+
+template withToplevel(peer, display, body: untyped) {.untypedTemplate.} =
+  withShellClient(peer, display):
+    peer.request(wmBase, 2, [shell, core])
+    peer.request(shell, 1, [toplevel])
+    peer.exchange(display)
+    check peer.peekHeader().isNone
+    body
+
+proc configure(
+    peer: Transport,
+    display: DisplayServer,
+    surfaceId = core,
+    shellId = shell,
+    roleId = toplevel,
+): uint32 {.lameRaises.} =
+  peer.request(surfaceId, 6)
+  peer.exchange(display)
+  let hints = peer.event(roleId, 0)
+  var pos = HeaderSize
+  check readUint(hints, pos) == 0
+  check readUint(hints, pos) == 0
+  check readArray(hints, pos).len == 0
+  let configureEvent = peer.event(shellId, 0)
+  pos = HeaderSize
+  result = readUint(configureEvent, pos)
+  check result != 0
+
+proc createBuffer(
+    peer: Transport,
+    poolId = pool,
+    bufferId = buffer,
+    width = 1'u32,
+    height = 1'u32,
+    color = 0xff243447'u32,
+) {.lameRaises.} =
+  let (file, path) = createTempFile("lame-xdg-pixel-", ".bin")
+  defer:
+    file.close()
+  removeFile(path)
+  var pixels = newSeq[uint32](int(width * height))
+  for pixel in pixels.mitems:
+    littleEndian32(addr pixel, addr color)
+  let bytes = pixels.len * sizeof(uint32)
+  let written = file.writeBuffer(addr pixels[0], bytes)
+  assert written == bytes
+  file.flushFile()
+  peer.request(shmId, 0, [poolId, uint32(bytes)], [getFileHandle(file)])
+  peer.request(poolId, 0, [bufferId, 0, width, height, width * 4, ShmArgb8888])
+
+proc mapParent(peer: Transport, display: DisplayServer) {.lameRaises.} =
+  let serial = peer.configure(display)
+  peer.request(shell, 4, [serial])
+  peer.createBuffer(width = 4, height = 3, color = 0xff0000ff'u32)
+  peer.request(core, 1, [buffer, 0, 0])
+  peer.request(core, 6)
+  peer.exchange(display)
+  discard peer.event(buffer, 0)
+
+proc requestPopup(
+    peer: Transport, surface, parent, x, y, width, height: uint32
+) {.lameRaises.} =
+  let shell = surface + 1
+  let positioner = surface + 2
+  let popup = surface + 3
+  peer.request(4, 0, [surface])
+  peer.request(wmBase, 2, [shell, surface])
+  peer.request(wmBase, 1, [positioner])
+  peer.request(positioner, 1, [width, height])
+  peer.request(positioner, 2, [x, y, 1'u32, 1'u32])
+  peer.request(positioner, 3, [5'u32]) # top-left anchor
+  peer.request(positioner, 4, [8'u32]) # bottom-right gravity
+  peer.request(shell, 2, [popup, parent, positioner])
+  peer.request(positioner, 0) # the role must retain a snapshot of the rules
+  peer.request(surface, 6)
+
+proc ackPopup(peer: Transport, surface, x, y, width, height: uint32) {.lameRaises.} =
+  discard peer.event(1, 1) # delete_id for the positioner
+  let bounds = peer.event(surface + 3, 0)
+  var pos = HeaderSize
+  check readUint(bounds, pos) == x
+  check readUint(bounds, pos) == y
+  check readUint(bounds, pos) == width
+  check readUint(bounds, pos) == height
+  let configureEvent = peer.event(surface + 1, 0)
+  pos = HeaderSize
+  peer.request(surface + 1, 4, [readUint(configureEvent, pos)])
+
+proc expectFrame(peer: Transport, id, time: uint32) {.lameRaises.} =
+  let done = peer.event(id, 0)
+  var pos = HeaderSize
+  check readUint(done, pos) == time
+  let deleted = peer.event(1, 1)
+  pos = HeaderSize
+  check readUint(deleted, pos) == id
+
+proc expectProtocolError(peer: Transport, id, code: uint32) {.lameRaises.} =
+  let error = peer.event(1, 0)
+  var pos = HeaderSize
+  check readUint(error, pos) == id
+  check readUint(error, pos) == code
+  check readString(error, pos).len > 0
+
+suite "experimental xdg-shell toplevels":
+  test "configure, attach, and complete committed callbacks in order at repaint":
+    withToplevel(peer, display):
+      let serial = peer.configure(display)
+      peer.request(shell, 4, [serial])
+      peer.createBuffer()
+      peer.request(core, 1, [buffer, 0, 0])
+      peer.request(core, 3, [12'u32])
+      peer.request(core, 3, [13'u32])
+      peer.exchange(display)
+      display.repaint(100)
+      discard peer.readAvailable()
+      check peer.peekHeader().isNone
+
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(buffer, 0) # buffer.release
+      check peer.peekHeader().isNone
+
+      peer.request(core, 3, [14'u32]) # requested after the commit
+      peer.exchange(display)
+      display.repaint(250)
+      discard peer.readAvailable()
+      peer.expectFrame(12, 250)
+      peer.expectFrame(13, 250)
+      check peer.peekHeader().isNone
+
+      peer.request(core, 6)
+      peer.exchange(display)
+      display.repaint(500)
+      discard peer.readAvailable()
+      peer.expectFrame(14, 500)
+      display.repaint(750)
+      discard peer.readAvailable()
+      check peer.peekHeader().isNone
+
+  test "null attach unmaps until another configure, ack, and buffer commit":
+    withToplevel(peer, display):
+      let first = peer.configure(display)
+      peer.request(shell, 4, [first])
+      peer.createBuffer()
+      peer.request(core, 1, [buffer, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+
+      peer.request(core, 3, [12'u32])
+      peer.request(core, 1, [0'u32, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      display.repaint(100)
+      discard peer.readAvailable()
+      check peer.peekHeader().isNone
+
+      let second = peer.configure(display)
+      check second != first
+      peer.request(shell, 4, [second])
+      peer.request(core, 1, [buffer, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      display.repaint(200)
+      discard peer.readAvailable()
+      peer.expectFrame(12, 200)
+      check peer.peekHeader().isNone
+
+  test "attaching before the first configure or ack returns unconfigured_buffer":
+    for configured in [false, true]:
+      withToplevel(peer, display):
+        if configured:
+          discard peer.configure(display)
+        peer.createBuffer()
+        peer.request(core, 1, [buffer, 0, 0])
+        peer.exchange(display)
+        peer.expectProtocolError(shell, 3)
+        check display.clientCount == 0
+
+  test "unknown or already consumed configure serials return invalid_serial":
+    for duplicate in [false, true]:
+      withToplevel(peer, display):
+        let serial = peer.configure(display)
+        if duplicate:
+          peer.request(shell, 4, [serial])
+          peer.request(shell, 4, [serial])
+        else:
+          peer.request(shell, 4, [serial + 1'u32])
+        peer.exchange(display)
+        peer.expectProtocolError(shell, 4)
+        check display.clientCount == 0
+
+  test "an existing pending or committed buffer prevents creating an xdg_surface":
+    for committed in [false, true]:
+      withShellClient(peer, display):
+        let backing = 8'u32
+        let image = 9'u32
+        peer.createBuffer(backing, image)
+        peer.request(core, 1, [image, 0, 0])
+        if committed:
+          peer.request(core, 6)
+        peer.request(wmBase, 2, [10'u32, core])
+        peer.exchange(display)
+        if committed:
+          discard peer.event(image, 0)
+        peer.expectProtocolError(wmBase, 4)
+
+  test "a second toplevel and a zero-width geometry return xdg_surface errors":
+    for secondRole in [false, true]:
+      withToplevel(peer, display):
+        if secondRole:
+          peer.request(shell, 1, [pool])
+          peer.exchange(display)
+          peer.expectProtocolError(shell, 2)
+        else:
+          peer.request(shell, 3, [0'u32, 0, 0, 1])
+          peer.exchange(display)
+          peer.expectProtocolError(shell, 5)
+
+  test "role and shell objects must be destroyed before their owners":
+    for (id, code) in [(core, 4'u32), (shell, 6'u32), (wmBase, 1'u32)]:
+      withToplevel(peer, display):
+        peer.request(id, 0)
+        peer.exchange(display)
+        peer.expectProtocolError(id, code)
+        check display.clientCount == 0
+
+  test "destroying the role retires queued callbacks without a frame event":
+    withToplevel(peer, display):
+      let serial = peer.configure(display)
+      peer.request(shell, 4, [serial])
+      peer.createBuffer()
+      peer.request(core, 1, [buffer, 0, 0])
+      peer.request(core, 3, [12'u32])
+      peer.request(core, 6)
+      peer.request(toplevel, 0)
+      peer.request(shell, 0)
+      peer.request(core, 0)
+      peer.request(wmBase, 0)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      for id in [12'u32, toplevel, shell, core, wmBase]:
+        let deleted = peer.event(1, 1)
+        var pos = HeaderSize
+        check readUint(deleted, pos) == id
+      display.repaint(100)
+      discard peer.readAvailable()
+      check peer.peekHeader().isNone
+      check display.clientCount == 1
+
+suite "xdg popups and framebuffer composition":
+  test "a clipped translucent popup blends over the parent and preserves snapshots":
+    withToplevel(peer, display):
+      peer.mapParent(display)
+      peer.requestPopup(12, shell, 3, 1, 4, 2)
+      peer.exchange(display)
+      peer.ackPopup(12, 3, 1, 4, 2)
+      peer.createBuffer(16, 17, 4, 2, 0x80800000'u32)
+      peer.request(12, 1, [17'u32, 0, 0])
+      peer.request(12, 6)
+      peer.exchange(display)
+      discard peer.event(17, 0)
+
+      let frame = display.compose()
+      check frame.width == 6 and frame.height == 4
+      check frame.pixels[0] == 0xff0000ff'u32
+      check frame.pixels[5] == 0
+      check frame.pixels[9] == 0xff80007f'u32
+      check frame.pixels[10] == 0x80800000'u32
+      check frame.pixels[11] == 0x80800000'u32
+      check frame.pixels[12] == 0xff0000ff'u32
+      check frame.pixels[18] == 0
+
+      peer.request(15, 0)
+      peer.exchange(display)
+      discard peer.event(1, 1)
+      let withoutPopup = display.compose()
+      check withoutPopup.pixels[9] == 0xff0000ff'u32
+      check withoutPopup.pixels[10] == 0
+      check frame.pixels[9] == 0xff80007f'u32
+
+  test "popups stay above their parent and below later toplevels":
+    withToplevel(peer, display):
+      peer.mapParent(display)
+      peer.request(4, 0, [12'u32])
+      peer.request(wmBase, 2, [13'u32, 12])
+      peer.request(13, 1, [14'u32])
+      let serial = peer.configure(display, 12, 13, 14)
+      peer.request(13, 4, [serial])
+      peer.createBuffer(15, 16, 2, 2, 0xff00ff00'u32)
+      peer.request(12, 1, [16'u32, 0, 0])
+      peer.request(12, 6)
+      peer.exchange(display)
+      discard peer.event(16, 0)
+
+      peer.requestPopup(17, shell, 1, 1, 2, 2)
+      peer.exchange(display)
+      peer.ackPopup(17, 1, 1, 2, 2)
+      peer.createBuffer(21, 22, 2, 2, 0xffff0000'u32)
+      peer.request(17, 1, [22'u32, 0, 0])
+      peer.request(17, 6)
+      peer.exchange(display)
+      discard peer.event(22, 0)
+      let frame = display.compose()
+      check frame.pixels[7] == 0xff00ff00'u32
+      check frame.pixels[8] == 0xffff0000'u32
+
+      peer.request(14, 0)
+      peer.exchange(display)
+      discard peer.event(1, 1)
+      check display.compose().pixels[7] == 0xffff0000'u32
+
+  test "a parent detach dismisses its popup and removes both layers":
+    withToplevel(peer, display):
+      peer.mapParent(display)
+      peer.requestPopup(12, shell, 1, 1, 1, 1)
+      peer.exchange(display)
+      peer.ackPopup(12, 1, 1, 1, 1)
+      peer.createBuffer(16, 17, color = 0xff00ff00'u32)
+      peer.request(12, 1, [17'u32, 0, 0])
+      peer.request(12, 6)
+      peer.exchange(display)
+      discard peer.event(17, 0)
+      check display.compose().pixels[7] == 0xff00ff00'u32
+
+      peer.request(core, 1, [0'u32, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(15, 1) # popup_done
+      check display.compose().pixels == newSeq[uint32](24)
+
+  test "nested popups cannot be destroyed below a popup in the same stack":
+    withToplevel(peer, display):
+      peer.mapParent(display)
+      peer.requestPopup(12, shell, 1, 1, 2, 2)
+      peer.exchange(display)
+      peer.ackPopup(12, 1, 1, 2, 2)
+      peer.createBuffer(16, 17, 2, 2)
+      peer.request(12, 1, [17'u32, 0, 0])
+      peer.request(12, 6)
+      peer.exchange(display)
+      discard peer.event(17, 0)
+
+      peer.requestPopup(18, 13, 1, 1, 1, 1)
+      peer.exchange(display)
+      peer.ackPopup(18, 1, 1, 1, 1)
+      peer.request(15, 0)
+      peer.exchange(display)
+      peer.expectProtocolError(wmBase, 2)
+      check display.compose().pixels == newSeq[uint32](24)
+
+  test "an incomplete positioner cannot be used for a popup":
+    withToplevel(peer, display):
+      peer.mapParent(display)
+      peer.request(4, 0, [12'u32])
+      peer.request(wmBase, 2, [13'u32, 12])
+      peer.request(wmBase, 1, [14'u32])
+      peer.request(14, 1, [1'u32, 1]) # no anchor rectangle
+      peer.request(13, 2, [15'u32, shell, 14])
+      peer.exchange(display)
+      peer.expectProtocolError(wmBase, 5)
+
+  test "popup constraints apply flip before slide and resize to the output":
+    var rules = XdgPositioner(
+      width: 2,
+      height: 1,
+      anchorRect: Rect(x: 3, y: 1, width: 1, height: 1),
+      anchor: 4,
+      gravity: 4,
+      adjustments: 5,
+    )
+    check rules.placePopup(0, 0, 4, 4).x == 1
+    rules.adjustments = 1
+    check rules.placePopup(0, 0, 4, 4).x == 2
+    rules.adjustments = 16
+    rules.anchor = 3
+    let cropped = rules.placePopup(0, 0, 4, 4)
+    check cropped.x == 3 and cropped.width == 1

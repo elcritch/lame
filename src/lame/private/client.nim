@@ -5,6 +5,7 @@ when defined(nimony):
 
 import std/[options, tables]
 import ../[protocol, shm, transport, wire]
+import ./[scene, xdgshell]
 when not defined(nimony):
   import ./errors
 include ./errorpragmas
@@ -31,6 +32,16 @@ type
     shmGlobal = "wl_shm"
     shmPool = "wl_shm_pool"
     buffer = "wl_buffer"
+    xdgWmBase = "xdg_wm_base"
+    xdgSurface = "xdg_surface"
+    xdgToplevel = "xdg_toplevel"
+    xdgPositioner = "xdg_positioner"
+    xdgPopup = "xdg_popup"
+
+  SurfaceRole = enum
+    noRole
+    toplevelRole
+    popupRole
 
   Resource = ref object
     id, version: uint32
@@ -40,20 +51,40 @@ type
     of buffer:
       storage: ShmBuffer
     of surface:
-      attaching: bool
+      attaching, hasBuffer: bool
+      role: SurfaceRole
       pendingBuffer: Resource
       x, y: int32
-      frameCallbacks: seq[uint32]
+      pendingFrames, committedFrames: seq[uint32]
+      xdgSurfaceId, roleId: uint32
+      mapping: XdgMapping
+      pendingGeometry, geometry: Option[Rect]
+      content: Rect
+      windowX, windowY: int64
+      layer: Layer
+    of xdgWmBase:
+      shellSurfaces: int
+    of xdgSurface:
+      wmBase, coreSurface: Resource
+    of xdgToplevel, xdgPopup:
+      shellSurface: Resource
+      popupParent, popupRoot: Resource
+      popupRules: XdgPositioner
+      dismissed: bool
+    of xdgPositioner:
+      positioner: XdgPositioner
     else:
       discard
 
   Client* = ref object
     id: uint64
-    nextObject: uint32
+    nextObject, configureSerial: uint32
     transport*: Transport
     objects: Table[uint32, Resource]
     bufferedWork*, closing*: bool
-    eof: bool
+    eof, experimentalXdgShell: bool
+    mappedSurfaces, popupStack: seq[Resource]
+    scene: Scene
 
 when defined(nimony):
   type ProtocolError = ref object of LameError
@@ -64,7 +95,8 @@ else:
     objectId, code: uint32
 
 const
-  globals = [compositor, shmGlobal, output]
+  globals = [compositor, shmGlobal, output, xdgWmBase]
+  WlDefunctRole = 4'u32
   maxObjects = 4096
   requestsPerStep = 32
 
@@ -89,8 +121,16 @@ proc register(
   if id == c.nextObject:
     inc c.nextObject
 
-proc newClient*(id: uint64, transport: Transport): Client {.lameRaises.} =
-  result = Client(id: id, nextObject: 1, transport: transport)
+proc newClient*(
+    id: uint64, transport: Transport, scene: Scene, experimentalXdgShell: bool
+): Client {.lameRaises.} =
+  result = Client(
+    id: id,
+    nextObject: 1,
+    transport: transport,
+    scene: scene,
+    experimentalXdgShell: experimentalXdgShell,
+  )
   discard result.register(1, display)
 
 proc lookup(c: Client, id: uint32): Resource {.lameRaises.} =
@@ -122,11 +162,15 @@ proc retire(c: Client, id: uint32) {.lameRaises.} =
   c.objects.del(id)
   c.send encodeWlDisplayDeleteId(1, id)
 
-proc bindGlobal(
-    c: Client, packet: IncomingMessage, resource: Resource, width, height: int32
-) {.lameRaises.} =
+func globalCount(c: Client): int {.inline.} =
+  if c.experimentalXdgShell:
+    globals.len
+  else:
+    globals.len - 1
+
+proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRaises.} =
   let request = decodeWlRegistryBind(packet.bytes, packet.fds)
-  if request.name == 0 or request.name > uint32(globals.len):
+  if request.name == 0 or request.name > uint32(c.globalCount):
     fail(resource.id, 0, "unknown registry global " & $request.name)
   let kind = globals[int(request.name) - 1]
   if request.id.interfaceName != $kind or request.id.version != 1:
@@ -136,17 +180,35 @@ proc bindGlobal(
   case kind
   of output:
     c.send encodeWlOutputGeometry(id, 0, 0, 0, 0, 0, "Lame", "Virtual output", 0)
-    c.send encodeWlOutputMode(id, 3, width, height, 60_000)
+    c.send encodeWlOutputMode(id, 3, c.scene.width, c.scene.height, 60_000)
   of shmGlobal:
     c.send encodeWlShmFormat(id, ShmArgb8888)
     c.send encodeWlShmFormat(id, ShmXrgb8888)
   else:
     discard
 
+func windowGeometry(core: Resource): Rect =
+  core.geometry.get(core.content)
+
+proc applyGeometry(core: Resource) {.lameRaises.} =
+  if core.layer != nil:
+    if core.pendingGeometry.isSome:
+      let bounds = intersect(core.content, core.pendingGeometry.get)
+      if bounds.width == 0 or bounds.height == 0:
+        fail(
+          core.xdgSurfaceId, XdgInvalidSize, "window geometry falls outside the buffer"
+        )
+      core.geometry = some(bounds)
+      core.pendingGeometry = default(Option[Rect])
+    let bounds = core.windowGeometry()
+    core.layer.x = core.windowX + core.content.x - bounds.x
+    core.layer.y = core.windowY + core.content.y - bounds.y
+
 proc commitAttachment(
-    c: Client, resource: Resource, onCommit: CommitHandler
+    c: Client, resource: Resource, parent: Layer, onCommit: CommitHandler
 ) {.lameRaises.} =
   if not resource.attaching:
+    resource.applyGeometry()
     return
   let attached = resource.pendingBuffer
   var commit =
@@ -154,18 +216,397 @@ proc commitAttachment(
   if attached != nil:
     # A client may destroy a buffer after attach and reuse its numeric ID.
     let live = c.objects.getOrDefault(attached.id) == attached
+    var frame = ShmFrame()
     try:
-      commit.frame = some(readFrame(attached.storage))
+      frame = readFrame(attached.storage)
     except ShmError as err:
       if live:
         fail(attached.id, err.code, err.msg)
       fail(1, 3, "unable to read a destroyed buffer: " & err.msg)
+    if onCommit != nil:
+      commit.frame = some(frame)
+    if resource.mapping.isMapped:
+      resource.content = Rect(
+        x: resource.content.x + int64(resource.x),
+        y: resource.content.y + int64(resource.y),
+        width: int64(frame.width),
+        height: int64(frame.height),
+      )
+      if not c.scene.setFrame(resource.layer, parent, frame):
+        fail(1, 2, "display surface memory limit reached")
+      resource.applyGeometry()
     if live:
       c.send encodeWlBufferRelease(attached.id)
+  resource.hasBuffer = attached != nil
   resource.attaching = false
   resource.pendingBuffer = nil
   if onCommit != nil:
     onCommit(commit)
+
+proc unmap(c: Client, resource: Resource) =
+  if resource.mapping.isMapped:
+    for i in 0 ..< c.mappedSurfaces.len:
+      if c.mappedSurfaces[i] == resource:
+        c.mappedSurfaces.delete(i)
+        break
+  c.scene.remove(resource.layer)
+  resource.content = Rect()
+  resource.mapping.commitBuffer(false)
+
+proc descendsFrom(c: Client, popup, ancestor: Resource): bool =
+  var parent = popup.popupParent
+  while parent != nil:
+    if parent == ancestor:
+      return true
+    if parent.role != popupRole:
+      break
+    let role = c.objects.getOrDefault(parent.roleId)
+    if role == nil:
+      break
+    parent = role.popupParent
+  false
+
+proc dismissPopup(c: Client, popup: Resource) {.lameRaises.} =
+  if not popup.dismissed:
+    let core = popup.shellSurface.coreSurface
+    c.unmap(core)
+    core.mapping = XdgMapping()
+    core.hasBuffer = false
+    core.attaching = false
+    core.pendingBuffer = nil
+    popup.dismissed = true
+    c.send encodeXdgPopupPopupDone(popup.id)
+
+proc dismissChildren(c: Client, core: Resource) {.lameRaises.} =
+  for i in countdown(c.popupStack.high, 0):
+    let popup = c.popupStack[i]
+    if c.descendsFrom(popup, core):
+      c.dismissPopup(popup)
+
+proc requireTopmost(c: Client, popup: Resource, mappedOnly = false) {.lameRaises.} =
+  for i in countdown(c.popupStack.high, 0):
+    let candidate = c.popupStack[i]
+    if candidate == popup:
+      return
+    if candidate.popupRoot == popup.popupRoot and
+        (not mappedOnly or candidate.shellSurface.coreSurface.mapping.isMapped):
+      fail(
+        popup.shellSurface.wmBase.id, XdgNotTopmostPopup, "popup is below another popup"
+      )
+
+proc sendConfigure(c: Client, core, popup: Resource) {.lameRaises.} =
+  if popup == nil:
+    c.send encodeXdgToplevelConfigure(core.roleId, 0, 0, [])
+  else:
+    let parent = popup.popupParent
+    let wmId = popup.shellSurface.wmBase.id
+    if not parent.mapping.isMapped:
+      fail(wmId, XdgInvalidPopupParent, "popup parent must be mapped")
+    let geometry = parent.windowGeometry()
+    if not popup.popupRules.anchorFits(geometry):
+      fail(
+        wmId, XdgInvalidPositioner, "popup anchor rectangle falls outside its parent"
+      )
+
+    let rect = popup.popupRules.placePopup(
+      parent.windowX, parent.windowY, c.scene.width, c.scene.height
+    )
+    if not rect.adjacent(geometry) or rect.x < int64(low(int32)) or
+        rect.x > int64(high(int32)) or rect.y < int64(low(int32)) or
+        rect.y > int64(high(int32)):
+      fail(wmId, XdgInvalidPositioner, "popup placement must touch its parent")
+    core.windowX = parent.windowX + rect.x
+    core.windowY = parent.windowY + rect.y
+    c.send encodeXdgPopupConfigure(
+      popup.id, int32(rect.x), int32(rect.y), int32(rect.width), int32(rect.height)
+    )
+
+  inc c.configureSerial
+  if c.configureSerial == 0:
+    inc c.configureSerial
+  c.send encodeXdgSurfaceConfigure(core.xdgSurfaceId, c.configureSerial)
+  core.mapping.sentConfigure(c.configureSerial)
+
+proc commitSurface(
+    c: Client, resource: Resource, onCommit: CommitHandler
+) {.lameRaises.} =
+  var parentLayer: Layer = nil
+  if resource.xdgSurfaceId != 0:
+    if resource.roleId == 0:
+      fail(resource.xdgSurfaceId, XdgNotConstructed, "xdg_surface has no role object")
+    let popup =
+      if resource.role == popupRole:
+        c.lookup(resource.roleId)
+      else:
+        nil
+    if popup == nil or not popup.dismissed:
+      if resource.mapping.needsConfigure:
+        c.sendConfigure(resource, popup)
+      elif resource.attaching:
+        if resource.pendingBuffer == nil:
+          if resource.mapping.isMapped:
+            c.dismissChildren(resource)
+            if popup != nil:
+              # A popup role can be configured only once at version 1.
+              c.dismissPopup(popup)
+              resource.attaching = true
+            else:
+              c.unmap(resource)
+        else:
+          if popup != nil:
+            if not popup.popupParent.mapping.isMapped:
+              fail(
+                popup.shellSurface.wmBase.id, XdgInvalidPopupParent,
+                "popup parent is unmapped",
+              )
+            parentLayer = popup.popupParent.layer
+          if not resource.mapping.isMapped:
+            if popup != nil:
+              c.requireTopmost(popup, mappedOnly = true)
+            c.mappedSurfaces.add(resource)
+          resource.mapping.commitBuffer(true)
+  for i in 0 ..< resource.pendingFrames.len:
+    resource.committedFrames.add(resource.pendingFrames[i])
+  resource.pendingFrames.setLen(0)
+  c.commitAttachment(resource, parentLayer, onCommit)
+
+proc retireFrameCallbacks(c: Client, core: Resource) {.lameRaises.} =
+  for i in 0 ..< core.committedFrames.len:
+    c.retire(core.committedFrames[i])
+  for i in 0 ..< core.pendingFrames.len:
+    c.retire(core.pendingFrames[i])
+  core.committedFrames.setLen(0)
+  core.pendingFrames.setLen(0)
+
+proc handleXdgWmBase(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "destroy":
+    discard packet.decode(decodeXdgWmBaseDestroy)
+    if resource.shellSurfaces != 0:
+      fail(
+        resource.id, XdgDefunctSurfaces,
+        "destroy xdg_surface objects before xdg_wm_base",
+      )
+    c.retire(resource.id)
+  of "create_positioner":
+    let req = packet.decode(decodeXdgWmBaseCreatePositioner)
+    discard c.register(req.id, xdgPositioner, resource.version)
+  of "get_xdg_surface":
+    let req = packet.decode(decodeXdgWmBaseGetXdgSurface)
+    let core = c.nullable(req.surface, surface)
+    if core.xdgSurfaceId != 0 or core.role != noRole:
+      fail(resource.id, XdgRole, "wl_surface already has a shell surface or role")
+    if core.hasBuffer or core.pendingBuffer != nil:
+      fail(resource.id, XdgInvalidSurfaceState, "wl_surface already has a buffer")
+    let shell = c.register(req.id, xdgSurface, resource.version)
+    shell.wmBase = resource
+    shell.coreSurface = core
+    core.xdgSurfaceId = shell.id
+    inc resource.shellSurfaces
+  of "pong":
+    discard packet.decode(decodeXdgWmBasePong)
+  else:
+    fail(resource.id, 1, "unsupported xdg_wm_base request")
+
+proc handlePositioner(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "destroy":
+    discard packet.decode(decodeXdgPositionerDestroy)
+    c.retire(resource.id)
+  of "set_size":
+    let req = packet.decode(decodeXdgPositionerSetSize)
+    if req.width <= 0 or req.height <= 0:
+      fail(resource.id, 0, "popup size must be positive")
+    resource.positioner.width = int64(req.width)
+    resource.positioner.height = int64(req.height)
+  of "set_anchor_rect":
+    let req = packet.decode(decodeXdgPositionerSetAnchorRect)
+    if req.width < 0 or req.height < 0:
+      fail(resource.id, 0, "popup anchor rectangle cannot be negative")
+    resource.positioner.anchorRect = Rect(
+      x: int64(req.x),
+      y: int64(req.y),
+      width: int64(req.width),
+      height: int64(req.height),
+    )
+  of "set_anchor":
+    let req = packet.decode(decodeXdgPositionerSetAnchor)
+    if req.anchor > 8:
+      fail(resource.id, 0, "invalid popup anchor")
+    resource.positioner.anchor = req.anchor
+  of "set_gravity":
+    let req = packet.decode(decodeXdgPositionerSetGravity)
+    if req.gravity > 8:
+      fail(resource.id, 0, "invalid popup gravity")
+    resource.positioner.gravity = req.gravity
+  of "set_constraint_adjustment":
+    let req = packet.decode(decodeXdgPositionerSetConstraintAdjustment)
+    if req.constraintAdjustment > 63:
+      fail(resource.id, 0, "invalid popup adjustment flags")
+    resource.positioner.adjustments = req.constraintAdjustment
+  of "set_offset":
+    let req = packet.decode(decodeXdgPositionerSetOffset)
+    resource.positioner.offsetX = int64(req.x)
+    resource.positioner.offsetY = int64(req.y)
+  else:
+    fail(1, 1, "unknown request at the bound positioner version")
+
+proc createPopup(
+    c: Client, shell: Resource, req: XdgSurfaceGetPopupRequest
+) {.lameRaises.} =
+  let core = shell.coreSurface
+  if core.roleId != 0 or core.role == toplevelRole:
+    fail(shell.id, XdgAlreadyConstructed, "xdg_surface already has a role")
+  let parentShell = c.nullable(req.parent, xdgSurface)
+  let wmId = shell.wmBase.id
+  if parentShell == nil or parentShell == shell or parentShell.coreSurface.roleId == 0:
+    fail(wmId, XdgInvalidPopupParent, "popup requires a parent with a role")
+  let parent = parentShell.coreSurface
+  let rules = c.nullable(req.positioner, xdgPositioner).positioner
+  if not rules.complete:
+    fail(
+      wmId, XdgInvalidPositioner, "popup positioner needs a size and anchor rectangle"
+    )
+
+  let root =
+    if parent.role == popupRole:
+      c.lookup(parent.roleId).popupRoot
+    else:
+      parent
+  let popup = c.register(req.id, xdgPopup, shell.version)
+  popup.shellSurface = shell
+  popup.popupParent = parent
+  popup.popupRoot = root
+  popup.popupRules = rules
+  core.roleId = popup.id
+  core.role = popupRole
+  c.popupStack.add(popup)
+
+proc handleXdgSurface(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let core = resource.coreSurface
+  case name
+  of "destroy":
+    discard packet.decode(decodeXdgSurfaceDestroy)
+    if core.roleId != 0:
+      fail(resource.id, XdgDefunctRole, "destroy xdg_toplevel before xdg_surface")
+    core.xdgSurfaceId = 0
+    core.geometry = default(Option[Rect])
+    core.pendingGeometry = default(Option[Rect])
+    dec resource.wmBase.shellSurfaces
+    c.retire(resource.id)
+  of "get_toplevel":
+    let req = packet.decode(decodeXdgSurfaceGetToplevel)
+    if core.roleId != 0 or core.role == popupRole:
+      fail(resource.id, XdgAlreadyConstructed, "xdg_surface already has a role")
+    let toplevel = c.register(req.id, xdgToplevel, resource.version)
+    toplevel.shellSurface = resource
+    core.roleId = toplevel.id
+    core.role = toplevelRole
+  of "get_popup":
+    c.createPopup(resource, packet.decode(decodeXdgSurfaceGetPopup))
+  of "ack_configure", "set_window_geometry":
+    if core.roleId == 0:
+      fail(resource.id, XdgNotConstructed, "xdg_surface has no role object")
+    if name == "ack_configure":
+      let req = packet.decode(decodeXdgSurfaceAckConfigure)
+      if not core.mapping.acknowledge(req.serial):
+        fail(resource.id, XdgInvalidSerial, "unknown or consumed configure serial")
+    else:
+      let req = packet.decode(decodeXdgSurfaceSetWindowGeometry)
+      if req.width <= 0 or req.height <= 0:
+        fail(
+          resource.id, XdgInvalidSize, "window geometry must have positive dimensions"
+        )
+      core.pendingGeometry = some(
+        Rect(
+          x: int64(req.x),
+          y: int64(req.y),
+          width: int64(req.width),
+          height: int64(req.height),
+        )
+      )
+  else:
+    fail(1, 1, "unknown request at the bound xdg_surface version")
+
+proc destroyRole(c: Client, resource: Resource) {.lameRaises.} =
+  let core = resource.shellSurface.coreSurface
+  c.dismissChildren(core)
+  c.unmap(core)
+  core.mapping = XdgMapping()
+  core.roleId = 0
+  core.attaching = false
+  core.pendingBuffer = nil
+  core.hasBuffer = false
+  c.retireFrameCallbacks(core)
+  c.retire(resource.id)
+
+proc handleXdgToplevel(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "destroy":
+    discard packet.decode(decodeXdgToplevelDestroy)
+    c.destroyRole(resource)
+  of "set_title":
+    discard packet.decode(decodeXdgToplevelSetTitle)
+  of "set_app_id":
+    discard packet.decode(decodeXdgToplevelSetAppId)
+  else:
+    fail(1, 1, "unsupported experimental xdg_toplevel request")
+
+proc handlePopup(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "destroy":
+    discard packet.decode(decodeXdgPopupDestroy)
+    c.requireTopmost(resource)
+    c.destroyRole(resource)
+    for i in 0 ..< c.popupStack.len:
+      if c.popupStack[i] == resource:
+        c.popupStack.delete(i)
+        break
+  of "grab":
+    let req = packet.decode(decodeXdgPopupGrab)
+    discard c.lookup(req.seat) # There is no wl_seat global in the headless display.
+    fail(1, 0, "popup grab does not reference a seat")
+  else:
+    fail(1, 1, "unknown request at the bound popup version")
+
+proc clearMapped(c: Client) =
+  for i in 0 ..< c.mappedSurfaces.len:
+    c.scene.remove(c.mappedSurfaces[i].layer)
+  c.mappedSurfaces.setLen(0)
+  c.popupStack.setLen(0)
+
+proc close*(c: Client) =
+  c.clearMapped()
+  c.transport.close()
+
+proc repaint*(c: Client, timeMs: uint32): bool =
+  if c.closing:
+    return true
+  try:
+    var queued = false
+    for i in 0 ..< c.mappedSurfaces.len:
+      let core = c.mappedSurfaces[i]
+      for j in 0 ..< core.committedFrames.len:
+        let id = core.committedFrames[j]
+        c.send encodeWlCallbackDone(id, timeMs)
+        c.retire(id)
+        queued = true
+      core.committedFrames.setLen(0)
+    if queued:
+      c.transport.flush()
+    result = true
+  except LameError:
+    result = false
 
 proc handleSurface(
     c: Client,
@@ -177,13 +618,21 @@ proc handleSurface(
   case name
   of "attach":
     let req = packet.decode(decodeWlSurfaceAttach)
-    resource.pendingBuffer = c.nullable(req.buffer, buffer)
+    let attached = c.nullable(req.buffer, buffer)
+    if attached != nil and resource.xdgSurfaceId != 0:
+      if resource.roleId == 0:
+        fail(resource.xdgSurfaceId, XdgNotConstructed, "xdg_surface has no role object")
+      if not resource.mapping.canAttach:
+        fail(
+          resource.xdgSurfaceId, XdgUnconfiguredBuffer, "ack configure before attaching"
+        )
+    resource.pendingBuffer = attached
     resource.x = req.x
     resource.y = req.y
     resource.attaching = true
   of "commit":
     discard packet.decode(decodeWlSurfaceCommit)
-    c.commitAttachment(resource, onCommit)
+    c.commitSurface(resource, onCommit)
   of "damage":
     # The CPU reader copies the entire new attachment.
     discard packet.decode(decodeWlSurfaceDamage)
@@ -194,12 +643,12 @@ proc handleSurface(
   of "frame":
     let id = packet.decode(decodeWlSurfaceFrame).callback
     discard c.register(id, callback)
-    # Core surfaces have no shell role yet. A hidden surface receives no repaint.
-    resource.frameCallbacks.add(id)
+    resource.pendingFrames.add(id)
   of "destroy":
     discard packet.decode(decodeWlSurfaceDestroy)
-    for i in 0 ..< resource.frameCallbacks.len:
-      c.retire(resource.frameCallbacks[i])
+    if resource.xdgSurfaceId != 0:
+      fail(resource.id, WlDefunctRole, "destroy shell objects before wl_surface")
+    c.retireFrameCallbacks(resource)
     c.retire(resource.id)
   else:
     fail(resource.id, 1, "unsupported wl_surface request")
@@ -209,7 +658,6 @@ proc dispatch(
     resource: Resource,
     name: string,
     packet: IncomingMessage,
-    width, height: int32,
     onCommit: CommitHandler,
 ) {.lameRaises.} =
   case resource.kind
@@ -222,10 +670,10 @@ proc dispatch(
     else:
       let id = packet.decode(decodeWlDisplayGetRegistry).registry
       discard c.register(id, registry)
-      for index, kind in globals:
-        c.send encodeWlRegistryGlobal(id, uint32(index + 1), $kind, 1)
+      for index in 0 ..< c.globalCount:
+        c.send encodeWlRegistryGlobal(id, uint32(index + 1), $globals[index], 1)
   of registry:
-    c.bindGlobal(packet, resource, width, height)
+    c.bindGlobal(packet, resource)
   of compositor:
     if name == "create_surface":
       discard c.register(packet.decode(decodeWlCompositorCreateSurface).id, surface)
@@ -261,12 +709,20 @@ proc dispatch(
   of buffer:
     discard packet.decode(decodeWlBufferDestroy)
     c.retire(resource.id)
+  of xdgWmBase:
+    c.handleXdgWmBase(resource, name, packet)
+  of xdgSurface:
+    c.handleXdgSurface(resource, name, packet)
+  of xdgToplevel:
+    c.handleXdgToplevel(resource, name, packet)
+  of xdgPositioner:
+    c.handlePositioner(resource, name, packet)
+  of xdgPopup:
+    c.handlePopup(resource, name, packet)
   of callback, output:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
 
-proc dispatchAvailable(
-    c: Client, width, height: int32, onCommit: CommitHandler
-) {.lameRaises.} =
+proc dispatchAvailable(c: Client, onCommit: CommitHandler) {.lameRaises.} =
   c.bufferedWork = false
   for i in 0 ..< requestsPerStep:
     let header = c.transport.peekHeader()
@@ -282,7 +738,7 @@ proc dispatchAvailable(
       break
     let packet = message.get
     try:
-      c.dispatch(resource, info.get.name, packet, width, height, onCommit)
+      c.dispatch(resource, info.get.name, packet, onCommit)
     except ShmError as err:
       fail(resource.id, err.code, err.msg)
     except WireError as err:
@@ -294,24 +750,24 @@ proc dispatchAvailable(
   if c.eof and not c.bufferedWork:
     c.closing = true
 
-proc service*(
-    c: Client, readable: bool, width, height: int32, onCommit: CommitHandler
-): bool =
+proc service*(c: Client, readable: bool, onCommit: CommitHandler): bool =
   ## A fatal client error is delivered on its own connection only.
   try:
     if not c.closing:
       try:
         if readable and not c.eof and not c.bufferedWork:
           c.eof = not c.transport.readAvailable()
-        c.dispatchAvailable(width, height, onCommit)
+        c.dispatchAvailable(onCommit)
       except ProtocolError as err:
         c.closing = true
         c.bufferedWork = false
+        c.clearMapped()
         c.objects.clear()
         c.send encodeWlDisplayError(1, err.objectId, err.code, err.msg)
       except WireError as err:
         c.closing = true
         c.bufferedWork = false
+        c.clearMapped()
         c.objects.clear()
         c.send encodeWlDisplayError(1, 1, 1, err.msg)
     c.transport.flush()

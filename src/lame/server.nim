@@ -12,18 +12,18 @@ when not defined(nimony):
   import ./private/errors
 include ./private/errorpragmas
 import ./private/oscompat
-import ./private/[client, displaysocket]
-import ./transport
+import ./private/[client, displaysocket, scene]
+import ./[shm, transport]
 
 export SurfaceCommit, CommitHandler
 
 type DisplayServer* = ref object
   endpoint: DisplaySocket
+  scene: Scene
   clients: seq[Client]
   nextClient: uint64
-  width, height: int32
   onCommit: CommitHandler
-  stepping: bool
+  stepping, experimentalXdgShell: bool
   retryAcceptAt: MonoTime
 
 proc newDisplayServer*(
@@ -31,17 +31,20 @@ proc newDisplayServer*(
     width: Positive = 640,
     height: Positive = 480,
     onCommit: CommitHandler = nil,
+    experimentalXdgShell = false,
 ): DisplayServer {.lameRaises.} =
   ## Listens at an absolute socket path in an existing private runtime directory.
   ## `onCommit` runs inside `step` and observes copied attachments, including
   ## those on roleless surfaces. The callback may retain the frame.
+  ## `experimentalXdgShell` enables the initial toplevel handshake. The host
+  ## calls `repaint` when mapped surfaces can draw their next frame.
   if int64(width) > high(int32) or int64(height) > high(int32):
     failWire("output dimensions exceed the Wayland integer range")
   DisplayServer(
     endpoint: openDisplaySocket(socketPath),
-    width: int32(width),
-    height: int32(height),
+    scene: Scene(width: int32(width), height: int32(height)),
     onCommit: onCommit,
+    experimentalXdgShell: experimentalXdgShell,
   )
 
 proc clientCount*(server: DisplayServer): int =
@@ -54,7 +57,7 @@ proc close*(server: DisplayServer) =
     return
   server.endpoint.close()
   for i in 0 ..< server.clients.len:
-    server.clients[i].transport.close()
+    server.clients[i].close()
   server.clients.setLen(0)
   server.onCommit = nil
 
@@ -81,7 +84,9 @@ proc acceptClients(server: DisplayServer) {.lameRaises.} =
         # A peer can disconnect between accept and socket setup.
         continue
       inc server.nextClient
-      server.clients.add newClient(server.nextClient, peer)
+      server.clients.add newClient(
+        server.nextClient, peer, server.scene, server.experimentalXdgShell
+      )
 
 proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   ## Waits up to `timeoutMs` milliseconds and services ready clients once.
@@ -128,13 +133,36 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
     if events == 0 and not c.bufferedWork:
       continue
     let readable = (events and (POLLIN or POLLHUP)) != 0
-    let keep =
-      (events and (POLLERR or POLLNVAL)) == 0 and
-      c.service(readable, server.width, server.height, onCommit)
+    let keep = (events and (POLLERR or POLLNVAL)) == 0 and c.service(readable, onCommit)
     if server.endpoint.fd < 0:
       return # The commit handler closed the display.
     if not keep:
-      c.transport.close()
-      server.clients.del(i)
+      c.close()
+      server.clients.delete(i)
   if (polls[0].revents and POLLIN) != 0:
     server.acceptClients()
+
+proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
+  ## Completes committed frame callbacks on mapped surfaces. The host supplies
+  ## a wrapping, monotonic millisecond timestamp from its repaint clock.
+  if server.endpoint.fd < 0:
+    failWire("display is closed")
+  if server.stepping:
+    failWire("cannot repaint during a display step")
+  for i in countdown(server.clients.high, 0):
+    let c = server.clients[i]
+    if not c.repaint(timeMs):
+      c.close()
+      server.clients.delete(i)
+
+proc compose*(server: DisplayServer): ShmFrame {.lameRaises.} =
+  ## Returns an independent, output-sized snapshot of the mapped surfaces.
+  ## Uncovered pixels are transparent. Toplevels are stacked in mapping order.
+  if server.endpoint.fd < 0:
+    failWire("display is closed")
+  let width = server.scene.width
+  let height = server.scene.height
+  if width > MaxShmDimension or height > MaxShmDimension or
+      int64(width) * int64(height) > MaxShmFrameBytes div sizeof(uint32):
+    failWire("output exceeds the framebuffer size limit")
+  server.scene.compose()

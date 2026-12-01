@@ -2,7 +2,16 @@
 
 Lame is a Wayland display server written in Nim. The headless server listens on a Unix socket, handles registry discovery and round trips, and advertises version 1 of `wl_compositor`, `wl_shm`, and a virtual `wl_output`. A client can attach an ARGB8888 or XRGB8888 shared-memory buffer, destroy the pool, and commit the surface. Lame copies the pixels and releases the buffer.
 
-Embedders can observe attachments through `newDisplayServer(socketPath, onCommit = ...)` and drive the display with `step(timeoutMs)`. Each callback receives the client ID, surface ID, attach offset, and a packed CPU frame, or `none` on detach. This works for inspecting roleless surfaces. Window roles, input dispatch, and repaint scheduling are planned. [Implementation plan](PLAN.md)
+Embedders can observe attachments through `newDisplayServer(socketPath, onCommit = ...)` and drive the display with `step(timeoutMs)`. Each callback receives the client ID, surface ID, attach offset, and a packed CPU frame, or `none` on detach. This works for inspecting roleless surfaces. Input dispatch is planned. [Implementation plan](PLAN.md)
+
+## Run the window demo on macOS
+
+Build with Nimony 0.6.4 and the Apple command-line tools. The demo opens an AppKit window and presents the composited framebuffer from a built-in Wayland client with overlapping popup surfaces. Close the window to stop the server.
+
+```sh
+nimony c --opt:speed --path:src --nimcache:build/nimony-cache -o:build/lame-window examples/window.nim
+build/lame-window
+```
 
 ## Local development
 
@@ -39,3 +48,15 @@ nim r --outdir:build examples/headless.nim "$runtime_dir/wayland-lame"
 ```
 
 With no argument, the example uses `$XDG_RUNTIME_DIR/wayland-nim-test`. Ctrl+C removes the socket and releases the advisory lock. The reusable `.lock` file stays in the runtime directory.
+
+## Try experimental xdg-shell
+
+Pass `--xdg-shell` to the headless executable to enable the toplevel configure and acknowledgement handshake. The headless loop drives frame callbacks for mapped windows from a 60 Hz monotonic clock.
+
+```sh
+runtime_dir="$(mktemp -d)"
+nimony c --path:src --nimcache:build/nimony-cache -o:build/lame-headless examples/headless.nim
+build/lame-headless --xdg-shell "$runtime_dir/wayland-lame"
+```
+
+Embedders can pass `experimentalXdgShell = true` to `newDisplayServer` and call `repaint(timeMs)` from their repaint loop. Call `compose()` to retrieve an independent premultiplied ARGB snapshot. Toplevels are stacked in mapping order, with each popup above its parent group. The prototype supports non-grabbing popups and positioner constraints. Input grabs and additional window management requests are planned.

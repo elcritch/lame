@@ -42,7 +42,7 @@ For cooperation between processes we control, Thetos can export a `TrieVec[uint3
 
 ## Implementation order
 
-The generated bindings, Unix stream transport, registry and virtual output, and shared-memory attachment path are implemented. The current surface observer receives committed attachments. Shell roles, input and opaque-region state for mapped surfaces, composition of multiple surfaces, and frame callbacks driven by repaint remain in the rendering milestones below.
+The generated bindings, Unix stream transport, registry and virtual output, and shared-memory attachment path are implemented. The current surface observer receives committed attachments. The opt-in xdg-shell prototype maps toplevels and non-grabbing popups, composes their copied buffers, and delivers committed frame callbacks on repaint. The Nimony AppKit demo presents the result. Input and opaque-region state remain future milestones.
 
 ### 1. Generate Nim bindings and test the wire format
 
@@ -72,10 +72,10 @@ For the local macOS fixture, pass an unlinked regular file. On Linux, also accep
 
 In `xdgshell.nim`, implement the initial toplevel exchange in order. The client assigns the role and commits an empty surface. The server sends `xdg_toplevel.configure` followed by `xdg_surface.configure(serial)`. The client sends `xdg_surface.ack_configure(serial)`, attaches its buffer, and commits. Track outstanding configure serials per surface and repeat the initial handshake after unmapping. Cover positioners, popups, role lifetimes, and the remaining v1 requests before declaring xdg-shell v1 support. [Stable xdg-shell protocol](https://github.com/wayland-mirror/wayland-protocols/blob/1.45/stable/xdg-shell/xdg-shell.xml)
 
-Clip and blend mapped surfaces into one CPU framebuffer. Drive repaint from a monotonic clock, with a manual tick in tests. Complete committed frame callbacks on repaint so clients can schedule their next frame. **Pass locally when** two overlapping surfaces match the expected blended pixels and the Siwin/MetalX presenter displays the committed framebuffer. On Linux, check Nayland's solid color and run `WAYLAND_DISPLAY=wayland-nim-test weston-simple-shm` for at least three repaints with changing pixels and buffer reuse. [Weston redraw loop](https://github.com/wayland-mirror/weston/blob/14.0.2/clients/simple-shm.c#L446-L483)
+Clip and blend mapped surfaces into one CPU framebuffer. Drive repaint from a monotonic clock, with a manual tick in tests. Complete committed frame callbacks on repaint so clients can schedule their next frame. The local Nimony tests check exact blended pixels, and the AppKit demo presents the committed framebuffer. On Linux, check Nayland's solid color and run `WAYLAND_DISPLAY=wayland-nim-test weston-simple-shm` for at least three repaints with changing pixels and buffer reuse. [Weston redraw loop](https://github.com/wayland-mirror/weston/blob/14.0.2/clients/simple-shm.c#L446-L483)
 
 ## Development and next backends
 
-Run `nim test` for protocol and socket fixtures, `nim testAll` for memory-manager coverage, and `nim testLocal` to compare the Metal drawable with a Wayland client's committed pixels. Next, implement the initial xdg-shell toplevel handshake and drive frame callbacks from repaint so an independent window client can map and redraw.
+Run `nim test` for protocol and socket fixtures, `nim testAll` for memory-manager coverage, and `nim testLocal` to compare the Metal drawable with a Wayland client's committed pixels. Use `--xdg-shell` for the headless prototype or `examples/window.nim` for the Nimony AppKit demo. Next, run independent Linux clients and use their protocol traces to prioritize the remaining xdg-shell requests.
 
 Once the headless target passes, add a nested backend that presents its framebuffer as a shared-memory surface to an existing Wayland compositor. Reuse the codec and generate the client side for that connection. Forward host input through `wl_seat` with pointer and keyboard focus. A standalone Linux backend can then reuse the same server and renderer with DRM/KMS for display, session-managed device access, and evdev for input.
