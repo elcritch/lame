@@ -145,9 +145,15 @@ suite "Wayland display over a Unix socket":
     other.exchange(display)
     discard other.event(2, 0)
     discard other.event(1, 1)
+    var busyOpen = true
     for tick in 0 ..< 12:
       display.step(0)
-    discard busy.readAvailable()
+      # Keep receiving while the server flushes bounded batches. Linux can
+      # stop reporting POLLOUT before the socket send buffer is full.
+      busyOpen = busy.readAvailable()
+      if not busyOpen:
+        break
+    require not busyOpen
     for id in 2'u32 .. 97'u32:
       discard busy.event(id, 0)
       let deleted = busy.event(1, 1)
