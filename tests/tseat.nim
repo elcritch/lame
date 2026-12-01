@@ -67,6 +67,7 @@ proc mapWindow(
     clipboardVersion = 0'u32,
     bindSubcompositor = false,
     bindActivation = false,
+    bindShortcutInhibit = false,
     xdgVersion = 1'u32,
     bindPrimarySelection = false,
 ) {.lameRaises.} =
@@ -122,6 +123,14 @@ proc mapWindow(
   discard peer.event(buffer, 0)
   if bindActivation:
     peer.bindGlobal(globalId(globals, "xdg_activation_v1"), "xdg_activation_v1", 14)
+    peer.exchange(display)
+  if bindShortcutInhibit:
+    peer.request(seatId, 1, [keyboardId])
+    peer.bindGlobal(
+      globalId(globals, "zwp_keyboard_shortcuts_inhibit_manager_v1"),
+      "zwp_keyboard_shortcuts_inhibit_manager_v1",
+      15,
+    )
     peer.exchange(display)
   if outputId != 0:
     peer.bindGlobal(globalId(globals, "wl_output"), "wl_output", outputId, version = 2)
@@ -796,6 +805,52 @@ suite "Wayland application activation":
 
       upper.requestActivation(token)
       upper.exchange(display)
+      check display.pixel(60, 42) == red
+
+suite "Wayland shortcut inhibition":
+  test "forward Alt+Tab to the focused surface and retain Alt+Shift+Tab":
+    withSeatOutput(display, path, 240, 180, true):
+      let caps = SeatPointer or SeatKeyboard
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      const red = 0xffff0000'u32
+      const blue = 0xff0000ff'u32
+      lower.mapWindow(display, 80, caps, 75, red)
+      upper.mapWindow(display, 60, caps, 45, blue, bindShortcutInhibit = true)
+      display.installKeymap()
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      upper.receive(display)
+      upper.readKeymap()
+      discard upper.expectConfigure(0, 0, [4'u32])
+      discard upper.event(keyboardId, 1)
+      discard upper.event(keyboardId, 4)
+
+      upper.request(15, 1, [16'u32, core, seatId])
+      upper.exchange(display)
+      upper.receive(display)
+      discard upper.event(16, 0)
+      display.sendInput(InputEvent(kind: keyboardKey, code: 56, state: 1))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 15, state: 1))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 15, state: 0))
+      upper.receive(display)
+      discard upper.event(keyboardId, 3)
+      let tab = upper.event(keyboardId, 3)
+      var pos = HeaderSize + 8
+      check tab.readUint(pos) == 15
+      check tab.readUint(pos) == 1
+      discard upper.event(keyboardId, 3)
+      check display.pixel(60, 42) == blue
+
+      display.sendInput(InputEvent(kind: keyboardKey, code: 42, state: 1))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 15, state: 1))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 15, state: 0))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 42, state: 0))
+      display.sendInput(InputEvent(kind: keyboardKey, code: 56, state: 0))
       check display.pixel(60, 42) == red
 
 suite "live output mode":

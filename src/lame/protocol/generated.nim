@@ -998,6 +998,25 @@ const interfaces* = [
         ArgumentInfo(name: "scale", kind: akUint),
       ]),
     ]),
+  InterfaceInfo(name: "zwp_keyboard_shortcuts_inhibit_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "inhibit_shortcuts", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_keyboard_shortcuts_inhibitor_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "wl_seat"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zwp_keyboard_shortcuts_inhibitor_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "active", opcode: 0, since: 1),
+      MessageInfo(name: "inactive", opcode: 1, since: 1),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1048,6 +1067,8 @@ func interfaceIndex(name: string): int =
   of "wp_viewport": 43
   of "wp_fractional_scale_manager_v1": 44
   of "wp_fractional_scale_v1": 45
+  of "zwp_keyboard_shortcuts_inhibit_manager_v1": 46
+  of "zwp_keyboard_shortcuts_inhibitor_v1": 47
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -3352,4 +3373,43 @@ proc encodeWpFractionalScaleV1PreferredScale*(
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addUint(scale)
+  result.finishMessage()
+
+type ZwpKeyboardShortcutsInhibitManagerV1DestroyRequest* = object
+
+proc decodeZwpKeyboardShortcutsInhibitManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpKeyboardShortcutsInhibitManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpKeyboardShortcutsInhibitManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpKeyboardShortcutsInhibitManagerV1InhibitShortcutsRequest* = object
+  id*: uint32
+  surface*: uint32
+  seat*: uint32
+
+proc decodeZwpKeyboardShortcutsInhibitManagerV1InhibitShortcuts*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpKeyboardShortcutsInhibitManagerV1InhibitShortcutsRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpKeyboardShortcutsInhibitManagerV1InhibitShortcutsRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  result.seat = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpKeyboardShortcutsInhibitorV1DestroyRequest* = object
+
+proc decodeZwpKeyboardShortcutsInhibitorV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpKeyboardShortcutsInhibitorV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpKeyboardShortcutsInhibitorV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpKeyboardShortcutsInhibitorV1Active*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeZwpKeyboardShortcutsInhibitorV1Inactive*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
   result.finishMessage()

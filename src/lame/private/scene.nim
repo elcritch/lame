@@ -40,6 +40,7 @@ type
     positionGeneration*: uint32
     windowMode*: WindowMode
     minimized*: bool
+    shortcutsInhibited*: bool
     inputRegion*: InputRegion
     mapped*: bool
     dragIcon: bool

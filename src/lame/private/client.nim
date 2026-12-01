@@ -69,6 +69,8 @@ type
     viewport = "wp_viewport"
     fractionalScaleManager = "wp_fractional_scale_manager_v1"
     fractionalScale = "wp_fractional_scale_v1"
+    shortcutManager = "zwp_keyboard_shortcuts_inhibit_manager_v1"
+    shortcutInhibitor = "zwp_keyboard_shortcuts_inhibitor_v1"
 
   SurfaceRole = enum
     noRole
@@ -169,6 +171,9 @@ type
       activationSerial: uint32
       activationOrigin: Resource
       activationCommitted: bool
+    of shortcutInhibitor:
+      inhibitedSurface: Resource
+      shortcutsActive: bool
     else:
       discard
 
@@ -190,6 +195,7 @@ type
     selectionFocused: bool
     advertisedSelection, advertisedPrimarySelection: DataSource
     selectionSerials: array[64, uint32]
+    shortcutInhibitors: seq[Resource]
     nextSelectionSerial, pendingDmaBufPlanes: int
 
 when defined(nimony):
@@ -205,6 +211,7 @@ const
     compositor, shmGlobal, output, xdgWmBase, inputSeat, dataManager, subcompositor,
     dmaBufGlobal, activationGlobal, singlePixelManager, xdgDecorationManager,
     primaryManager, xdgOutputManager, viewporter, fractionalScaleManager,
+    shortcutManager,
   ]
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
@@ -388,6 +395,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.experimentalXdgShell
   of activationGlobal:
     c.experimentalXdgShell and c.seat != nil and c.scene.manageWindows
+  of shortcutManager:
+    c.seat != nil and c.scene.manageWindows
   of inputSeat, dataManager, primaryManager:
     c.seat != nil
   of dmaBufGlobal:
@@ -2969,6 +2978,40 @@ proc handleSinglePixel(
       channel8(req.b)
     c.register(req.id, buffer).singlePixel = some(pixel)
 
+proc syncShortcutInhibitors*(c: Client, target: Layer) =
+  if c.closing:
+    return
+  try:
+    for i in 0 ..< c.shortcutInhibitors.len:
+      let inhibitor = c.shortcutInhibitors[i]
+      let layer = inhibitor.inhibitedSurface.layer
+      let active = layer != nil and layer == target and layer.visible()
+      if active and not inhibitor.shortcutsActive:
+        c.send encodeZwpKeyboardShortcutsInhibitorV1Active(inhibitor.id)
+      inhibitor.shortcutsActive = active
+      if layer != nil:
+        layer.shortcutsInhibited = active
+  except LameError:
+    c.dropClient()
+
+proc handleShortcutManager(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeZwpKeyboardShortcutsInhibitManagerV1Destroy)
+    c.retire(resource.id)
+  else:
+    let req = packet.decode(decodeZwpKeyboardShortcutsInhibitManagerV1InhibitShortcuts)
+    if c.lookup(req.seat).kind != inputSeat:
+      fail(1, 1, "shortcut inhibitor requires a wl_seat")
+    let core = c.nullable(req.surface, surface)
+    for i in 0 ..< c.shortcutInhibitors.len:
+      if c.shortcutInhibitors[i].inhibitedSurface == core:
+        fail(resource.id, 0, "shortcuts are already inhibited on this surface")
+    let inhibitor = c.register(req.id, shortcutInhibitor)
+    inhibitor.inhibitedSurface = core
+    c.shortcutInhibitors.add(inhibitor)
+
 proc dispatch(
     c: Client,
     resource: Resource,
@@ -3116,6 +3159,15 @@ proc dispatch(
     c.handleActivationToken(resource, name, packet)
   of singlePixelManager:
     c.handleSinglePixel(resource, name, packet)
+  of shortcutManager:
+    c.handleShortcutManager(resource, name, packet)
+  of shortcutInhibitor:
+    discard packet.decode(decodeZwpKeyboardShortcutsInhibitorV1Destroy)
+    let layer = resource.inhibitedSurface.layer
+    if layer != nil:
+      layer.shortcutsInhibited = false
+    c.shortcutInhibitors.removeDevice(resource.id)
+    c.retire(resource.id)
   of primaryManager:
     c.handlePrimaryManager(resource, name, packet)
   of primaryDevice:

@@ -142,6 +142,7 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let previous = seat.keyboardFocus
   for i in 0 ..< clients.len:
     clients[i].syncSelections(target)
+    clients[i].syncShortcutInhibitors(target)
   if target == previous:
     return
   seat.keyboardFocus = target
@@ -174,11 +175,11 @@ proc trackKey(seat: Seat, code, state: uint32): bool =
   copyMem(addr seat.keys[first], addr code, 4)
   true
 
-func altHeld(seat: Seat): bool =
+func modifierHeld(seat: Seat, left, right: uint32): bool =
   for i in 0 ..< seat.keys.len div 4:
     var code = 0'u32
     copyMem(addr code, addr seat.keys[i * 4], 4)
-    if code == 56 or code == 100: # KEY_LEFTALT, KEY_RIGHTALT
+    if code == left or code == right:
       return true
   false
 
@@ -191,8 +192,12 @@ proc switchWindow(
     let switching = seat.switchingWindow
     seat.switchingWindow = false
     return switching
-  elif event.state == 1 and (seat.switchingWindow or seat.altHeld()):
+  elif event.state == 1 and (seat.switchingWindow or seat.modifierHeld(56, 100)):
     if not seat.switchingWindow:
+      # Alt+Shift+Tab stays available even when a client has requested Alt+Tab.
+      if seat.keyboardFocus != nil and seat.keyboardFocus.shortcutsInhibited and
+          not seat.modifierHeld(42, 54):
+        return false
       seat.switchingWindow = true
       dismissPopups(clients, seat)
       let next = scene.nextWindow(seat.selected)
