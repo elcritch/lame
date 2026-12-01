@@ -1360,7 +1360,7 @@ proc sendPopupConfigure(
       fail(
         wmId, XdgInvalidPositioner, "popup anchor rectangle falls outside its parent"
       )
-  let rect = rules.placePopup(bounds.x, bounds.y, c.scene.width, c.scene.height)
+  let rect = rules.constrainPopup(bounds, c.scene.width, c.scene.height)
   popup.popupParentBounds = parent.layer.bounds
   popup.popupOutputWidth = c.scene.width
   popup.popupOutputHeight = c.scene.height

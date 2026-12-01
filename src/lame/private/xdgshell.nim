@@ -218,3 +218,12 @@ func adjacent*(popup, parent: Rect): bool =
   let xOverlap = min(popup.x + popup.width, parent.width) - max(popup.x, 0)
   let yOverlap = min(popup.y + popup.height, parent.height) - max(popup.y, 0)
   (xOverlap > 0 and yOverlap >= 0) or (yOverlap > 0 and xOverlap >= 0)
+
+func constrainPopup*(rules: XdgPositioner, parent: Rect, width, height: int32): Rect =
+  result = rules.placePopup(parent.x, parent.y, width, height)
+  if rules.adjustments != 0 and not result.adjacent(parent):
+    # A slide or crop can pull the popup away from an offscreen parent.
+    # Preserve the client's placement when confinement would detach it.
+    var unchanged = rules
+    unchanged.adjustments = 0
+    result = unchanged.placePopup(parent.x, parent.y, width, height)

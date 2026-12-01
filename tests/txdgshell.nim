@@ -697,6 +697,22 @@ suite "xdg popups and framebuffer composition":
     let cropped = rules.placePopup(0, 0, 4, 4)
     check cropped.x == 3 and cropped.width == 1
 
+  test "an offscreen parent's slide cannot detach an otherwise valid popup":
+    let rules = XdgPositioner(
+      width: 2,
+      height: 1,
+      anchorRect: Rect(x: 0, y: 1, width: 1, height: 1),
+      anchor: 3,
+      gravity: 3,
+      adjustments: 1,
+    )
+    let parent = Rect(x: 6, width: 4, height: 4)
+    let adjusted = rules.placePopup(parent.x, parent.y, 3, 4)
+    check not adjusted.adjacent(parent)
+    let rect = rules.constrainPopup(parent, 3, 4)
+    check rect.x == -2
+    check rect.adjacent(parent)
+
 suite "xdg-shell version 3 popup positioning":
   test "multiple reposition events preserve geometry until each acknowledged commit":
     withToplevelVersion(peer, display, 3'u32):
