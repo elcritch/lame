@@ -1,7 +1,12 @@
-/* Controlled clipboard test input for an already active spare FreeBSD VT. */
-#include <sys/consio.h>
+/* Controlled clipboard test input for an already active spare VT. */
 #include <sys/ioctl.h>
+#ifdef __linux__
+#include <linux/input.h>
+#include <linux/vt.h>
+#else
+#include <sys/consio.h>
 #include <dev/evdev/input.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -13,9 +18,18 @@
 static int vt;
 static int console;
 
-static int on_test_vt(void) {
+static int active_vt(void) {
+#ifdef __linux__
+  struct vt_stat state;
+  return ioctl(console, VT_GETSTATE, &state) == 0 ? state.v_active : -1;
+#else
   int active = 0;
-  return ioctl(console, VT_GETACTIVE, &active) == 0 && active == vt;
+  return ioctl(console, VT_GETACTIVE, &active) == 0 ? active : -1;
+#endif
+}
+
+static int on_test_vt(void) {
+  return active_vt() == vt;
 }
 
 static int device(const char *path, const char *name, int mode, unsigned type,
@@ -94,6 +108,26 @@ static int parse(const char *text, int min, int max, int *out) {
 }
 
 int main(int argc, char **argv) {
+#ifdef __linux__
+  if ((argc == 3 && !strcmp(argv[2], "active")) ||
+      (argc == 4 && !strcmp(argv[2], "switch") && !parse(argv[3], 1, 63, &vt))) {
+    console = open(argv[1], O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int current = console < 0 ? -1 : active_vt();
+    if (current < 1) {
+      perror("get active VT");
+      return 1;
+    }
+    if (argc == 3) {
+      printf("%d\n", current);
+      return 0;
+    }
+    if (ioctl(console, VT_ACTIVATE, vt) < 0 || ioctl(console, VT_WAITACTIVE, vt) < 0) {
+      perror("switch active VT");
+      return 1;
+    }
+    return 0;
+  }
+#endif
   if (argc < 8 || parse(argv[2], 1, 16, &vt) < 0) {
     fputs("Usage: evdev-input CONSOLE VT KEYBOARD KEYBOARD_NAME POINTER POINTER_NAME "
         "probe|reset|click|shift|paste|move [dx dy]\n", stderr);
