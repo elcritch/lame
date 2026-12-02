@@ -61,6 +61,12 @@ type
     tableSize*: uint32
     importImage*: ImportImage
     snapshot*: SnapshotImage
+    # A non-nil fence retains the client buffer until fenceReady returns positive.
+    snapshotFenced*: proc(
+      context, source: pointer, width, height: int32, fence: var pointer
+    ): pointer {.nimcall, raises: [].}
+    fenceReady*: proc(context, fence: pointer): cint {.nimcall, raises: [].}
+    destroyFence*: proc(context, fence: pointer) {.nimcall, raises: [].}
 
   Renderer* = object
     context*: pointer
@@ -163,5 +169,13 @@ proc importDmaBuf*(
 proc snapshotFrame*(renderer: Renderer, source: RenderImage): RenderImage =
   let image = renderer.dmaBuf.snapshot(
     renderer.context, source.image, source.width, source.height
+  )
+  renderer.ownImage(image, source.width, source.height)
+
+proc snapshotFencedFrame*(
+    renderer: Renderer, source: RenderImage, fence: var pointer
+): RenderImage =
+  let image = renderer.dmaBuf.snapshotFenced(
+    renderer.context, source.image, source.width, source.height, fence
   )
   renderer.ownImage(image, source.width, source.height)

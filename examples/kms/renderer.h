@@ -35,6 +35,13 @@ struct lame_image *lame_renderer_import(struct lame_renderer *renderer, int32_t 
 struct lame_image *lame_renderer_snapshot(struct lame_renderer *renderer,
                                           struct lame_image *image, int32_t width, int32_t height);
 
+/* A null returned fence means the copy completed synchronously. */
+struct lame_image *lame_renderer_snapshot_fenced(struct lame_renderer *renderer,
+                                                 struct lame_image *image, int32_t width,
+                                                 int32_t height, void **fence);
+int lame_renderer_fence_ready(struct lame_renderer *renderer, void *fence);
+void lame_renderer_destroy_fence(struct lame_renderer *renderer, void *fence);
+
 struct lame_image *lame_renderer_upload(struct lame_renderer *renderer, const uint32_t *pixels,
                                         int32_t width, int32_t height);
 /* Updates a packed, host-order rectangle of a compositor-owned SHM texture. */

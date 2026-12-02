@@ -76,6 +76,21 @@ proc snapshot(
   renderer: ptr NativeRenderer, image: ptr NativeImage, width, height: int32
 ): nil ptr NativeImage {.importc: "lame_renderer_snapshot".}
 
+proc snapshotFenced(
+  renderer: ptr NativeRenderer,
+  image: ptr NativeImage,
+  width, height: int32,
+  fence: var pointer,
+): nil ptr NativeImage {.importc: "lame_renderer_snapshot_fenced".}
+
+proc nativeFenceReady(
+  renderer: ptr NativeRenderer, fence: pointer
+): cint {.importc: "lame_renderer_fence_ready".}
+
+proc nativeDestroyFence(
+  renderer: ptr NativeRenderer, fence: pointer
+) {.importc: "lame_renderer_destroy_fence".}
+
 {.pop.}
 
 proc uploadImage(context: pointer, pixels: ptr uint32, width, height: int32): pointer =
@@ -162,8 +177,31 @@ proc snapshotImage(context, source: pointer, width, height: int32): pointer =
     cast[ptr NativeRenderer](context), cast[ptr NativeImage](source), width, height
   ))
 
+proc snapshotFencedImage(
+    context, source: pointer, width, height: int32, fence: var pointer
+): pointer =
+  cast[pointer](snapshotFenced(
+    cast[ptr NativeRenderer](context),
+    cast[ptr NativeImage](source),
+    width,
+    height,
+    fence,
+  ))
+
+proc fenceReady(context, fence: pointer): cint =
+  nativeFenceReady(cast[ptr NativeRenderer](context), fence)
+
+proc destroyFence(context, fence: pointer) =
+  nativeDestroyFence(cast[ptr NativeRenderer](context), fence)
+
 proc dmaBufBackend(renderer: ptr NativeRenderer): DmaBufRenderer =
-  result = DmaBufRenderer(importImage: importImage, snapshot: snapshotImage)
+  result = DmaBufRenderer(
+    importImage: importImage,
+    snapshot: snapshotImage,
+    snapshotFenced: snapshotFencedImage,
+    fenceReady: fenceReady,
+    destroyFence: destroyFence,
+  )
   var format = default(NativeDmaBufFormat)
   while renderer.formatAt(cint(result.formats.len), format) != 0:
     result.formats.add(

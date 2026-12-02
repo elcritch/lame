@@ -271,6 +271,11 @@ Changing the mode updates the existing `wl_output` and keeps mapped windows. An
 unsupported mode leaves the current mode in use. `off` blanks the output and `on`
 restores it at the selected mode.
 
+Standalone retains an imported DMA-BUF while an EGL fence tracks the copy into
+compositor-owned storage. It sends `wl_buffer.release` when all reads of that
+buffer complete. Backends without fences and copies above the in-flight budget
+use a synchronous copy.
+
 On supported hardware, standalone composites window textures with GLES onto GBM
 buffers for DRM scanout. It advertises `zwp_linux_dmabuf_v1` v5 when the renderer can
 import client buffers. It selects CPU rendering if GPU initialization fails at
@@ -287,6 +292,18 @@ processes and PTYs through 1080p and 4K mode changes, DRM output off/on, a simul
 DisplayPort disconnect, and a VT switch. Both clipboard directions delivered exact
 UTF-8 text. Selections copied before output power cycling, connector loss, and VT
 deactivation could still be pasted after recovery.
+
+To measure physical page-flip pacing, build the test tracer and load it into the
+standalone process on a spare VT. It records the vblank sequence and timestamp
+in microseconds supplied by the kernel on each completed flip. Select a portion
+of the trace with one active CRTC, one mode and a running client workload.
+
+```sh
+cc -std=gnu17 -fPIC -shared $(pkg-config --cflags libdrm) tests/kms/flip_trace.c -o build/flip-trace.so -ldl
+# Set these in the environment of the standalone process
+# LD_PRELOAD=/absolute/path/to/build/flip-trace.so LAME_FLIP_TRACE=/absolute/path/to/flips.tsv
+python3 tests/kms/flip_pacing.py build/4k-flips.tsv
+```
 
 The KMS lifecycle test uses mock DRM and seat interfaces. It covers rejected modes,
 pending page flips, power, connector loss, and VT reactivation without a physical display.
