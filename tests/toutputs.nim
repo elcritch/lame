@@ -203,8 +203,8 @@ suite "Wayland output lifecycle":
       check peer.eventWord(14, 0) == 120
       discard peer.event(12, 0)
       peer.request(11, 4, [peer.eventWord(11, 0)])
-      peer.request(6, 1, [15'u32, 0, 0, 0, high(uint32)])
-      peer.request(6, 1, [16'u32, 0, 0, 0, high(uint32)])
+      peer.request(6, 1, [15'u32, high(uint32), 0, 0, high(uint32)])
+      peer.request(6, 1, [16'u32, 0, 0, high(uint32), high(uint32)])
       peer.request(10, 1, [16'u32, 0, 0])
       peer.request(10, 6)
       peer.request(13, 1, [3'u32, 0])
@@ -217,6 +217,17 @@ suite "Wayland output lifecycle":
       check peer.eventWord(10, 0) == 8
       check peer.eventWord(14, 0) == 240
       check peer.peekHeader().isNone
+      let primary = host.compose(first)
+      check primary.width == 4 and primary.height == 4
+      check primary.pixels[0] == 0xffff_0000'u32
+      check primary.pixels[3] == 0xff00_00ff'u32
+      let secondary = host.compose(second)
+      check secondary.width == 8 and secondary.height == 8
+      check secondary.pixels[0] == 0xff00_00ff'u32
+      check secondary.pixels[1] == 0xff00_00ff'u32
+      check secondary.pixels[2] == 0
+      check secondary.pixels[8] == 0xff00_00ff'u32
+      check secondary.pixels[16] == 0
 
       peer.bindGlobal(second, "wl_output", 17, 3)
       peer.exchange(host)

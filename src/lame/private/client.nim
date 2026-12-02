@@ -272,7 +272,7 @@ type
     objects: Table[uint32, Resource]
     registries: seq[uint32]
     freeServerIds: seq[uint32]
-    submittedFeedback: seq[uint32]
+    submittedFeedback: Table[OutputId, seq[uint32]]
     bufferedWork*, closing*: bool
     eof, experimentalXdgShell, idleInhibitAdvertised: bool
     mappedSurfaces, popupStack, desktopRoles: seq[Resource]
@@ -3352,20 +3352,26 @@ proc repaint*(c: Client, timeMs: uint32): bool =
   except LameError:
     result = false
 
-proc submitPresentation*(c: Client, layer: Layer) =
+proc submitPresentation*(c: Client, layer: Layer, outputId: OutputId) =
   for i in 0 ..< layer.presentationFeedback.len:
-    c.submittedFeedback.add(layer.presentationFeedback[i])
+    c.submittedFeedback.mgetOrPut(outputId, @[]).add(layer.presentationFeedback[i])
   layer.presentationFeedback.setLen(0)
 
-proc finishPresentation*(c: Client, sample: Option[PresentationSample]): bool =
-  if c.closing or c.submittedFeedback.len == 0:
+proc finishPresentation*(
+    c: Client, outputId: OutputId, sample: Option[PresentationSample]
+): bool =
+  if c.closing or outputId notin c.submittedFeedback:
     return true
   try:
-    for i in 0 ..< c.submittedFeedback.len:
-      let id = c.submittedFeedback[i]
+    let feedback = c.submittedFeedback.getOrDefault(outputId)
+    c.submittedFeedback.del(outputId)
+    for i in 0 ..< feedback.len:
+      let id = feedback[i]
       if sample.isSome:
         for j in 0 ..< c.outputs.len:
-          c.send encodeWpPresentationFeedbackSyncOutput(id, c.outputs[j].id)
+          let output = c.outputs[j]
+          if output.attachedOutput.id == outputId:
+            c.send encodeWpPresentationFeedbackSyncOutput(id, output.id)
         let timing = sample.get()
         c.send encodeWpPresentationFeedbackPresented(
           id,
@@ -3380,7 +3386,6 @@ proc finishPresentation*(c: Client, sample: Option[PresentationSample]): bool =
       else:
         c.send encodeWpPresentationFeedbackDiscarded(id)
       c.retire(id)
-    c.submittedFeedback.setLen(0)
     c.transport.flush()
     result = true
   except LameError:

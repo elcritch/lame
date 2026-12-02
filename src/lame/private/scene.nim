@@ -255,6 +255,15 @@ func findOutput*(scene: Scene, id: OutputId): DisplayOutput =
       return scene.outputs[i]
   nil
 
+func outputAt*(scene: Scene, x, y: int64): DisplayOutput =
+  for i in 0 ..< scene.outputs.len:
+    let output = scene.outputs[i]
+    let bounds = output.bounds()
+    if x >= bounds.x and y >= bounds.y and x < bounds.x + bounds.width and
+        y < bounds.y + bounds.height:
+      return output
+  nil
+
 func outputBounds(scene: Scene): Rect =
   Rect(width: scene.width, height: scene.height)
 
@@ -688,21 +697,6 @@ func accepts*(region: InputRegion, x, y: int64): bool =
       return region.operations[i].add
   false
 
-func compositionStart*(scene: Scene): tuple[first: int, opaque: bool] =
-  for i in countdown(scene.layers.high, 0):
-    let layer = scene.layers[i]
-    if layer.visible() and layer == layer.rootLayer() and layer.windowMode == fullscreen:
-      var first = i
-      while first > 0 and scene.layers[first - 1].rootLayer() == layer:
-        dec first
-      return (first, true)
-  (0, false)
-
-func intersectsOutput(scene: Scene, layer: Layer): bool =
-  let (width, height) = layer.surfaceDimensions()
-  width > 0 and height > 0 and layer.x < scene.width and layer.y < scene.height and
-    layer.x + width > 0 and layer.y + height > 0
-
 func intersectsOutput*(layer: Layer, output: DisplayOutput): bool =
   if output == nil or not output.active or not layer.visible():
     return false
@@ -712,39 +706,54 @@ func intersectsOutput*(layer: Layer, output: DisplayOutput): bool =
     layer.y < area.y + area.height and layer.x + width > area.x and
     layer.y + height > area.y
 
-iterator presentationLayers*(scene: Scene): Layer =
-  let (first, _) = scene.compositionStart()
+func compositionStart*(
+    scene: Scene, output: DisplayOutput
+): tuple[first: int, opaque: bool] =
+  for i in countdown(scene.layers.high, 0):
+    let layer = scene.layers[i]
+    if layer == layer.rootLayer() and layer.windowMode == fullscreen and
+        layer.intersectsOutput(output):
+      var first = i
+      while first > 0 and scene.layers[first - 1].rootLayer() == layer:
+        dec first
+      return (first, true)
+  (0, false)
+
+iterator presentationLayers*(scene: Scene, output: DisplayOutput): Layer =
+  let (first, _) = scene.compositionStart(output)
   for i in first ..< scene.layers.len:
     let layer = scene.layers[i]
-    if layer.presentationFeedback.len > 0 and layer.visible() and
-        scene.intersectsOutput(layer):
+    if layer.presentationFeedback.len > 0 and layer.intersectsOutput(output):
       yield layer
   for i in 0 ..< scene.dragLayers.len:
     let layer = scene.dragLayers[i]
-    if layer.presentationFeedback.len > 0 and scene.intersectsOutput(layer):
+    if layer.presentationFeedback.len > 0 and layer.intersectsOutput(output):
       yield layer
 
-func inhibitsIdle(scene: Scene, layer: Layer): bool =
-  layer.idleInhibition != nil and layer.idleInhibition.count > 0 and layer.visible() and
-    scene.intersectsOutput(layer)
+func inhibitsIdle(layer: Layer, output: DisplayOutput): bool =
+  layer.idleInhibition != nil and layer.idleInhibition.count > 0 and
+    layer.intersectsOutput(output)
 
 func idleInhibited*(scene: Scene): bool =
   if scene.enableIdleInhibit:
-    let (first, _) = scene.compositionStart()
-    for i in first ..< scene.layers.len:
-      if scene.inhibitsIdle(scene.layers[i]):
-        return true
-    for i in 0 ..< scene.dragLayers.len:
-      if scene.inhibitsIdle(scene.dragLayers[i]):
-        return true
+    for j in 0 ..< scene.outputs.len:
+      let output = scene.outputs[j]
+      let (first, _) = scene.compositionStart(output)
+      for i in first ..< scene.layers.len:
+        if scene.layers[i].inhibitsIdle(output):
+          return true
+      for i in 0 ..< scene.dragLayers.len:
+        if scene.dragLayers[i].inhibitsIdle(output):
+          return true
   false
 
 func hitTest*(scene: Scene, x, y: WireFixed): Layer =
   let pixelX = int64(int32(x)) shr 8
   let pixelY = int64(int32(y)) shr 8
-  if pixelX < 0 or pixelY < 0 or pixelX >= scene.width or pixelY >= scene.height:
+  let output = scene.outputAt(pixelX, pixelY)
+  if output == nil:
     return nil
-  let (first, _) = scene.compositionStart()
+  let (first, _) = scene.compositionStart(output)
   for i in countdown(scene.layers.high, first):
     let layer = scene.layers[i]
     if not layer.visible():
@@ -907,51 +916,62 @@ proc draw(
       inputIndex += dx
 
 proc drawLayer(
-    scene: Scene, destination: var ShmFrame, layer: Layer, bounds: Rect
+    scene: Scene,
+    destination: var ShmFrame,
+    layer: Layer,
+    bounds: Rect,
+    geometry: OutputGeometry,
 ) {.lameRaises.} =
   let frame =
     if layer.image == nil:
       layer.frame
     else:
       scene.renderer.readFrame(layer.image)
-  destination.draw(layer, frame, bounds, scene.output.scale != OutputScaleUnit)
+  destination.draw(layer, frame, bounds, geometry.scale != OutputScaleUnit)
 
-proc compose*(scene: Scene, includeCursor = false): ShmFrame {.lameRaises.} =
-  let width = int(scene.output.modeWidth)
-  let height = int(scene.output.modeHeight)
+func physicalBounds(output: DisplayOutput, layer: Layer, x, y: int64): Rect =
+  output.geometry.physicalBounds(layer, x - output.x, y - output.y)
+
+proc compose*(
+    scene: Scene, output: DisplayOutput, includeCursor = false
+): ShmFrame {.lameRaises.} =
+  let geometry = output.geometry
+  let width = int(geometry.modeWidth)
+  let height = int(geometry.modeHeight)
   result =
     ShmFrame(width: width, height: height, pixels: newSeq[uint32](width * height))
-  let (first, opaque) = scene.compositionStart()
+  let (first, opaque) = scene.compositionStart(output)
   if opaque:
     for i in 0 ..< result.pixels.len:
       result.pixels[i] = 0xff00_0000'u32
   for i in first ..< scene.layers.len:
     let layer = scene.layers[i]
-    if layer.visible() and layer.opacity != 0:
+    if layer.opacity != 0 and layer.intersectsOutput(output):
       scene.drawLayer(
-        result, layer, scene.output.physicalBounds(layer, layer.x, layer.y)
+        result, layer, output.physicalBounds(layer, layer.x, layer.y), geometry
       )
   for i in 0 ..< scene.dragLayers.len:
     let layer = scene.dragLayers[i]
-    if layer.opacity != 0:
+    if layer.opacity != 0 and layer.intersectsOutput(output):
       scene.drawLayer(
-        result, layer, scene.output.physicalBounds(layer, layer.x, layer.y)
+        result, layer, output.physicalBounds(layer, layer.x, layer.y), geometry
       )
   let cursor = scene.cursorLayer
   if includeCursor and scene.cursorVisible and cursor != nil and cursor.opacity != 0:
     let (x, y) = scene.cursorPosition()
-    scene.drawLayer(result, cursor, scene.output.physicalBounds(cursor, x, y))
+    scene.drawLayer(result, cursor, output.physicalBounds(cursor, x, y), geometry)
 
-proc composeCursor*(scene: Scene): CursorOverlay {.lameRaises.} =
+proc composeCursor*(scene: Scene, output: DisplayOutput): CursorOverlay {.lameRaises.} =
   let layer = scene.cursorLayer
   if layer == nil or not scene.cursorVisible:
     return CursorOverlay()
   let (x, y) = scene.cursorPosition()
-  var bounds = scene.output.physicalBounds(layer, x, y)
+  let geometry = output.geometry
+  var bounds = output.physicalBounds(layer, x, y)
   let left = max(0'i64, bounds.x)
   let top = max(0'i64, bounds.y)
-  let right = min(int64(scene.output.modeWidth), bounds.x + bounds.width)
-  let bottom = min(int64(scene.output.modeHeight), bounds.y + bounds.height)
+  let right = min(int64(geometry.modeWidth), bounds.x + bounds.width)
+  let bottom = min(int64(geometry.modeHeight), bounds.y + bounds.height)
   if left >= right or top >= bottom:
     return CursorOverlay()
   let clippedWidth = int(right - left)
@@ -967,15 +987,15 @@ proc composeCursor*(scene: Scene): CursorOverlay {.lameRaises.} =
   )
   bounds.x -= left
   bounds.y -= top
-  scene.drawLayer(result.frame, layer, bounds)
+  scene.drawLayer(result.frame, layer, bounds, geometry)
 
-proc drawTexture(scene: Scene, layer: Layer, x, y: int64) =
+proc drawTexture(scene: Scene, output: DisplayOutput, layer: Layer, x, y: int64) =
   if layer.image != nil and layer.opacity != 0:
-    let bounds = scene.output.physicalBounds(layer, x, y)
+    let bounds = output.physicalBounds(layer, x, y)
     if bounds.width <= 0 or bounds.height <= 0:
       return
     var source = TextureRegion()
-    if scene.output.scale != OutputScaleUnit or layer.viewport.width > 0 or
+    if output.geometry.scale != OutputScaleUnit or layer.viewport.width > 0 or
         layer.viewport.source.width > 0:
       let (bufferWidth, bufferHeight) = layer.bufferDimensions()
       let (sourceWidth, sourceHeight) =
@@ -994,15 +1014,16 @@ proc drawTexture(scene: Scene, layer: Layer, x, y: int64) =
       layer.transform, source, layer.opacity,
     )
 
-proc drawTextures*(scene: Scene) =
-  let (first, _) = scene.compositionStart()
+proc drawTextures*(scene: Scene, output: DisplayOutput) =
+  let (first, _) = scene.compositionStart(output)
   for i in first ..< scene.layers.len:
     let layer = scene.layers[i]
-    if layer.visible():
-      scene.drawTexture(layer, layer.x, layer.y)
+    if layer.intersectsOutput(output):
+      scene.drawTexture(output, layer, layer.x, layer.y)
   for i in 0 ..< scene.dragLayers.len:
     let layer = scene.dragLayers[i]
-    scene.drawTexture(layer, layer.x, layer.y)
+    if layer.intersectsOutput(output):
+      scene.drawTexture(output, layer, layer.x, layer.y)
   if scene.cursorVisible and scene.cursorLayer != nil:
     let (x, y) = scene.cursorPosition()
-    scene.drawTexture(scene.cursorLayer, x, y)
+    scene.drawTexture(output, scene.cursorLayer, x, y)

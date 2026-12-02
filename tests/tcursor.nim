@@ -144,8 +144,10 @@ proc enter(peer: Transport, host: DisplayServer, x, y: int32): uint32 {.lameRais
 suite "Wayland cursor shape":
   test "the texture backend draws the themed cursor at its hotspot":
     var draw = CursorDraw()
+    let geometry = initOutputGeometry(8, 8, 60_000, OutputScaleUnit)
+    let output = DisplayOutput(geometry: geometry, active: true)
     let scene = Scene(
-      output: initOutputGeometry(8, 8, 60_000, OutputScaleUnit),
+      output: geometry,
       renderer: Renderer(
         context: addr draw, upload: uploadCursor, delete: deleteCursor, draw: drawCursor
       ),
@@ -153,26 +155,27 @@ suite "Wayland cursor shape":
     scene.installCursorTheme(fakeTheme())
     scene.moveCursor(1, 2, true)
     scene.setCursorShape(9)
-    scene.drawTextures()
+    scene.drawTextures(output)
     check draw.draws == 1
     check draw.x == 0 and draw.y == 2
     check draw.width == 2 and draw.height == 1
     scene.setCursorSurface(nil, nil, 0, 0, 0, 0)
-    scene.drawTextures()
+    scene.drawTextures(output)
     check draw.draws == 1
 
   test "fractional cursor geometry matches the CPU and texture backends":
     let geometry = initOutputGeometry(9, 6, 60_000, 180)
+    let output = DisplayOutput(geometry: geometry, active: true)
     let cpuScene = Scene(output: geometry)
     cpuScene.installCursorTheme(fakeTheme())
     cpuScene.moveCursor(1, 2, true)
     cpuScene.setCursorShape(9)
-    let overlay = cpuScene.composeCursor()
+    let overlay = cpuScene.composeCursor(output)
     check overlay.x == 0 and overlay.y == 3
     check overlay.frame.width == 3 and overlay.frame.height == 2
     check overlay.frame.pixels ==
       @[textLeft, textRight, textRight, textLeft, textRight, textRight]
-    let composed = cpuScene.compose(includeCursor = true)
+    let composed = cpuScene.compose(output, includeCursor = true)
     check composed.pixels[27] == textLeft
     check composed.pixels[28] == textRight
 
@@ -186,7 +189,7 @@ suite "Wayland cursor shape":
     textureScene.installCursorTheme(fakeTheme())
     textureScene.moveCursor(1, 2, true)
     textureScene.setCursorShape(9)
-    textureScene.drawTextures()
+    textureScene.drawTextures(output)
     check draw.draws == 1
     check draw.x == overlay.x and draw.y == overlay.y
     check draw.width == overlay.frame.width and draw.height == overlay.frame.height
