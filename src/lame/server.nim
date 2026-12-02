@@ -23,8 +23,8 @@ import ./private/textinput
 from ./private/xdgshell import Rect
 
 export
-  SurfaceCommit, CommitHandler, PresentationSample, CursorImage, CursorTheme,
-  CursorOverlay, CursorShapeCount, Rect
+  ManagedWindow, SurfaceCommit, CommitHandler, PresentationSample, CursorImage,
+  CursorTheme, CursorOverlay, CursorShapeCount, Rect
 export input
 export
   OutputId, OutputGeometry, OutputScaleUnit, physicalDamage, logicalPointer,
@@ -473,6 +473,29 @@ proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
       server.clients.delete(i)
   if server.seat != nil:
     refreshInput(server.scene, server.seat, server.clients)
+
+proc managedWindows*(server: DisplayServer): seq[ManagedWindow] =
+  ## Returns mapped xdg_toplevels for a host-side window manager. Popups and
+  ## private session lock surfaces are excluded. The order is unspecified.
+  if server.endpoint.fd < 0 or server.scene.sessionLocked:
+    return @[]
+  server.toplevels.mappedWindows()
+
+proc placeWindow*(
+    server: DisplayServer, id: uint64, bounds: Rect
+): bool {.lameRaises.} =
+  ## Requests a new size and position in global logical coordinates. A client
+  ## receives an xdg configure and applies the placement on its acknowledged commit.
+  ## Returns false for unavailable windows and sizes outside the client's limits.
+  if server.endpoint.fd < 0 or server.stepping or server.scene.sessionLocked or
+      bounds.width < 1 or bounds.width > high(int32) or bounds.height < 1 or
+      bounds.height > high(int32) or bounds.x < low(int32) or bounds.x > high(int32) or
+      bounds.y < low(int32) or bounds.y > high(int32):
+    return false
+  for i in 0 ..< server.clients.len:
+    if server.clients[i].requestWindowPlacement(id, bounds):
+      return true
+  false
 
 proc setPresentationClock*(server: DisplayServer, clockId: uint32) {.lameRaises.} =
   ## Enables presentation feedback with a host-supplied POSIX clock. Call

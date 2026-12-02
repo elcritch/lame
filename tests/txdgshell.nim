@@ -2,8 +2,9 @@ when defined(nimony):
   include ./fixtures/nimonytest
   include ./fixtures/nimonyfiles
   include ../src/lame/private/errorpragmas
+  import ./fixtures/nimonyposix as posix
 else:
-  import std/[tempfiles, unittest]
+  import std/[posix, tempfiles, unittest]
   {.pragma: untypedTemplate.}
   {.pragma: lameRaises.}
 
@@ -567,6 +568,89 @@ suite "experimental xdg-shell toplevels":
       discard peer.readAvailable()
       check peer.peekHeader().isNone
       check display.clientCount == 1
+
+suite "host window management":
+  test "hosts can identify mapped windows and place an acknowledged geometry":
+    withToplevel(peer, display):
+      check display.managedWindows().len == 0
+      peer.mapParent(display)
+      for (opcode, value) in [(2'u16, "Editor"), (3'u16, "org.example.Editor")]:
+        var message = initWireMessage(toplevel, opcode)
+        message.addString(value)
+        message.finishMessage()
+        peer.enqueue(message.bytes)
+      peer.exchange(display)
+      let inventory = display.managedWindows()
+      check inventory.len == 1
+      let info = inventory[0]
+      check info.id != 0
+      check info.parentId == 0
+      check info.title == "Editor"
+      check info.appId == "org.example.Editor"
+      check info.bounds == Rect(width: 4, height: 3)
+      check not display.placeWindow(info.id, Rect(width: -1, height: 3))
+      check not display.placeWindow(info.id + 1, Rect(width: 4, height: 3))
+      let first = Rect(x: 1, y: 1, width: 3, height: 2)
+      let second = Rect(x: 2, y: 1, width: 4, height: 3)
+      check display.placeWindow(info.id, first)
+      check display.placeWindow(info.id, second)
+      check display.placeWindow(info.id, second)
+      peer.exchange(display)
+      var serials = default(array[2, uint32])
+      var i = 0
+      for wanted in [first, second]:
+        let size = peer.event(toplevel, 0)
+        var pos = HeaderSize
+        check readUint(size, pos) == uint32(wanted.width)
+        check readUint(size, pos) == uint32(wanted.height)
+        let event = peer.event(shell, 0)
+        pos = HeaderSize
+        serials[i] = readUint(event, pos)
+        inc i
+      check peer.peekHeader().isNone
+      check display.managedWindows()[0].bounds == info.bounds
+      for index in 0 .. 1:
+        peer.request(shell, 4, [serials[index]])
+        peer.request(core, 6)
+        peer.exchange(display)
+        let expected = if index == 0: info.bounds else: second
+        check display.managedWindows()[0].bounds == expected
+      check display.compose().pixels[8] == 0xff0000ff'u32
+      check display.compose().pixels[0] == 0
+      peer.request(core, 1, [0'u32, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      check display.managedWindows().len == 0
+      check not display.placeWindow(info.id, second)
+      let remap = peer.configure(display)
+      peer.request(shell, 4, [remap])
+      peer.request(core, 1, [buffer, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      let remapped = display.managedWindows()
+      check remapped.len == 1
+      check remapped[0].id == info.id
+      check remapped[0].title == "" and remapped[0].appId == ""
+
+  test "a pending lock hides window metadata and rejects policy changes":
+    withToplevel(peer, display):
+      peer.mapParent(display)
+      let window = display.managedWindows()[0]
+      var pair = default(array[2, cint])
+      check socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0
+      display.attachSessionLocker(pair[0])
+      let locker = newTransport(pair[1])
+      defer:
+        locker.close()
+      let lockerGlobals = locker.discover(display)
+      let name = "ext_session_lock_manager_v1"
+      locker.bindGlobal(lockerGlobals.globalId(name), name, 3)
+      locker.request(3, 1, [4'u32])
+      locker.exchange(display)
+      check display.sessionLocked()
+      check display.managedWindows().len == 0
+      check not display.placeWindow(window.id, Rect(width: 2, height: 2))
 
 suite "xdg popups and framebuffer composition":
   test "a clipped translucent popup blends over the parent and preserves snapshots":
