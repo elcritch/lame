@@ -1490,6 +1490,68 @@ const interfaces* = [
         ArgumentInfo(name: "height", kind: akUint),
       ]),
     ]),
+  InterfaceInfo(name: "ext_data_control_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "create_data_source", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "ext_data_control_source_v1"),
+      ]),
+      MessageInfo(name: "get_data_device", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "ext_data_control_device_v1"),
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "wl_seat"),
+      ]),
+      MessageInfo(name: "destroy", opcode: 2, since: 1, isDestructor: true),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "ext_data_control_device_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "set_selection", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "source", kind: akObject, nullable: true, interfaceName: "ext_data_control_source_v1"),
+      ]),
+      MessageInfo(name: "destroy", opcode: 1, since: 1, isDestructor: true),
+      MessageInfo(name: "set_primary_selection", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "source", kind: akObject, nullable: true, interfaceName: "ext_data_control_source_v1"),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "data_offer", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "ext_data_control_offer_v1"),
+      ]),
+      MessageInfo(name: "selection", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akObject, nullable: true, interfaceName: "ext_data_control_offer_v1"),
+      ]),
+      MessageInfo(name: "finished", opcode: 2, since: 1),
+      MessageInfo(name: "primary_selection", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akObject, nullable: true, interfaceName: "ext_data_control_offer_v1"),
+      ]),
+    ]),
+  InterfaceInfo(name: "ext_data_control_source_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "offer", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "mime_type", kind: akString),
+      ]),
+      MessageInfo(name: "destroy", opcode: 1, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "send", opcode: 0, since: 1, fdCount: 1, args: @[
+        ArgumentInfo(name: "mime_type", kind: akString),
+        ArgumentInfo(name: "fd", kind: akFd),
+      ]),
+      MessageInfo(name: "cancelled", opcode: 1, since: 1),
+    ]),
+  InterfaceInfo(name: "ext_data_control_offer_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "receive", opcode: 0, since: 1, fdCount: 1, args: @[
+        ArgumentInfo(name: "mime_type", kind: akString),
+        ArgumentInfo(name: "fd", kind: akFd),
+      ]),
+      MessageInfo(name: "destroy", opcode: 1, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "offer", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "mime_type", kind: akString),
+      ]),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1574,6 +1636,10 @@ func interfaceIndex(name: string): int =
   of "ext_session_lock_manager_v1": 77
   of "ext_session_lock_v1": 78
   of "ext_session_lock_surface_v1": 79
+  of "ext_data_control_manager_v1": 80
+  of "ext_data_control_device_v1": 81
+  of "ext_data_control_source_v1": 82
+  of "ext_data_control_offer_v1": 83
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -4934,4 +5000,144 @@ proc encodeExtSessionLockSurfaceV1Configure*(
   result.addUint(serial)
   result.addUint(width)
   result.addUint(height)
+  result.finishMessage()
+
+type ExtDataControlManagerV1CreateDataSourceRequest* = object
+  id*: uint32
+
+proc decodeExtDataControlManagerV1CreateDataSource*(bytes: openArray[byte], fds: openArray[cint] = []): ExtDataControlManagerV1CreateDataSourceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ExtDataControlManagerV1CreateDataSourceRequest()
+  result.id = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtDataControlManagerV1GetDataDeviceRequest* = object
+  id*: uint32
+  seat*: uint32
+
+proc decodeExtDataControlManagerV1GetDataDevice*(bytes: openArray[byte], fds: openArray[cint] = []): ExtDataControlManagerV1GetDataDeviceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ExtDataControlManagerV1GetDataDeviceRequest()
+  result.id = readObjectId(bytes, pos)
+  result.seat = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtDataControlManagerV1DestroyRequest* = object
+
+proc decodeExtDataControlManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtDataControlManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = ExtDataControlManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtDataControlDeviceV1SetSelectionRequest* = object
+  source*: uint32
+
+proc decodeExtDataControlDeviceV1SetSelection*(bytes: openArray[byte], fds: openArray[cint] = []): ExtDataControlDeviceV1SetSelectionRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ExtDataControlDeviceV1SetSelectionRequest()
+  result.source = readObjectId(bytes, pos, true)
+  finishRequest(bytes, pos)
+
+type ExtDataControlDeviceV1DestroyRequest* = object
+
+proc decodeExtDataControlDeviceV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtDataControlDeviceV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ExtDataControlDeviceV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtDataControlDeviceV1SetPrimarySelectionRequest* = object
+  source*: uint32
+
+proc decodeExtDataControlDeviceV1SetPrimarySelection*(bytes: openArray[byte], fds: openArray[cint] = []): ExtDataControlDeviceV1SetPrimarySelectionRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = ExtDataControlDeviceV1SetPrimarySelectionRequest()
+  result.source = readObjectId(bytes, pos, true)
+  finishRequest(bytes, pos)
+
+proc encodeExtDataControlDeviceV1DataOffer*(
+  objectId: uint32,
+  id: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addObjectId(id)
+  result.finishMessage()
+
+proc encodeExtDataControlDeviceV1Selection*(
+  objectId: uint32,
+  id: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addObjectId(id, true)
+  result.finishMessage()
+
+proc encodeExtDataControlDeviceV1Finished*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.finishMessage()
+
+proc encodeExtDataControlDeviceV1PrimarySelection*(
+  objectId: uint32,
+  id: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.addObjectId(id, true)
+  result.finishMessage()
+
+type ExtDataControlSourceV1OfferRequest* = object
+  mimeType*: string
+
+proc decodeExtDataControlSourceV1Offer*(bytes: openArray[byte], fds: openArray[cint] = []): ExtDataControlSourceV1OfferRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ExtDataControlSourceV1OfferRequest()
+  result.mimeType = readString(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtDataControlSourceV1DestroyRequest* = object
+
+proc decodeExtDataControlSourceV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtDataControlSourceV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ExtDataControlSourceV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeExtDataControlSourceV1Send*(
+  objectId: uint32,
+  mimeType: string,
+  fd: cint
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addString(mimeType)
+  result.addFd(fd)
+  result.finishMessage()
+
+proc encodeExtDataControlSourceV1Cancelled*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+type ExtDataControlOfferV1ReceiveRequest* = object
+  mimeType*: string
+  fd*: cint
+
+proc decodeExtDataControlOfferV1Receive*(bytes: openArray[byte], fds: openArray[cint] = []): ExtDataControlOfferV1ReceiveRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 1)
+  result = ExtDataControlOfferV1ReceiveRequest()
+  result.mimeType = readString(bytes, pos)
+  result.fd = fds[0]
+  finishRequest(bytes, pos)
+
+type ExtDataControlOfferV1DestroyRequest* = object
+
+proc decodeExtDataControlOfferV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtDataControlOfferV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ExtDataControlOfferV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeExtDataControlOfferV1Offer*(
+  objectId: uint32,
+  mimeType: string
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addString(mimeType)
   result.finishMessage()
