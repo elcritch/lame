@@ -275,3 +275,78 @@ suite "Wayland viewporter and fractional scale":
       peer.request(viewport, 2, [1'u32, 1])
       peer.exchange(display)
       peer.expectError(viewport, 3)
+
+suite "Wayland surface damage":
+  test "surface and buffer damage are combined and consumed on commit":
+    withViewportClient(peer, display):
+      peer.attachAndCommit(core)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      check display.takeSceneDamage() == Rect(width: 8, height: 6)
+
+      peer.request(core, 2, [cast[uint32](-1'i32), 1'u32, 3, 2])
+      peer.request(core, 9, [3'u32, 2, 2, 1])
+      peer.request(core, 9, [7'u32, 3, 1, 0])
+      peer.exchange(display)
+      check display.takeSceneDamage() == Rect()
+
+      peer.attachAndCommit(core)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      check display.takeSceneDamage() == Rect(y: 1, width: 5, height: 2)
+
+      peer.request(core, 6)
+      peer.exchange(display)
+      check display.takeSceneDamage() == Rect()
+      peer.attachAndCommit(core)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      check display.takeSceneDamage() == Rect(width: 8, height: 4)
+
+  test "buffer damage follows transform and scale with outward rounding":
+    withViewportClient(peer, display):
+      peer.request(core, 7, [1'u32])
+      peer.request(core, 8, [2'u32])
+      peer.attachAndCommit(core)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      discard display.takeSceneDamage()
+
+      peer.request(core, 9, [2'u32, 0, 3, 1])
+      peer.attachAndCommit(core)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      check display.takeSceneDamage() == Rect(x: 1, y: 1, width: 1, height: 2)
+
+      peer.request(core, 7, [0'u32])
+      peer.request(core, 9, [2'u32, 0, 1, 1])
+      peer.request(core, 6)
+      peer.exchange(display)
+      check display.takeSceneDamage() == Rect(width: 8, height: 6)
+
+  test "synchronized subsurface damage reaches the output with its parent commit":
+    withViewportClient(peer, display):
+      const child = 18'u32
+      const childRole = 19'u32
+      peer.attachAndCommit(core)
+      peer.request(compositor, 0, [child])
+      peer.request(subcompositor, 1, [childRole, child, core])
+      peer.request(childRole, 1, [2'u32, 1])
+      peer.attachAndCommit(child)
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      discard peer.event(buffer, 0)
+      discard display.takeSceneDamage()
+
+      peer.request(child, 9, [0'u32, 0, 1, 1])
+      peer.attachAndCommit(child)
+      peer.request(child, 2, [2'u32, 1, 1, 1])
+      peer.request(child, 6)
+      peer.exchange(display)
+      check display.takeSceneDamage() == Rect()
+
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      check display.takeSceneDamage() == Rect(x: 2, y: 1, width: 3, height: 2)

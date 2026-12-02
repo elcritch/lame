@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "presentation.h"
 #include "cursor.h"
+#include "damage.h"
 
 struct lame_output;
 struct lame_renderer;
@@ -15,8 +16,9 @@ struct lame_output *lame_output_open(int fd, const char *connector, const char *
 struct lame_output *lame_output_open_gpu(int fd, const char *connector, const char *mode,
                                         const struct lame_output *previous, bool power, bool probe,
                                         struct lame_renderer *renderer);
-int lame_output_begin_gpu(struct lame_output *output);
-int lame_output_present_gpu(struct lame_output *output, int cursor_x, int cursor_y);
+int lame_output_begin_gpu(struct lame_output *output, struct lame_damage *damage,
+                          int cursor_x, int cursor_y);
+int lame_output_present_gpu(struct lame_output *output);
 #endif
 int lame_output_release(struct lame_output *output, bool restore, bool drain_flip);
 void lame_output_destroy(struct lame_output *output);

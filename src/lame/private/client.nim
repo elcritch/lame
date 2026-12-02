@@ -124,6 +124,7 @@ type
     inputRegion: InputRegion
     x, y, scale, transform: int32
     viewportState: BufferViewport
+    damage: SurfaceDamage
     opacity: uint32
     constraint: PointerConstraint
     constraintState: ConstraintState
@@ -138,6 +139,7 @@ type
     of buffer:
       storage: ShmBuffer
       dmaImage: RenderImage
+      dmaInverted: bool
       singlePixel: Option[uint32]
     of dmaBufParams:
       params: DmaBufParams
@@ -196,6 +198,7 @@ type
       pendingInputRegion, activeInputRegion: InputRegion
       inputRegionChanged: bool
       pendingScale, pendingTransform: int32
+      pendingDamage: SurfaceDamage
       viewportId, fractionalScaleId, alphaModifierId, pendingOpacity: uint32
       pendingViewport: BufferViewport
       pointerConstraint: PointerConstraint
@@ -820,16 +823,21 @@ proc releaseBuffer(c: Client, attached: Resource) {.lameRaises.} =
   if attached != nil and c.objects.getOrDefault(attached.id) == attached:
     c.send encodeWlBufferRelease(attached.id)
 
+func attachmentDimensions(attached: Resource): tuple[width, height: int] =
+  if attached == nil:
+    (0, 0)
+  elif attached.dmaImage != nil:
+    attached.dmaImage.dimensions()
+  elif attached.singlePixel.isSome:
+    (1, 1)
+  else:
+    attached.storage.bufferDimensions()
+
 proc validateSurfaceSize(core: Resource) {.lameRaises.} =
   let attached = if core.attaching: core.pendingBuffer else: core.cachedState.buffer
   let (width, height) =
     if attached != nil:
-      if attached.dmaImage != nil:
-        attached.dmaImage.dimensions()
-      elif attached.singlePixel.isSome:
-        (1, 1)
-      else:
-        attached.storage.bufferDimensions()
+      attached.attachmentDimensions()
     elif core.attaching or core.cachedState.attaching:
       (0, 0)
     else:
@@ -868,17 +876,23 @@ proc takePending(core: Resource): SurfaceState =
     scale: core.pendingScale,
     transform: core.pendingTransform,
     viewportState: core.pendingViewport,
+    damage: core.pendingDamage,
     opacity: core.pendingOpacity,
     inputRegionChanged: core.inputRegionChanged,
     inputRegion: core.pendingInputRegion,
     frames: move(core.pendingFrames),
     feedback: move(core.pendingFeedback),
   )
+  if result.attaching and result.buffer != nil and result.buffer.dmaInverted and
+      result.damage.buffer.width > 0:
+    # The snapshot normalizes inverted imports before the layer is drawn.
+    result.damage.full = true
   if core.pointerConstraint != nil:
     result.constraint = core.pointerConstraint
     result.constraintState = core.pointerConstraint.pending
   core.attaching = false
   core.pendingBuffer = nil
+  core.pendingDamage = SurfaceDamage()
   core.x = 0
   core.y = 0
   core.inputRegionChanged = false
@@ -886,6 +900,21 @@ proc takePending(core: Resource): SurfaceState =
 
 proc cacheSurface(c: Client, core: Resource) {.lameRaises.} =
   var pending = core.takePending()
+  if core.cachedCommit and (
+    core.cachedState.scale != pending.scale or
+    core.cachedState.transform != pending.transform or
+    core.cachedState.viewportState != pending.viewportState or pending.dx != 0 or
+    pending.dy != 0 or (
+      core.cachedState.attaching and pending.attaching and
+      core.cachedState.buffer.attachmentDimensions() !=
+      pending.buffer.attachmentDimensions()
+    )
+  ):
+    core.cachedState.damage.full = true
+  if pending.damage.full or (pending.attaching and not pending.damage.hasDamage()):
+    core.cachedState.damage.full = true
+  core.cachedState.damage.surface.addDamage(pending.damage.surface)
+  core.cachedState.damage.buffer.addDamage(pending.damage.buffer)
   c.discardFeedback(core.cachedState.feedback)
   core.cachedState.feedback = move(pending.feedback)
   if pending.attaching:
@@ -935,6 +964,7 @@ proc applySurfaceState(
     core.committedFrames.add(state.frames[i])
 
   let attached = state.buffer
+  let previousSize = core.layer.bufferDimensions()
   var commit = SurfaceCommit(clientId: c.id, surfaceId: core.id, x: state.x, y: state.y)
   if state.attaching and attached != nil:
     # A client may destroy a buffer after attach and reuse its numeric ID.
@@ -980,8 +1010,10 @@ proc applySurfaceState(
     core.content.y += state.dy
   if core.layer != nil:
     if core.layer.visible() and (
-      core.layer.scale != state.scale or core.layer.transform != state.transform or
-      core.layer.viewport != state.viewportState or core.layer.opacity != state.opacity
+      core.layer.bufferDimensions() != previousSize or core.layer.scale != state.scale or
+      core.layer.transform != state.transform or
+      core.layer.viewport != state.viewportState or core.layer.opacity != state.opacity or
+      state.dx != 0 or state.dy != 0 or state.resetOffset
     ):
       c.scene.markChanged()
     core.layer.scale = state.scale
@@ -992,6 +1024,8 @@ proc applySurfaceState(
     core.content.width = width
     core.content.height = height
     core.layer.presentationFeedback = state.feedback
+    if core.layer.visible() and (state.attaching or state.damage.hasDamage()):
+      c.scene.markSurfaceChanged(core.layer, state.damage)
   else:
     var feedback = state.feedback
     c.discardFeedback(feedback)
@@ -3703,10 +3737,15 @@ proc handleSurface(
     discard packet.decode(decodeWlSurfaceCommit)
     c.commitSurface(resource, onCommit)
   of "damage":
-    # The CPU reader copies the entire new attachment.
-    discard packet.decode(decodeWlSurfaceDamage)
+    let req = packet.decode(decodeWlSurfaceDamage)
+    resource.pendingDamage.surface.addDamage(
+      Rect(x: req.x, y: req.y, width: req.width, height: req.height)
+    )
   of "damage_buffer":
-    discard packet.decode(decodeWlSurfaceDamageBuffer)
+    let req = packet.decode(decodeWlSurfaceDamageBuffer)
+    resource.pendingDamage.buffer.addDamage(
+      Rect(x: req.x, y: req.y, width: req.width, height: req.height)
+    )
   of "set_buffer_transform":
     let req = packet.decode(decodeWlSurfaceSetBufferTransform)
     if req.transform notin 0'i32 .. 7'i32:
@@ -3854,12 +3893,13 @@ proc createDmaBuf(
   if imported == nil:
     c.dmaBufImportFailed(resource, bufferId)
     return
-  if bound == nil:
+  let serverAllocated = bound == nil
+  if serverAllocated:
     bound = c.registerServerResource(buffer, 1)
-    bound.dmaImage = imported
+  bound.dmaImage = imported
+  bound.dmaInverted = (flags and 1) != 0
+  if serverAllocated:
     c.send encodeZwpLinuxBufferParamsV1Created(resource.id, bound.id)
-  else:
-    bound.dmaImage = imported
 
 proc handleDmaBufParams(
     c: Client, resource: Resource, name: string, packet: IncomingMessage

@@ -17,10 +17,11 @@ import
 import ./[input, shm, transport]
 from ./wire import WireFixed
 import ./private/textinput
+from ./private/xdgshell import Rect
 
 export
   SurfaceCommit, CommitHandler, PresentationSample, CursorImage, CursorTheme,
-  CursorOverlay, CursorShapeCount
+  CursorOverlay, CursorShapeCount, Rect
 export input
 export TextInputUpdate, TextInputBatch
 
@@ -413,6 +414,12 @@ func sceneRevision*(server: DisplayServer): uint64 =
   ## Changes when the visible scene needs a new frame.
   server.scene.revision
 
+proc takeSceneDamage*(server: DisplayServer): Rect =
+  ## Takes the logical output bounds accumulated since the last call. The host
+  ## adds cursor damage and accumulates the changes for each render target until
+  ## that target is redrawn. Newly allocated targets need a full redraw.
+  server.scene.takeDamage()
+
 func hasPendingFrames*(server: DisplayServer): bool =
   ## True when a visible client awaits a frame callback.
   for i in 0 ..< server.clients.len:
@@ -456,6 +463,10 @@ func usesNativeCursor*(server: DisplayServer): bool =
 func cursorRevision*(server: DisplayServer): uint64 =
   ## Changes when the cursor overlay needs to be refreshed.
   server.scene.cursorRevision
+
+func cursorBounds*(server: DisplayServer): Rect =
+  ## Returns the compositor-drawn cursor's clipped output bounds.
+  server.scene.cursorBounds()
 
 proc composeCursor*(server: DisplayServer): CursorOverlay {.lameRaises.} =
   ## Returns the cursor overlay for a CPU backend, independently of the scene.

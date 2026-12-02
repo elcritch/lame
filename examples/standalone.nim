@@ -16,6 +16,7 @@ import
 from std/posix/posix import O_RDONLY
 import lame/[server, shm, wire]
 import lame/private/[oscompat, posixcompat]
+from lame/private/scene import addDamage
 import ./kms/[cursortheme, renderer]
 include ../src/lame/private/errorpragmas
 
@@ -46,6 +47,9 @@ type
 
   NativeCursor {.importc: "struct lame_cursor_overlay", header: "kms/session.h".} = object
     pixels: nil ptr uint32
+    x, y, width, height: int32
+
+  NativeDamage {.importc: "struct lame_damage", header: "kms/session.h".} = object
     x, y, width, height: int32
 
   Configuration = object
@@ -112,10 +116,11 @@ proc getRenderer(
   session: ptr Session
 ): nil ptr NativeRenderer {.importc: "lame_session_renderer".}
 
-proc beginGpu(session: ptr Session): cint {.importc: "lame_session_begin_gpu".}
-proc presentGpu(
-  session: ptr Session, cursorX, cursorY: cint
-): cint {.importc: "lame_session_present_gpu".}
+proc beginGpu(
+  session: ptr Session, damage: var NativeDamage, cursorX, cursorY: cint
+): cint {.importc: "lame_session_begin_gpu".}
+
+proc presentGpu(session: ptr Session): cint {.importc: "lame_session_present_gpu".}
 
 proc present(
   session: ptr Session,
@@ -418,6 +423,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   var lastFrame = start
   var cachedFrame = ShmFrame()
   var cursorOverlay = CursorOverlay()
+  var lastCursorBounds = Rect()
   var lastCursorRevision = high(uint64)
   var lastRevision = high(uint64)
   var lastEpoch = 0.cuint
@@ -498,9 +504,24 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           epoch != lastEpoch or x != lastX or y != lastY or
           display.hasPendingPresentation():
         if nativeRenderer != nil:
-          session.beginGpu().check(session)
-          display.drawTextures()
-          session.presentGpu(nativeX, nativeY).check(session)
+          var damage = display.takeSceneDamage()
+          if cursorRevision != lastCursorRevision:
+            let bounds = display.cursorBounds()
+            damage.addDamage(lastCursorBounds)
+            damage.addDamage(bounds)
+            lastCursorBounds = bounds
+          if epoch != lastEpoch:
+            damage = Rect(width: int64(outputWidth), height: int64(outputHeight))
+          var nativeDamage = NativeDamage(
+            x: int32(damage.x),
+            y: int32(damage.y),
+            width: int32(damage.width),
+            height: int32(damage.height),
+          )
+          session.beginGpu(nativeDamage, nativeX, nativeY).check(session)
+          if nativeDamage.width > 0:
+            display.drawTextures()
+          session.presentGpu().check(session)
         else:
           if revision != lastRevision:
             cachedFrame = display.compose()

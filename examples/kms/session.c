@@ -1126,14 +1126,15 @@ struct lame_renderer *lame_session_renderer(const struct lame_session *session) 
   return session->renderer;
 }
 
-int lame_session_begin_gpu(struct lame_session *session) {
-  if (lame_output_begin_gpu(session->output) < 0)
+int lame_session_begin_gpu(struct lame_session *session, struct lame_damage *damage,
+                           int cursor_x, int cursor_y) {
+  if (lame_output_begin_gpu(session->output, damage, cursor_x, cursor_y) < 0)
     return fail(session, "begin GPU rendering");
   return 0;
 }
 
-int lame_session_present_gpu(struct lame_session *session, int cursor_x, int cursor_y) {
-  if (lame_output_present_gpu(session->output, cursor_x, cursor_y) < 0)
+int lame_session_present_gpu(struct lame_session *session) {
+  if (lame_output_present_gpu(session->output) < 0)
     return presentation_error(session);
   return 0;
 }

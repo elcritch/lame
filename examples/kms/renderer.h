@@ -2,10 +2,13 @@
 #define LAME_KMS_RENDERER_H
 
 #include <stdint.h>
+#include "damage.h"
 
 struct lame_renderer;
 struct lame_image;
 struct lame_gpu_target;
+
+enum { LAME_NATIVE_CURSOR_WIDTH = 8, LAME_NATIVE_CURSOR_HEIGHT = 16 };
 
 struct lame_dmabuf_plane {
   int fd;
@@ -52,6 +55,8 @@ struct lame_gpu_target *lame_gpu_target_create(struct lame_renderer *renderer, i
 uint32_t lame_gpu_target_fb(const struct lame_gpu_target *target);
 void lame_gpu_target_destroy(struct lame_gpu_target *target, int preserve);
 int lame_gpu_target_begin(struct lame_gpu_target *target);
+/* A clipped output rectangle, or NULL for a complete redraw. */
+int lame_gpu_target_begin_damage(struct lame_gpu_target *target, const struct lame_damage *damage);
 int lame_gpu_target_end(struct lame_gpu_target *target, int cursor_x, int cursor_y);
 
 #endif
