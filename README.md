@@ -150,6 +150,51 @@ also exchanged exact binary MIME payloads in both drag-and-drop directions.
 Waybar, swaybg, and Fuzzel mapped layer surfaces on FreeBSD, and Fuzzel
 received exclusive keyboard focus to select an item in a nested Sway session.
 
+### Repeat the native application checks
+
+Run the smoke harness as an unprivileged user on FreeBSD or Linux. It starts a
+headless Sway session with a software renderer and a temporary Wayland socket
+for each check. Install Python 3.8 or later, Sway with `swaymsg`, and `xkbcli`.
+The popup checks also need `pkg-config`, a C compiler, a C++17 compiler, the
+GTK 3 and Qt 6 Widgets development files, and Qt 6's Wayland platform plugin.
+Install Fuzzel for the launcher check, and Foot and Alacritty for the clipboard
+check.
+
+```sh
+mkdir -p build
+nimony c -d:release --path:src --nimcache:build/nimony-app-cache \
+  -o:build/lame-nested examples/nested.nim
+python3 -B tests/real-apps/smoke.py --nested build/lame-nested \
+  --logs build/real-app-smoke
+```
+
+Both toolkits take turns opening a grabbed menu. The harness selects an item
+with the keyboard, dismisses the menu with Escape and an outside click, checks
+focus restoration, and maximizes and restores the toplevel. Fuzzel must map a
+layer surface, receive keyboard focus, and return the second item after Down
+and Enter. The clipboard check copies in both directions between Foot and
+Alacritty and verifies the exact UTF-8 bytes arriving at each terminal PTY.
+Select individual cases with `--check gtk-popup`, `--check qt-popup`,
+`--check fuzzel`, or `--check clipboard`. Choose a new `--logs` directory for each run. Its
+`checkpoints.json` records check results, application versions, and the SHA-256
+of the tested compositor. Each case keeps Sway, LAME, and client logs.
+
+Run the browser check with a local Chromium executable and the
+`chrome-devtools-mcp` executable on a host that can run both. This was tested
+with Chromium 158 and Chrome DevTools MCP 1.14 on FreeBSD.
+
+```sh
+python3 -B tests/real-apps/browser.py --nested build/lame-nested \
+  --browser chrome --mcp chrome-devtools-mcp --logs build/browser-smoke
+```
+
+The harness launches Chromium in the private nested session with a temporary
+profile and a loopback DevTools endpoint. Chrome DevTools MCP fills and submits
+a local HTML fixture and verifies its edited title and visible text. The
+Wayland trace must show the updated toplevel title and a buffer committed to
+the corresponding surface. The log directory records the browser and MCP
+versions, the compositor hash, and the Wayland trace.
+
 ## Run on a DRM/KMS output
 
 The standalone example runs a single-output compositor from an active seat on Linux or FreeBSD. Build it with Nimony and the development files for libseat, libdrm, libinput, xkbcommon, GBM, EGL, GLESv2, and libXcursor.
