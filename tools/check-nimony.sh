@@ -21,6 +21,13 @@ for example in headless nested simple_shm; do
     -o:"$build/$example" "examples/$example.nim"
 done
 
+if pkg-config --exists gio-2.0; then
+  printf '\nBuilding the virtual Screenshot portal host\n'
+  "$nimony" c --path:src --nimcache:"$build/cache" \
+    --passC:"$(pkg-config --cflags gio-2.0)" --passL:"$(pkg-config --libs gio-2.0)" \
+    -o:"$build/portal-host" tests/portal/host.nim
+fi
+
 kms_cflags=$(pkg-config --cflags libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor)
 kms_libs=$(pkg-config --libs libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor)
 printf '\nBuilding standalone\n'

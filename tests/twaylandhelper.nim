@@ -174,12 +174,14 @@ when defined(nimony) and (defined(linux) or defined(bsd)):
         helper.terminate()
       else:
         var exited = false
+        var succeeded = false
         for attempt in 0 ..< 200:
           display.step(20)
-          if helper.reap():
+          if helper.reap(succeeded):
             exited = true
             break
         check exited
+        check succeeded
       check not helper.running()
       check not helper.reap()
       var status = 0.cint

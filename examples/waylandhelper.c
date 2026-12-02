@@ -122,34 +122,39 @@ int lame_spawn_wayland_helper(char *const argv[], const char *display, int *fd, 
 #endif
 }
 
-static int wait_helper(pid_t pid, int options) {
+static int wait_helper(pid_t pid, int options, int *success) {
   pid_t result;
+  int status;
+  if (success)
+    *success = 0;
   do {
-    result = waitpid(pid, NULL, options);
+    result = waitpid(pid, &status, options);
   } while (result < 0 && errno == EINTR);
   if (result < 0)
     return errno == ECHILD ? 1 : -errno;
+  if (success && result == pid)
+    *success = WIFEXITED(status) && WEXITSTATUS(status) == 0;
   return result == pid;
 }
 
-int lame_reap_wayland_helper(pid_t pid) {
-  return wait_helper(pid, WNOHANG);
+int lame_reap_wayland_helper(pid_t pid, int *success) {
+  return wait_helper(pid, WNOHANG, success);
 }
 
 int lame_stop_wayland_helper(pid_t pid) {
-  int status = lame_reap_wayland_helper(pid);
+  int status = lame_reap_wayland_helper(pid, NULL);
   if (status != 0)
     return status < 0 ? -status : 0;
   if (kill(pid, SIGTERM) < 0 && errno != ESRCH)
     return errno;
   for (int i = 0; i < 25; ++i) {
     poll(NULL, 0, 10);
-    status = lame_reap_wayland_helper(pid);
+    status = lame_reap_wayland_helper(pid, NULL);
     if (status != 0)
       return status < 0 ? -status : 0;
   }
   if (kill(pid, SIGKILL) < 0 && errno != ESRCH)
     return errno;
-  status = wait_helper(pid, 0);
+  status = wait_helper(pid, 0, NULL);
   return status < 0 ? -status : 0;
 }
