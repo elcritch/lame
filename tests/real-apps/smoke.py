@@ -14,11 +14,12 @@ import signal
 import subprocess
 import sys
 
+import clipboard
 import popup
 from session import CLIENT_ERROR, DOWN, ENTER, ensure_running, private_session, read_trace, require, wait_for
 
 
-CHECKS = ("gtk-popup", "qt-popup", "fuzzel")
+CHECKS = ("gtk-popup", "qt-popup", "fuzzel", "clipboard")
 SOURCES = Path(__file__).resolve().parent
 
 
@@ -79,6 +80,8 @@ def run(nested, logs, checks):
       commands.append("pkg-config")
     if "fuzzel" in checks:
       commands.append("fuzzel")
+    if "clipboard" in checks:
+      commands.extend(("foot", "alacritty"))
     missing = [command for command in commands if shutil.which(command) is None]
     require(not missing, f"Missing dependencies: {', '.join(missing)}")
     report["versions"]["sway"] = command_output(["sway", "--version"])
@@ -89,6 +92,10 @@ def run(nested, logs, checks):
     if "fuzzel" in checks:
       report["versions"]["fuzzel"] = command_output(["fuzzel", "--version"])
 
+    if "clipboard" in checks:
+      for app in ("foot", "alacritty"):
+        report["versions"][app] = command_output([app, "--version"])
+
     for check in checks:
       case_logs = logs / check
       case_logs.mkdir(mode=0o700)
@@ -98,6 +105,8 @@ def run(nested, logs, checks):
         with private_session(case_logs, nested) as session:
           if check == "fuzzel":
             check_fuzzel(session, result["checkpoints"])
+          elif check == "clipboard":
+            clipboard.check(session, result["checkpoints"])
           else:
             popup.check(session, logs / "fixtures", check.split("-", 1)[0], result["checkpoints"])
         result["status"] = "passed"
