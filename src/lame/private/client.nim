@@ -81,6 +81,10 @@ type
     primaryDevice = "zwp_primary_selection_device_v1"
     primarySource = "zwp_primary_selection_source_v1"
     primaryOffer = "zwp_primary_selection_offer_v1"
+    dataControlManager = "ext_data_control_manager_v1"
+    dataControlDevice = "ext_data_control_device_v1"
+    dataControlSource = "ext_data_control_source_v1"
+    dataControlOffer = "ext_data_control_offer_v1"
     xdgOutputManager = "zxdg_output_manager_v1"
     xdgOutput = "zxdg_output_v1"
     viewporter = "wp_viewporter"
@@ -159,11 +163,12 @@ type
     of lockedPointer, confinedPointer:
       constraint: PointerConstraint
       constraintSurfaceId: uint32
-    of dataSource, dataOffer, primarySource, primaryOffer:
+    of dataSource, dataOffer, primarySource, primaryOffer, dataControlSource,
+        dataControlOffer:
       transferSource: DataSource
       dragOffer: DragOffer
-    of dataDevice, primaryDevice:
-      selectionOffer: Resource
+    of dataDevice, primaryDevice, dataControlDevice:
+      selectionOffer, primarySelectionOffer: Resource
     of xdgOutput:
       outputBase: Resource
     of idleInhibitor:
@@ -273,6 +278,7 @@ type
 
   ClientCapability* = enum
     sessionLockerCapability
+    dataControlCapability
 
   Client* = ref object
     id: uint64
@@ -292,9 +298,11 @@ type
     activationTriggers: array[16, ActivationTrigger]
     nextActivationTrigger: int
     outputs, seats, pointers, keyboards, dataDevices, primaryDevices: seq[Resource]
+    dataControlDevices: seq[Resource]
     xdgOutputs: seq[Resource]
     selectionFocused: bool
     advertisedSelection, advertisedPrimarySelection: DataSource
+    advertisedControlSelection, advertisedControlPrimarySelection: DataSource
     selectionSerials: array[64, uint32]
     shortcutInhibitors: seq[Resource]
     relativePointers: seq[Resource]
@@ -321,7 +329,7 @@ const
     shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
     relativePointerManager, alphaModifier, cursorShapeManager, idleNotifier,
     pointerConstraints, xdgExporter, xdgImporter, layerShell, pointerGestures,
-    textInputManager, sessionLockManager,
+    textInputManager, sessionLockManager, dataControlManager,
   ]
   LockInvalidDestroy = 0'u32
   LockInvalidUnlock = 1'u32
@@ -355,6 +363,8 @@ const
   FractionalScaleExists = 0'u32
   AlphaModifierExists = 0'u32
   AlphaModifierNoSurface = 0'u32
+  DataControlUsedSource = 1'u32
+  DataControlInvalidOffer = 1'u32
   OutputScale = 1'i32
   FractionalScaleUnit = 120'u32
   DataDeviceRole = 0'u32
@@ -467,6 +477,34 @@ proc notifySource(source: DataSource, event: WireMessage) =
   except LameError:
     discard
 
+proc cancelSelection(source: DataSource) {.lameRaises.} =
+  case source.kind
+  of clipboardDataSource:
+    source.notifySource(encodeWlDataSourceCancelled(source.id))
+  of primaryDataSource:
+    source.notifySource(encodeZwpPrimarySelectionSourceV1Cancelled(source.id))
+  of controlDataSource:
+    source.notifySource(encodeExtDataControlSourceV1Cancelled(source.id))
+
+proc replaceSelection(current: var DataSource, source: DataSource) {.lameRaises.} =
+  let previous = current
+  if source != nil:
+    source.used = true
+  current = source
+  if previous != nil:
+    previous.cancelSelection()
+
+proc sendSelectionData(source: DataSource, mime: string, fd: cint) {.lameRaises.} =
+  if mime in source.mimeTypes:
+    # Enqueue duplicates the borrowed FD before dispatch closes the original.
+    case source.kind
+    of clipboardDataSource:
+      source.notifySource(encodeWlDataSourceSend(source.id, mime, fd))
+    of primaryDataSource:
+      source.notifySource(encodeZwpPrimarySelectionSourceV1Send(source.id, mime, fd))
+    of controlDataSource:
+      source.notifySource(encodeExtDataControlSourceV1Send(source.id, mime, fd))
+
 proc cancelDragSource(source: DataSource) =
   if source != nil and source.version >= 3:
     try:
@@ -534,6 +572,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.scene.pointerConstraintsEnabled
   of inputSeat, dataManager, primaryManager:
     c.seat != nil
+  of dataControlManager:
+    c.seat != nil and dataControlCapability in c.capabilities
   of dmaBufGlobal:
     c.scene.renderer.dmaBuf.formats.len > 0
   of presentationManager:
@@ -2227,7 +2267,7 @@ proc clearOwnedResources(c: Client) =
       c.scene.remove(resource.layer)
       if resource.identity != nil:
         resource.identity.alive = false
-    of dataSource, primarySource:
+    of dataSource, primarySource, dataControlSource:
       resource.transferSource.transport = nil
     of dmaBufParams:
       c.clearDmaBufPlanes(resource.params)
@@ -2411,10 +2451,13 @@ proc dismissPopupGrab*(c: Client, grab: PopupGrab) =
   except LameError:
     c.dropClient()
 
+proc invalidateSelectionOffer(offer: var Resource) =
+  if offer != nil:
+    offer.transferSource = nil
+    offer = nil
+
 proc invalidateOffer(device: Resource) =
-  if device.selectionOffer != nil:
-    device.selectionOffer.transferSource = nil
-    device.selectionOffer = nil
+  device.selectionOffer.invalidateSelectionOffer()
 
 proc advertiseOffer(
     c: Client, device, offer: Resource, source: DataSource
@@ -2449,6 +2492,49 @@ proc sendPrimarySelection(
       c.send encodeZwpPrimarySelectionOfferV1Offer(offerId, source.mimeTypes[i])
   c.send encodeZwpPrimarySelectionDeviceV1Selection(device.id, offerId)
 
+proc sendControlSelection(
+    c: Client, device: Resource, source: DataSource, primary: bool
+) {.lameRaises.} =
+  if primary:
+    device.primarySelectionOffer.invalidateSelectionOffer()
+  else:
+    device.invalidateOffer()
+  var offerId = 0'u32
+  if source != nil:
+    let offer = c.registerServerResource(dataControlOffer, device.version)
+    offerId = offer.id
+    offer.transferSource = source
+    if primary:
+      device.primarySelectionOffer = offer
+    else:
+      device.selectionOffer = offer
+    c.send encodeExtDataControlDeviceV1DataOffer(device.id, offerId)
+    for i in 0 ..< source.mimeTypes.len:
+      c.send encodeExtDataControlOfferV1Offer(offerId, source.mimeTypes[i])
+  if primary:
+    c.send encodeExtDataControlDeviceV1PrimarySelection(device.id, offerId)
+  else:
+    c.send encodeExtDataControlDeviceV1Selection(device.id, offerId)
+
+func dataControlSelection(c: Client, primary: bool): DataSource =
+  if c.scene.sessionLocked:
+    return nil
+  if primary: c.seat.primarySelection else: c.seat.selection
+
+proc updateDataControl(c: Client) {.lameRaises.} =
+  if c.dataControlDevices.len == 0:
+    return
+  let selection = c.dataControlSelection(primary = false)
+  if c.advertisedControlSelection != selection:
+    for i in 0 ..< c.dataControlDevices.len:
+      c.sendControlSelection(c.dataControlDevices[i], selection, primary = false)
+    c.advertisedControlSelection = selection
+  let primary = c.dataControlSelection(primary = true)
+  if c.advertisedControlPrimarySelection != primary:
+    for i in 0 ..< c.dataControlDevices.len:
+      c.sendControlSelection(c.dataControlDevices[i], primary, primary = true)
+    c.advertisedControlPrimarySelection = primary
+
 proc updateSelections(c: Client, focused: bool) {.lameRaises.} =
   if focused:
     let source = c.seat.selection
@@ -2477,6 +2563,7 @@ proc syncSelections*(c: Client, target: Layer) =
   if not c.closing:
     try:
       c.updateSelections(not c.scene.sessionLocked and c.owns(target))
+      c.updateDataControl()
     except LameError:
       c.dropClient()
 
@@ -2981,12 +3068,7 @@ proc handleDataDevice(
         source.id, DataSourceInvalid, "drag-and-drop source cannot set the selection"
       )
     if c.validSelectionSerial(req.serial):
-      let previous = c.seat.selection
-      if source != nil:
-        source.used = true
-      c.seat.selection = source
-      if previous != nil:
-        previous.notifySource(encodeWlDataSourceCancelled(previous.id))
+      c.seat.selection.replaceSelection(source)
       c.updateSelections(true)
   of "start_drag":
     let req = packet.decode(decodeWlDataDeviceStartDrag)
@@ -3111,10 +3193,8 @@ proc handleDataOffer(
   of "receive":
     let req = packet.decode(decodeWlDataOfferReceive)
     let source = offer.transferSource
-    if source != nil and source == c.seat.selection and c.hasSelectionFocus() and
-        req.mimeType in source.mimeTypes:
-      # enqueue duplicates the borrowed FD. Dispatch closes the original after this request.
-      source.notifySource(encodeWlDataSourceSend(source.id, req.mimeType, req.fd))
+    if source != nil and source == c.seat.selection and c.hasSelectionFocus():
+      source.sendSelectionData(req.mimeType, req.fd)
   of "destroy":
     discard packet.decode(decodeWlDataOfferDestroy)
     offer.transferSource = nil
@@ -3133,8 +3213,13 @@ proc handlePrimaryManager(
   of "create_source":
     let req = packet.decode(decodeZwpPrimarySelectionDeviceManagerV1CreateSource)
     let source = c.register(req.id, primarySource)
-    source.transferSource =
-      DataSource(id: req.id, version: 1, clientId: c.id, transport: c.transport)
+    source.transferSource = DataSource(
+      kind: primaryDataSource,
+      id: req.id,
+      version: 1,
+      clientId: c.id,
+      transport: c.transport,
+    )
   of "get_device":
     let req = packet.decode(decodeZwpPrimarySelectionDeviceManagerV1GetDevice)
     if c.lookup(req.seat).kind != inputSeat:
@@ -3177,13 +3262,8 @@ proc handlePrimaryDevice(
     if previousSerial != 0 and previousSerial in c.selectionSerials and
         req.serial - previousSerial >= 0x8000_0000'u32:
       return
-    let previous = seat.primarySelection
-    if source != nil:
-      source.used = true
-    seat.primarySelection = source
+    seat.primarySelection.replaceSelection(source)
     seat.primarySelectionSerial = req.serial
-    if previous != nil:
-      previous.notifySource(encodeZwpPrimarySelectionSourceV1Cancelled(previous.id))
     c.updateSelections(true)
   else:
     discard packet.decode(decodeZwpPrimarySelectionDeviceV1Destroy)
@@ -3197,14 +3277,102 @@ proc handlePrimaryOffer(
   if name == "receive":
     let req = packet.decode(decodeZwpPrimarySelectionOfferV1Receive)
     let source = offer.transferSource
-    if source != nil and source == c.seat.primarySelection and c.hasSelectionFocus() and
-        req.mimeType in source.mimeTypes:
-      # Enqueue duplicates the borrowed FD before dispatch closes the original.
-      source.notifySource(
-        encodeZwpPrimarySelectionSourceV1Send(source.id, req.mimeType, req.fd)
-      )
+    if source != nil and source == c.seat.primarySelection and c.hasSelectionFocus():
+      source.sendSelectionData(req.mimeType, req.fd)
   else:
     discard packet.decode(decodeZwpPrimarySelectionOfferV1Destroy)
+    offer.transferSource = nil
+    c.retire(offer.id)
+
+proc handleDataControlManager(
+    c: Client, manager: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "create_data_source":
+    let req = packet.decode(decodeExtDataControlManagerV1CreateDataSource)
+    let resource = c.register(req.id, dataControlSource)
+    resource.transferSource = DataSource(
+      kind: controlDataSource,
+      id: req.id,
+      version: 1,
+      clientId: c.id,
+      transport: c.transport,
+    )
+  of "get_data_device":
+    let req = packet.decode(decodeExtDataControlManagerV1GetDataDevice)
+    if c.lookup(req.seat).kind != inputSeat:
+      fail(1, 1, "data control device requires a wl_seat")
+    let device = c.register(req.id, dataControlDevice)
+    c.updateDataControl()
+    let selection = c.dataControlSelection(primary = false)
+    let primary = c.dataControlSelection(primary = true)
+    c.sendControlSelection(device, selection, primary = false)
+    c.sendControlSelection(device, primary, primary = true)
+    c.advertisedControlSelection = selection
+    c.advertisedControlPrimarySelection = primary
+    c.dataControlDevices.add(device)
+  else:
+    discard packet.decode(decodeExtDataControlManagerV1Destroy)
+    c.retire(manager.id)
+
+proc handleDataControlSource(
+    c: Client, resource: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let source = resource.transferSource
+  if name == "offer":
+    let req = packet.decode(decodeExtDataControlSourceV1Offer)
+    if source.used:
+      fail(resource.id, DataControlInvalidOffer, "cannot offer a MIME type after use")
+    source.addMimeType(req.mimeType)
+  else:
+    discard packet.decode(decodeExtDataControlSourceV1Destroy)
+    if c.seat.selection == source:
+      c.seat.selection = nil
+    if c.seat.primarySelection == source:
+      c.seat.primarySelection = nil
+    source.transport = nil
+    c.retire(resource.id)
+
+proc handleDataControlDevice(
+    c: Client, device: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeExtDataControlDeviceV1Destroy)
+    device.invalidateOffer()
+    device.primarySelectionOffer.invalidateSelectionOffer()
+    c.dataControlDevices.removeDevice(device.id)
+    c.retire(device.id)
+    return
+  let primary = name == "set_primary_selection"
+  let sourceId =
+    if primary:
+      packet.decode(decodeExtDataControlDeviceV1SetPrimarySelection).source
+    else:
+      packet.decode(decodeExtDataControlDeviceV1SetSelection).source
+  let resource = c.nullable(sourceId, dataControlSource)
+  let source: DataSource = if resource == nil: nil else: resource.transferSource
+  if source != nil and source.used:
+    fail(device.id, DataControlUsedSource, "data control source has already been used")
+  if c.scene.sessionLocked:
+    if source != nil:
+      source.used = true
+      source.cancelSelection()
+  elif primary:
+    c.seat.primarySelection.replaceSelection(source)
+  else:
+    c.seat.selection.replaceSelection(source)
+
+proc handleDataControlOffer(
+    c: Client, offer: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "receive":
+    let req = packet.decode(decodeExtDataControlOfferV1Receive)
+    let source = offer.transferSource
+    if not c.scene.sessionLocked and source != nil and
+        (source == c.seat.selection or source == c.seat.primarySelection):
+      source.sendSelectionData(req.mimeType, req.fd)
+  else:
+    discard packet.decode(decodeExtDataControlOfferV1Destroy)
     offer.transferSource = nil
     c.retire(offer.id)
 
@@ -4632,6 +4800,14 @@ proc dispatch(
     c.handlePrimarySource(resource, name, packet)
   of primaryOffer:
     c.handlePrimaryOffer(resource, name, packet)
+  of dataControlManager:
+    c.handleDataControlManager(resource, name, packet)
+  of dataControlDevice:
+    c.handleDataControlDevice(resource, name, packet)
+  of dataControlSource:
+    c.handleDataControlSource(resource, name, packet)
+  of dataControlOffer:
+    c.handleDataControlOffer(resource, name, packet)
   of xdgOutputManager:
     c.handleXdgOutputManager(resource, name, packet)
   of xdgOutput:

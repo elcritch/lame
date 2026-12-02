@@ -2149,6 +2149,296 @@ suite "Wayland primary selection":
       var received = '\0'
       check posix.read(reader, addr received, 1) == 0
 
+const
+  controlInterface = "ext_data_control_manager_v1"
+  controlManagerId = 3'u32
+  controlSeatId = 4'u32
+  controlDeviceId = 5'u32
+  firstControlSource = 6'u32
+  secondControlSource = 7'u32
+
+proc connectClipboardManager(display: DisplayServer): Transport {.lameRaises.} =
+  var fds = default(array[2, cint])
+  require socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0
+  display.attachClipboardManager(fds[0])
+  newTransport(fds[1])
+
+proc bindClipboardManager(peer: Transport, display: DisplayServer) {.lameRaises.} =
+  let globals = peer.discover(display)
+  check "ext_session_lock_manager_v1" notin globals
+  peer.bindGlobal(
+    globals.globalId(controlInterface), controlInterface, controlManagerId
+  )
+  peer.bindGlobal(globals.globalId("wl_seat"), "wl_seat", controlSeatId)
+  peer.request(controlManagerId, 1, [controlDeviceId, controlSeatId])
+  peer.exchange(display)
+  discard peer.event(controlSeatId, 0)
+  check peer.expectWord(controlDeviceId, 1) == 0
+  check peer.expectWord(controlDeviceId, 3) == 0
+
+proc expectControlSelection(
+    peer: Transport, mime: string, primary = false
+): uint32 {.lameRaises.} =
+  result = peer.expectWord(controlDeviceId, 0)
+  check result >= 0xff00_0000'u32
+  let event = peer.event(result, 0)
+  var pos = HeaderSize
+  check event.readString(pos) == mime
+  check peer.expectWord(controlDeviceId, if primary: 3'u16 else: 1'u16) == result
+
+proc expectDisplayError(peer: Transport, id, code: uint32) {.lameRaises.} =
+  let event = peer.event(1, 0)
+  var pos = HeaderSize
+  check event.readUint(pos) == id
+  check event.readUint(pos) == code
+
+suite "Wayland privileged clipboard management":
+  test "public connections cannot discover or bind data control":
+    withSeat(display, path):
+      let manager = display.connectClipboardManager()
+      defer:
+        manager.close()
+      let app = connectClient(path)
+      defer:
+        app.close()
+      let protectedName = manager.discover(display).globalId(controlInterface)
+      check controlInterface notin app.discover(display)
+      app.bindGlobal(protectedName, controlInterface, controlManagerId)
+      app.exchange(display)
+      app.expectDisplayError(2, 0)
+
+  test "transfer binary selections without focus and provide them after their owner exits":
+    withSeat(display, path):
+      const binaryMime = "application/octet-stream"
+      const binaryPayload = "\x00\xff\x01\x80\x00\x7f"
+      const primaryPayload = "primary \xe2\x82\xac"
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: clipboardCaps))
+      let manager = display.connectClipboardManager()
+      defer:
+        manager.close()
+      manager.bindClipboardManager(display)
+      let owner = connectClient(path)
+      defer:
+        owner.close()
+      owner.mapWindow(
+        display, 6, clipboardCaps, clipboardVersion = 3, bindPrimarySelection = true
+      )
+      display.installKeymap()
+      display.sendInput(location(pointerEnter, 1))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      owner.receive(display)
+      owner.readKeymap()
+      owner.expectEnter(1)
+      check owner.expectWord(dataDeviceId, 5) == 0
+      check owner.expectWord(primaryDeviceId, 1) == 0
+      let serial = owner.expectWord(keyboardId, 1)
+      discard owner.event(keyboardId, 4)
+
+      const regularSource = primarySourceId + 1
+      owner.makePrimarySource([utf8Text])
+      owner.request(managerId, 0, [regularSource])
+      owner.mimeRequest(regularSource, 0, binaryMime)
+      owner.request(dataDeviceId, 1, [regularSource, serial])
+      owner.request(primaryDeviceId, 0, [primarySourceId, serial])
+      owner.exchange(display)
+      discard owner.expectSelection([binaryMime])
+      discard owner.expectPrimarySelection([utf8Text])
+      manager.receive(display)
+      let oldClipboard = manager.expectControlSelection(binaryMime)
+      let oldPrimary = manager.expectControlSelection(utf8Text, primary = true)
+      display.sendInput(InputEvent(kind: keyboardLeave))
+      owner.receive(display)
+      discard owner.event(primaryDeviceId, 1)
+      discard owner.event(keyboardId, 2)
+
+      expectRejectedPaste(
+        owner, manager, display, oldClipboard, utf8Text, receiveOpcode = 0
+      )
+      expectPaste(
+        owner,
+        manager,
+        display,
+        oldClipboard,
+        binaryMime,
+        binaryPayload,
+        sourceObject = regularSource,
+        receiveOpcode = 0,
+      )
+      expectPaste(
+        owner,
+        manager,
+        display,
+        oldPrimary,
+        utf8Text,
+        primaryPayload,
+        sourceObject = primarySourceId,
+        receiveOpcode = 0,
+        sendOpcode = 0,
+      )
+
+      owner.close()
+      manager.receive(display)
+      manager.receive(display)
+      check manager.expectWord(controlDeviceId, 1) == 0
+      check manager.expectWord(controlDeviceId, 3) == 0
+      let oldReader =
+        manager.requestPaste(display, oldClipboard, binaryMime, receiveOpcode = 0)
+      var discarded = '\0'
+      check posix.read(oldReader, addr discarded, 1) == 0
+      discard posix.close(oldReader)
+      manager.request(oldClipboard, 1)
+      manager.request(oldPrimary, 1)
+      manager.request(controlManagerId, 0, [firstControlSource])
+      manager.mimeRequest(firstControlSource, 0, binaryMime)
+      manager.request(controlManagerId, 0, [secondControlSource])
+      manager.mimeRequest(secondControlSource, 0, utf8Text)
+      manager.request(controlManagerId, 2)
+        # Existing device and sources survive manager teardown.
+      manager.request(controlDeviceId, 0, [firstControlSource])
+      manager.request(controlDeviceId, 2, [secondControlSource])
+      manager.exchange(display)
+      check manager.expectWord(1, 1) == controlManagerId
+      discard manager.expectControlSelection(binaryMime)
+      discard manager.expectControlSelection(utf8Text, primary = true)
+
+      let target = connectClient(path)
+      defer:
+        target.close()
+      target.mapWindow(
+        display, 6, clipboardCaps, clipboardVersion = 3, bindPrimarySelection = true
+      )
+      target.expectEnter(1)
+      target.readKeymap()
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      target.receive(display)
+      let clipboard = target.expectSelection([binaryMime])
+      let primary = target.expectPrimarySelection([utf8Text])
+      let targetSerial = target.expectWord(keyboardId, 1)
+      discard target.event(keyboardId, 4)
+      expectPaste(
+        manager,
+        target,
+        display,
+        clipboard,
+        binaryMime,
+        binaryPayload,
+        sourceObject = firstControlSource,
+        sendOpcode = 0,
+      )
+      expectPaste(
+        manager,
+        target,
+        display,
+        primary,
+        utf8Text,
+        primaryPayload,
+        sourceObject = secondControlSource,
+        receiveOpcode = 0,
+        sendOpcode = 0,
+      )
+
+      target.makePrimarySource([utf8Text])
+      target.request(primaryDeviceId, 0, [primarySourceId, targetSerial])
+      target.exchange(display)
+      discard target.expectPrimarySelection([utf8Text])
+      manager.receive(display)
+      discard manager.event(secondControlSource, 1)
+      discard manager.expectControlSelection(utf8Text, primary = true)
+      manager.request(firstControlSource, 1)
+      manager.exchange(display)
+      check manager.expectWord(1, 1) == firstControlSource
+      check manager.expectWord(controlDeviceId, 1) == 0
+      target.receive(display)
+      check target.expectWord(dataDeviceId, 5) == 0
+
+  test "reject source reuse and MIME declarations after installation":
+    for reuse in [false, true]:
+      withSeat(display, path):
+        let manager = display.connectClipboardManager()
+        defer:
+          manager.close()
+        manager.bindClipboardManager(display)
+        manager.request(controlManagerId, 0, [firstControlSource])
+        manager.mimeRequest(firstControlSource, 0, plainText)
+        manager.request(controlDeviceId, 0, [firstControlSource])
+        manager.exchange(display)
+        discard manager.expectControlSelection(plainText)
+        if reuse:
+          manager.request(controlDeviceId, 2, [firstControlSource])
+        else:
+          manager.mimeRequest(firstControlSource, 0, utf8Text)
+        manager.exchange(display)
+        manager.expectDisplayError(
+          if reuse: controlDeviceId else: firstControlSource, 1
+        )
+
+  test "suspend outstanding offers during a session lock and advertise fresh offers on unlock":
+    withSeat(display, path):
+      let manager = display.connectClipboardManager()
+      defer:
+        manager.close()
+      manager.bindClipboardManager(display)
+      manager.request(controlManagerId, 0, [firstControlSource])
+      manager.mimeRequest(firstControlSource, 0, plainText)
+      manager.request(controlDeviceId, 0, [firstControlSource])
+      manager.exchange(display)
+      let oldOffer = manager.expectControlSelection(plainText)
+
+      var fds = default(array[2, cint])
+      require socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0
+      display.attachSessionLocker(fds[0])
+      let locker = newTransport(fds[1])
+      defer:
+        locker.close()
+      const lockInterface = "ext_session_lock_manager_v1"
+      let globals = locker.discover(display)
+      check controlInterface notin globals
+      locker.bindGlobal(globals.globalId(lockInterface), lockInterface, 3)
+      locker.request(3, 1, [4'u32])
+      locker.exchange(display)
+      check display.sessionLocked()
+      manager.receive(display)
+      check manager.expectWord(controlDeviceId, 1) == 0
+      manager.request(controlManagerId, 0, [secondControlSource])
+      manager.mimeRequest(secondControlSource, 0, utf8Text)
+      manager.request(controlDeviceId, 0, [secondControlSource])
+      manager.exchange(display)
+      discard manager.event(secondControlSource, 1)
+      manager.request(controlDeviceId, 0, [0'u32])
+      expectRejectedPaste(
+        manager, manager, display, oldOffer, plainText, receiveOpcode = 0
+      )
+
+      display.confirmSessionLock(display.sessionLockFrame())
+      locker.exchange(display)
+      discard locker.event(4, 0)
+      locker.request(4, 2)
+      locker.exchange(display)
+      check not display.sessionLocked()
+      manager.receive(display)
+      let newOffer = manager.expectControlSelection(plainText)
+      check oldOffer != newOffer
+      expectRejectedPaste(
+        manager, manager, display, oldOffer, plainText, receiveOpcode = 0
+      )
+      expectPaste(
+        manager,
+        manager,
+        display,
+        newOffer,
+        plainText,
+        "desktop clipboard",
+        sourceObject = firstControlSource,
+        receiveOpcode = 0,
+        sendOpcode = 0,
+      )
+      manager.request(controlDeviceId, 1)
+      manager.exchange(display)
+      check manager.expectWord(1, 1) == controlDeviceId
+      expectRejectedPaste(
+        manager, manager, display, newOffer, plainText, receiveOpcode = 0
+      )
+
 suite "Wayland idle inhibition":
   test "inhibit for visible surfaces and retire on destruction or disconnect":
     let dir = createTempDir("lame-idle-", "")

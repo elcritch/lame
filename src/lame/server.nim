@@ -36,6 +36,11 @@ type DisplayServer* = ref object
   idleResetOnUnlock: bool
   retryAcceptAt: MonoTime
 
+const
+  MaxListeningClients = 64
+  MaxAttachedClients = MaxListeningClients + 2
+    # Reserve slots for locker and clipboard manager.
+
 proc newDisplayServer*(
     socketPath: string,
     width: Positive = 640,
@@ -149,10 +154,12 @@ proc attachClient(
     server: DisplayServer, fd: cint, capabilities: set[ClientCapability]
 ) {.lameRaises.} =
   let peer = newTransport(fd)
-  if server.endpoint.fd < 0 or server.stepping or server.clients.len >= 65:
+  if server.endpoint.fd < 0 or server.stepping or
+      server.clients.len >= MaxAttachedClients or
+      (dataControlCapability in capabilities and server.seat == nil):
     peer.close()
     failWire(
-      "attach a privileged peer outside step on an open display with room for it"
+      "attach a privileged peer outside step on an open display with its required seat and space"
     )
   server.addClient(peer, capabilities)
 
@@ -162,6 +169,12 @@ proc attachSessionLocker*(server: DisplayServer, fd: cint) {.lameRaises.} =
   ## end of a socket pair only to the client authorized to authenticate users
   ## and unlock the session. Clients accepted by the listener lack this capability.
   server.attachClient(fd, {sessionLockerCapability})
+
+proc attachClipboardManager*(server: DisplayServer, fd: cint) {.lameRaises.} =
+  ## Gives an explicitly trusted client on a private connected Unix stream access
+  ## to both selections, independent of focus. Requires an enabled seat.
+  ## The display takes ownership of fd, including on failure.
+  server.attachClient(fd, {dataControlCapability})
 
 func sessionLocked*(server: DisplayServer): bool =
   ## True from when the lock request is accepted until authorized unlock.
@@ -202,7 +215,7 @@ proc acceptClients(server: DisplayServer) {.lameRaises.} =
         server.retryAcceptAt = getMonoTime() + initDuration(milliseconds = 100)
         break
       failOs(osLastError())
-    if server.clients.len >= 64:
+    if server.clients.len >= MaxListeningClients:
       discard systemPosix.close(fd)
     else:
       var peer: Transport = nil

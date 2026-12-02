@@ -19,7 +19,13 @@ type
 
   Keymap = ref KeymapStorage
 
+  DataSourceKind* = enum
+    clipboardDataSource
+    primaryDataSource
+    controlDataSource
+
   DataSource* = ref object
+    kind*: DataSourceKind
     clientId*: uint64
     id*, version*, actions*: uint32
     transport*: Transport

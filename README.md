@@ -123,6 +123,14 @@ descriptor to the source process so it can write the requested MIME type. Clipbo
 contents remain available while their source stays connected. Drag and drop negotiates
 copy, move, or ask with the receiving client and can display a client-supplied drag icon.
 
+An embedder can attach a trusted clipboard manager with
+`attachClipboardManager(server, fd)` on a display with input enabled. Pass the
+other end of a private Unix socket pair to the manager with `WAYLAND_SOCKET`.
+The manager can use `ext-data-control-v1` to take over the regular and primary
+selections and keep their contents after the original owner exits. Clients on
+the display socket keep the standard focus-based clipboard behavior. Session
+lock suspends new data-control transfers until unlock.
+
 Alacritty and `simple-shm` were tested together under Sway 1.12 on FreeBSD. Their test checked stacking, typing, scrolling, and focus changes. A separate Wayland client verified move and resize with Sway pointer input.
 GTK 3 and Qt 6 menu tests verified nested keyboard grabs, submenu selection,
 Escape and outside-click dismissal, focus restoration, maximize, and restore
