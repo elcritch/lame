@@ -2,15 +2,14 @@
 
 ## Standalone KMS mirror
 
-Build the standalone compositor with `-d:lameLiveVnc`, Neat VNC 1.x, AML 1.x,
-and Pixman alongside the usual KMS dependencies.
+Build the standalone compositor with `-d:lameLiveVnc` and zlib alongside the usual KMS dependencies.
 
 ```sh
 mkdir -p build
-kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor'
+kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor zlib'
 nimony c -d:release -d:lameLiveVnc --path:src --nimcache:build/nimony-kms-vnc-cache \
-  --passC:"$(pkg-config --cflags $kms_packages 'neatvnc >= 1.0' aml1 pixman-1)" \
-  --passL:"$(pkg-config --libs $kms_packages 'neatvnc >= 1.0' aml1 pixman-1)" \
+  --passC:"$(pkg-config --cflags $kms_packages)" \
+  --passL:"$(pkg-config --libs $kms_packages)" \
   -o:build/lame-standalone examples/standalone.nim
 
 build/lame-standalone --drm /dev/dri/card0 \
@@ -57,12 +56,12 @@ The optional Nimony executable runs a software Wayland desktop with a local RFB 
 
 ### Build and run
 
-The prototype was verified on FreeBSD amd64 with Nimony 0.6.4, Neat VNC 1.0.4, AML 1.0.0, Pixman, and xkbcommon. The optional VNC check also uses LibVNCClient 0.9.15 and Python 3.
+The headless host uses Nimony, xkbcommon for keyboard mapping, and zlib for DEFLATE. The viewer checks also require LibVNCClient and Python 3.
 
 ```sh
 mkdir -p build/vnc
-vnc_cflags="$(pkg-config --cflags neatvnc aml1 pixman-1 xkbcommon)"
-vnc_libs="$(pkg-config --libs neatvnc aml1 pixman-1 xkbcommon)"
+vnc_cflags="$(pkg-config --cflags xkbcommon zlib)"
+vnc_libs="$(pkg-config --libs xkbcommon zlib)"
 nimony c -d:release --path:src --nimcache:build/vnc/cache \
   --passC:"$vnc_cflags" --passL:"$vnc_libs" \
   -o:build/vnc/headless-vnc examples/vnc/headless.nim
@@ -93,14 +92,15 @@ The seat test verifies pointer motion, button and key order, exclusive control, 
 python3 -B tests/vnc/foot_control.py build/vnc/headless-vnc
 ```
 
-On the 800 × 400 fixture, a Raw full refresh carried 1,280,000 pixel bytes. The next update, for a 4 × 4 change inside an 8 × 4 toplevel, carried 4,096 pixel bytes. Neat VNC 1.0.4 encodes the affected 32 × 32 tile. With full-frame damage supplied to the same library and scene, this first incremental update after reconnect carried 1,280,000 pixel bytes. [Neat VNC damage refinery](https://github.com/any1/neatvnc/blob/v1.0.4/src/damage-refinery.c)
+On the 800 × 400 fixture, a complete Raw refresh carries 1,280,000 pixel bytes. After the test app changes part of its 8 × 4 surface, the native server sends that surface's damage bounds in 128 pixel bytes.
 
-### Design and second output
+### RFB implementation
 
-- The headless loop runs Wayland and AML on one thread. It bounds the Wayland poll by the 60 Hz frame clock, dispatches pending AML events after each step, and composes when the visible scene revision changes. The test also exercises AML's pollable loop descriptor, which a combined compositor and presentation loop could monitor. Neat VNC's event handlers use AML's process-wide default and encode through its workers. [AML interface](https://github.com/any1/aml/blob/v1.0.0/include/aml.h), [Neat VNC server implementation](https://github.com/any1/neatvnc/blob/v1.0.4/src/server.c)
-- The adapter copies the packed LAME frame into Neat VNC's XRGB8888 allocation. Each feed transfers a retained reference to the library while the compositor releases its reference immediately. The current frame and any encoder references therefore outlive the LAME snapshot. The headless host supplies LAME's damage bounds in framebuffer pixels. The adapter uses full damage for the first frame and on size changes. Neat VNC expands a fresh viewer's non-incremental request to a full refresh. Composition and the copy still cover the whole framebuffer, about 32 MiB per 3840 × 2160 update. [Neat VNC frame implementation](https://github.com/any1/neatvnc/blob/v1.0.4/src/frame.c), [Neat VNC display implementation](https://github.com/any1/neatvnc/blob/v1.0.4/src/display.c), [Neat VNC update requests](https://github.com/any1/neatvnc/blob/v1.0.4/src/server.c#L1172-L1200)
-- The second-output fixture attaches a background surface to a software output, samples it on submission, and publishes after a simulated flip. It checks Wayland presentation feedback and both full and changed frames in a single RFB viewer session.
-- The direct Nimony bindings need Neat VNC, AML, Pixman, and xkbcommon at runtime. The FreeBSD Neat VNC package brings additional encoding and crypto libraries. Direct bindings keep LAME's compositor and frame management in Nimony. A C bridge would help if later code needs C macros or ABI-sensitive structures, and would retain the same runtime dependencies. A pure Nimony RFB implementation gives control over dependencies and event integration, and takes ownership of protocol negotiation, encoding, backpressure, authentication, and interoperability. [Neat VNC API](https://github.com/any1/neatvnc/blob/v1.0.4/include/neatvnc.h)
+LAME implements the RFB handshake, true-color pixel negotiation, Raw and ZRLE framebuffer updates, desktop resize announcements, and viewer input. Each ZRLE connection has its own persistent zlib stream. The encoder divides rectangles into 64 × 64 tiles and selects solid, packed-palette, or raw tile data before compression. [RFB protocol](https://www.rfc-editor.org/rfc/rfc6143#section-7.7.6)
+
+The host listens on a private Unix socket and accepts up to eight connections. A kernel event queue wakes the compositor for viewer I/O. Each viewer keeps its own damage rectangles and requests. A pending update retains its frame while the compositor continues to publish newer frames. The server encodes and writes in bounded strips so a slow reader can catch up independently. A newly connected viewer can request a complete frame.
+
+The second-output fixture samples a software output at submission and forwards it after a simulated page flip. It checks Wayland presentation feedback and verifies both frames in a single RFB viewer session.
 
 ## macOS viewers
 

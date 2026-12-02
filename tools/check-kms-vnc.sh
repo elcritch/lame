@@ -9,9 +9,9 @@ cc=${CC:-cc}
 python=${PYTHON:-python3}
 build=build/kms-vnc
 
-kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor'
-cflags=$(pkg-config --cflags $kms_packages 'neatvnc >= 1.0' aml1 pixman-1)
-libs=$(pkg-config --libs $kms_packages 'neatvnc >= 1.0' aml1 pixman-1)
+kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor zlib'
+cflags=$(pkg-config --cflags $kms_packages)
+libs=$(pkg-config --libs $kms_packages)
 viewer_cflags=$(pkg-config --cflags libvncclient)
 viewer_libs=$(pkg-config --libs libvncclient)
 mkdir -p "$build"

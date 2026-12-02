@@ -2,11 +2,15 @@
 
 import os
 import select
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+
+from rfb_input import RfbInput
 
 
 @contextmanager
@@ -77,6 +81,59 @@ def check_mirror(mirror, viewer, encoding):
             expect_socket_removed(rfb)
 
 
+def read_fixture_region(viewer, rect, red, incremental):
+    """Reassemble the requested rectangle in the viewer's big-endian BGR format."""
+    x, y, width, height = rect
+    viewer.socket.sendall(struct.pack("!BBHHHH", 3, incremental, *rect))
+    actual = {}
+    while len(actual) < width * height:
+        opcode, _, count = struct.unpack("!BBH", viewer.read(4))
+        assert opcode == 0 and count > 0
+        for _ in range(count):
+            left, top, w, h, encoding = struct.unpack("!HHHHi", viewer.read(12))
+            assert encoding == 0 and w and h
+            assert x <= left and left + w <= x + width
+            assert y <= top and top + h <= y + height
+            data = viewer.read(w * h * 4)
+            for row in range(h):
+                for col in range(w):
+                    offset = (row * w + col) * 4
+                    actual[left + col, top + row] = data[offset + 1:offset + 4]
+    for (col, row), value in actual.items():
+        assert value == bytes((0x11 + 0x10 * col, 0x20 + 0x20 * row, red))
+
+
+def check_viewer_isolation(desktop, app):
+    with tempfile.TemporaryDirectory(prefix="lame-vnc-") as directory:
+        wayland = Path(directory) / "wayland-lame"
+        rfb = Path(directory) / "rfb"
+        env = dict(os.environ, XDG_RUNTIME_DIR=directory, WAYLAND_DISPLAY=wayland.name)
+        with process([desktop, "--size", "800x400", directory], stdout=subprocess.PIPE) as host:
+            expect_line(host, f"WAYLAND_DISPLAY={wayland}")
+            expect_line(host, f"RFB_SOCKET={rfb}")
+            with process([app], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
+                expect_line(client, "initial")
+                with RfbInput(rfb) as slow, RfbInput(rfb) as active:
+                    slow.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                    slow.socket.sendall(struct.pack("!BBHHHH", 3, 0, 0, 0, 800, 400))
+                    assert select.select([slow.socket], [], [], 4)[0]
+                    active.socket.sendall(struct.pack("!BxxxBBBBHHHBBBxxx", 0, 32, 24, 1, 1,
+                                                      255, 255, 255, 0, 8, 16))
+                    read_fixture_region(active, (4, 0, 4, 4), 0x24, False)
+                    client.stdin.write(b"n")
+                    expect_line(client, "updated")
+                    # The second area must remain dirty after delivery of the first.
+                    read_fixture_region(active, (4, 0, 4, 2), 0xcc, True)
+                    read_fixture_region(active, (4, 2, 4, 2), 0xcc, True)
+                    client.stdin.write(b"n")
+                    expect_line(client, "incremental")
+                    read_fixture_region(active, (4, 0, 4, 4), 0x78, True)
+                client.stdin.close()
+                expect_exit(client)
+            host.terminate()
+            expect_exit(host)
+
+
 def check_cli(desktop):
     result = subprocess.run([desktop, "--help"], check=True, capture_output=True, timeout=5)
     if b"PRIVATE_RUNTIME_DIRECTORY" not in result.stdout or b"--control" not in result.stdout:
@@ -93,6 +150,7 @@ def check_cli(desktop):
 if __name__ == "__main__":
     desktop, app, mirror, viewer = sys.argv[1:]
     check_cli(desktop)
+    check_viewer_isolation(desktop, app)
     for encoding in ("raw", "zrle"):
         print(f"Testing headless viewer reconnect with {encoding}", flush=True)
         check_desktop(desktop, app, viewer, encoding)

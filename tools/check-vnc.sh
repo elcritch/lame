@@ -1,5 +1,5 @@
 #!/bin/sh
-# Optional VNC experiment. Default Nimony checks have no VNC dependencies.
+# Check the headless RFB server against an independent viewer.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -9,12 +9,14 @@ cc=${CC:-cc}
 python=${PYTHON:-python3}
 build=build/vnc
 
-vnc_cflags=$(pkg-config --cflags 'neatvnc >= 1.0' aml1 pixman-1 xkbcommon)
-vnc_libs=$(pkg-config --libs 'neatvnc >= 1.0' aml1 pixman-1 xkbcommon)
+vnc_cflags=$(pkg-config --cflags xkbcommon zlib)
+vnc_libs=$(pkg-config --libs xkbcommon zlib)
 viewer_cflags=$(pkg-config --cflags libvncclient)
 viewer_libs=$(pkg-config --libs libvncclient)
 mkdir -p "$build"
 
+"$nimony" c -r --path:src --nimcache:"$build/cache" --outdir:"$build" \
+  tests/vnc/trfbpixels.nim
 "$nimony" c --path:src --nimcache:"$build/cache" \
   --passC:"$vnc_cflags" --passL:"$vnc_libs" -o:"$build/tvnc" tests/vnc/tvnc.nim
 "$nimony" c --path:src --nimcache:"$build/cache" \
