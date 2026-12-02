@@ -507,6 +507,15 @@ and capture kernel completion timestamps while the alternate mode renders 180
 frame callbacks. With 3840×2160 as the alternate mode, `4k-flips.tsv` contains
 the measured samples. Choose a new `--logs` directory for each live run.
 
+Pass `--grim /absolute/path/to/grim` to capture a uniquely colored terminal
+background through the private screenshot connection at the alternate mode. On a
+standalone build with `-d:lameLiveVnc`, also pass `--vnc-viewer /absolute/path/to/viewer`
+(the LibVNCClient binary built by `tools/check-vnc.sh`). The harness checks the
+current terminal pixels on the mirror after modesets, reconnect, power-on and VT
+return, and verifies a black mirror while a private test locker holds the lock.
+The JSON report records dimensions and hashes. The captured images live only in
+the private test runtime directory.
+
 ## Take a standalone screenshot
 
 Start the standalone KMS host with `--capture-helper` to authorize an executable

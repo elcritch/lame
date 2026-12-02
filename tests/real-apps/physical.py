@@ -260,6 +260,26 @@ def mode_dimensions(specification):
   return tuple(map(int, re.split("[x@]", specification)))
 
 
+def check_capture(data, mode, marker):
+  header = re.match(rb"P6\n(\d+) (\d+)\n255\n", data)
+  require(header, "Capture did not produce a binary RGB PPM")
+  width, height = (int(value) for value in header.groups())
+  require((width, height) == mode[:2], f"Unexpected capture size {width}x{height}")
+  require(len(data) - header.end() == width * height * 3, "Incomplete capture")
+  sample = memoryview(data)[header.end():]
+  if marker is None:
+    require(data.count(b"\0", header.end()) == len(sample), "Locked mirror contained desktop pixels")
+  else:
+    # Terminal cell backgrounds contain long runs of this checkpoint's color.
+    run = marker * 8
+    offset = data.find(run, header.end())
+    while offset >= 0 and (offset - header.end()) % 3:
+      offset = data.find(run, offset + 1)
+    require(offset >= 0, f"Missing terminal marker {marker.hex()} at a pixel boundary")
+  return dict(width=width, height=height, sha256=hashlib.sha256(sample).hexdigest(),
+              marker=marker.hex() if marker is not None else "black")
+
+
 def run_checks(args, runtime, logs, env, server, socket, control, disconnected, start, heartbeat, report):
   server_log = logs / "standalone.log"
   terminal_env = dict(env, WAYLAND_DEBUG="client")
@@ -276,6 +296,12 @@ def run_checks(args, runtime, logs, env, server, socket, control, disconnected, 
   simple = start([args.simple_shm], name=simple_name, env=env) if args.simple_shm else None
   initial, alternate = map(mode_dimensions, (args.initial_mode, args.alternate_mode))
 
+  def mirror(mode, marker):
+    color = marker.hex() if marker is not None else "000000"
+    captured = subprocess.check_output(
+        [args.vnc_viewer, runtime / "mirror.rfb", "zrle", "snapshot", color], timeout=10)
+    return check_capture(captured, mode, marker)
+
   def record_output(label, size=None):
     heartbeat()
     ensure_running(server, server_log)
@@ -291,8 +317,18 @@ def run_checks(args, runtime, logs, env, server, socket, control, disconnected, 
     if size:
       wait_for(lambda: size in client_modes(env), f"Wayland output mode {size}", 5)
       row["wayland_mode"] = size
+    inspect = size and not label.startswith("soak-")
+    screenshot = args.grim and label == "alternate-mode"
+    marker = hashlib.sha256(label.encode()).digest()[:3] if inspect and (args.vnc_viewer or screenshot) else None
     for terminal in terminals:
-      terminal.checkpoint(label, require_frame=size is not None)
+      terminal.checkpoint(label, require_frame=size is not None, marker=marker)
+    if inspect and args.vnc_viewer:
+      row["vnc"] = mirror(size, marker)
+    if screenshot:
+      (runtime / "capture-now").touch()
+      wait_for(lambda: "Capture helper exited" in read_trace(server_log), "private grim screenshot", 10)
+      row["screenshot"] = check_capture((runtime / "screenshot.ppm").read_bytes(), size, marker)
+
     if simple:
       ensure_running(simple, logs / f"{simple_name}.log")
       if size:
@@ -356,6 +392,14 @@ def run_checks(args, runtime, logs, env, server, socket, control, disconnected, 
     record_output(label + "-reactivated", initial)
 
   record_output("initial-mode", initial)
+  if args.vnc_viewer:
+    (runtime / "request-lock").touch()
+    server.send_signal(signal.SIGUSR1)
+    wait_for(lambda: (runtime / "lock-confirmed").exists(), "lock on a completed physical flip", 8)
+    report["locked_mirror"] = mirror(initial, None)
+    (runtime / "request-unlock").touch()
+    wait_for(lambda: (runtime / "unlocked").exists(), "trusted fixture to unlock", 8)
+    record_output("after-unlock", initial)
   clipboard(foot, alacritty, "initial-forward")
   clipboard(alacritty, foot, "initial-return")
   change_output(args.alternate_mode, "alternate-mode", alternate)
@@ -489,10 +533,18 @@ def exercise(args, logs, report, baseline, lock_fd):
       if args.flip_trace:
         server_env["LAME_FLIP_TRACE"] = str(logs / "page-flips.tsv")
       client_env = dict(env, WAYLAND_DISPLAY=socket.name)
-      server = start([args.standalone, "--drm", args.drm, "--connector", args.connector,
-                      "--mode", args.initial_mode, "--socket", socket, "--output-control", control,
-                      "--input", args.keyboard_device, "--input", args.pointer_device],
-                     name="standalone", env=server_env)
+      command = [args.standalone, "--drm", args.drm, "--connector", args.connector,
+                 "--mode", args.initial_mode, "--socket", socket, "--output-control", control,
+                 "--input", args.keyboard_device, "--input", args.pointer_device]
+      if args.vnc_viewer:
+        command += ["--vnc-socket", runtime / "mirror.rfb", "--session-locker", sys.executable,
+                    "--locker-arg", SCRIPT.parents[1] / "vnc" / "lock_desktop.py",
+                    "--locker-arg", runtime]
+      if args.grim:
+        command += ["--capture-helper", sys.executable, "--capture-arg", "-B", "--capture-arg", SCRIPT,
+                    "--capture-arg", "--capture-when-ready", "--capture-arg", args.grim,
+                    "--capture-arg", runtime]
+      server = start(command, name="standalone", env=server_env)
 
       def ready():
         ensure_running(server, logs / "standalone.log")
@@ -532,9 +584,13 @@ def preflight(args):
     commands.append("ck-list-sessions")
   missing = [command for command in commands if shutil.which(command) is None]
   require(not missing, f"Missing dependencies: {', '.join(missing)}")
-  for path in (args.kms_probe, args.evdev_input, args.standalone, args.simple_shm):
+  for path in (args.kms_probe, args.evdev_input, args.standalone, args.simple_shm, args.vnc_viewer, args.grim):
     if path:
       require(Path(path).is_file() and os.access(path, os.X_OK), f"Expected an executable: {path}")
+  if args.vnc_viewer and args.standalone:
+    help_text = subprocess.check_output([args.standalone, "--help"], text=True, timeout=3)
+    require("--vnc-socket" in help_text, "The standalone binary needs live VNC mirroring")
+    require((SCRIPT.parents[1] / "vnc" / "lock_desktop.py").is_file(), "Missing private lock fixture")
   require(Path(args.connector_loss).is_file(), "Expected the connector-loss test library")
   if args.flip_trace:
     require(Path(args.flip_trace).is_file(), "Expected the flip-trace test library")
@@ -552,6 +608,10 @@ def preflight(args):
 
 
 def main():
+  if len(sys.argv) == 4 and sys.argv[1] == "--capture-when-ready":
+    grim, runtime = sys.argv[2], Path(sys.argv[3])
+    wait_for(lambda: (runtime / "capture-now").exists(), "physical capture request", 120)
+    os.execv(grim, [grim, "-t", "ppm", str(runtime / "screenshot.ppm")])
   if len(sys.argv) >= 5 and sys.argv[1] == "--launch-recorded":
     launch_recorded(Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4:])
     return
@@ -584,6 +644,8 @@ def main():
   parser.add_argument("--alternate-mode", required=True, help="WIDTHxHEIGHT@HZ")
   parser.add_argument("--rejected-mode", default="4096x1234@60", help="valid syntax for an unsupported mode")
   parser.add_argument("--simple-shm", help="optional repo simple-shm example for sustained page flips")
+  parser.add_argument("--vnc-viewer", help="check the live mirror using the repo's LibVNCClient viewer")
+  parser.add_argument("--grim", help="capture the alternate mode using a trusted grim executable")
   parser.add_argument("--flip-trace", help="capture alternate-mode flip completions with the given tracer library")
   parser.add_argument("--accelerated-clients", action="store_true", help="allow Alacritty to use hardware EGL")
   parser.add_argument("--soak-seconds", type=int, default=0)
@@ -606,7 +668,7 @@ def main():
     parser.error("--run requires --standalone")
   if args.flip_trace and not args.simple_shm:
     parser.error("--flip-trace requires --simple-shm")
-  for name in ("standalone", "simple_shm", "kms_probe", "evdev_input", "connector_loss", "flip_trace",
+  for name in ("standalone", "simple_shm", "kms_probe", "evdev_input", "connector_loss", "flip_trace", "vnc_viewer", "grim",
                "logs", "baseline_socket"):
     path = getattr(args, name)
     if path:
