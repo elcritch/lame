@@ -229,10 +229,11 @@ type
       pendingLayerState: LayerShellState
       configureWidth, configureHeight: uint32
     of sessionLock:
-      lockSurfaceId: uint32
+      lockSurfaceIds: seq[uint32]
       lockCanCancel: bool
     of sessionLockSurface:
       lockCore, lockOwner: Resource
+      lockOutput: DisplayOutput
       lockWidth, lockHeight: int32
     of viewport, fractionalScale, alphaModifierSurface:
       extensionCore: Resource
@@ -729,9 +730,13 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
   case kind
   of output:
     let attachedOutput = c.scene.findOutput(request.name)
-    bound.attachedOutput = attachedOutput
     if attachedOutput == nil: # A bind racing global_remove receives an inert resource.
+      # Lock roles can still use its identity until the client sees global_remove.
+      bound.attachedOutput = DisplayOutput(
+        id: request.name, geometry: initOutputGeometry(1, 1, 0, OutputScaleUnit)
+      )
       return
+    bound.attachedOutput = attachedOutput
     c.outputs.add(bound)
     c.sendOutputGeometry(bound)
     if bound.version >= 2:
@@ -787,6 +792,9 @@ proc applyGeometry(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
   if core.layer != nil and core.layer.mapped:
     if core.role in {layerShellRole, sessionLockRole}:
       let layer = core.layer
+      if layer.lockOutput != nil:
+        layer.bounds.x = layer.lockOutput.x
+        layer.bounds.y = layer.lockOutput.y
       let x = layer.bounds.x + core.content.x
       let y = layer.bounds.y + core.content.y
       if x != layer.x or y != layer.y:
@@ -872,8 +880,7 @@ proc showSurface(
 ) {.lameRaises.} =
   if not core.layer.mapped:
     if core.role == sessionLockRole:
-      core.layer.lockSurface = true
-      c.scene.lockLayer = core.layer
+      core.layer.lockOutput = c.lookup(core.roleId).lockOutput
       inc c.scene.cursorRevision
     let band =
       if core.role == layerShellRole:
@@ -1138,9 +1145,16 @@ proc applySurfaceState(
       core.content = Rect()
     core.content.x += state.dx
     core.content.y += state.dy
+    let lockRole =
+      if core.role == sessionLockRole:
+        c.objects.getOrDefault(core.roleId)
+      else:
+        nil
     if core.mapping.isMapped and (
-      core.role != sessionLockRole or
-      (c.activeLock != nil and c.activeLock.lockSurfaceId == core.roleId)
+      core.role != sessionLockRole or (
+        lockRole != nil and lockRole.lockOwner == c.activeLock and
+        lockRole.lockOutput.active
+      )
     ):
       c.showSurface(core, parent, nil)
     c.releaseBuffer(attached)
@@ -1463,8 +1477,9 @@ proc sendLockConfigure(c: Client, role: Resource) {.lameRaises.} =
   if not core.mapping.canConfigure():
     fail(1, 2, "too many outstanding session lock surface configures")
   let serial = c.nextConfigureSerial()
-  let width = c.scene.width
-  let height = c.scene.height
+  let geometry = role.lockOutput.geometry
+  let width = geometry.logicalWidth
+  let height = geometry.logicalHeight
   c.send encodeExtSessionLockSurfaceV1Configure(
     role.id, serial, uint32(width), uint32(height)
   )
@@ -2464,6 +2479,13 @@ proc outputAdded*(c: Client, added: DisplayOutput) =
 proc outputRemoved*(c: Client, removed: DisplayOutput) =
   if not c.closing:
     try:
+      if c.activeLock != nil:
+        let lock = c.activeLock
+        for i in 0 ..< lock.lockSurfaceIds.len:
+          let role = c.lookup(lock.lockSurfaceIds[i])
+          if role.lockOutput == removed:
+            c.hideSubsurfaces(role.lockCore)
+            c.hideSurface(role.lockCore)
       for i in countdown(c.outputs.high, 0):
         let bound = c.outputs[i]
         if bound.attachedOutput == removed:
@@ -2479,6 +2501,10 @@ proc outputRemoved*(c: Client, removed: DisplayOutput) =
       c.dropClient()
 
 func surfaceOutputScale(c: Client, core: Resource): uint32 =
+  if core.role == sessionLockRole:
+    let role = c.objects.getOrDefault(core.roleId)
+    if role != nil and role.lockOutput.active:
+      return role.lockOutput.geometry.scale
   var preferred = 0'u32
   for i in 0 ..< c.scene.outputs.len:
     let output = c.scene.outputs[i]
@@ -2763,12 +2789,19 @@ proc outputModeChanged*(c: Client, changed: DisplayOutput, previous: DisplayOutp
           if modeChanged:
             c.sendOutputMode(bound)
           c.sendOutputDone(bound)
+      if c.activeLock != nil and (moved or resized):
+        let lock = c.activeLock
+        for i in 0 ..< lock.lockSurfaceIds.len:
+          let role = c.lookup(lock.lockSurfaceIds[i])
+          if role.lockOutput == changed:
+            if moved:
+              c.updateSurfaceTree(role.lockCore, ownCommit = false)
+            if resized:
+              c.sendLockConfigure(role)
       if resized and changed == c.scene.primaryOutput():
         let objects = c.objects
         for _, bound in objects:
-          if bound.kind == sessionLockSurface and bound.lockOwner == c.activeLock:
-            c.sendLockConfigure(bound)
-          elif bound.kind == xdgToplevel and
+          if bound.kind == xdgToplevel and
               not bound.shellSurface.coreSurface.mapping.needsConfigure:
             if bound.window.mode != windowed:
               c.configureWindowMode(bound)
@@ -4583,19 +4616,25 @@ proc handleSessionLock(
   if name == "get_lock_surface":
     let req = packet.decode(decodeExtSessionLockV1GetLockSurface)
     let core = c.nullable(req.surface, surface)
-    discard c.nullable(req.output, output)
+    let boundOutput = c.nullable(req.output, output)
+    if core == nil or boundOutput == nil:
+      fail(1, 1, "lock surface requires a wl_surface and wl_output")
+    let target = boundOutput.attachedOutput
     if core.role != noRole or core.xdgSurfaceId != 0:
       fail(lock.id, LockRoleError, "wl_surface already has a role")
     if core.pendingBuffer != nil or core.hasBuffer:
       fail(lock.id, LockAlreadyConstructed, "wl_surface already has a buffer")
-    if lock.lockSurfaceId != 0:
-      fail(lock.id, LockDuplicateOutput, "output already has a lock surface")
+    for i in 0 ..< lock.lockSurfaceIds.len:
+      if c.lookup(lock.lockSurfaceIds[i]).lockOutput.id == target.id:
+        fail(lock.id, LockDuplicateOutput, "output already has a lock surface")
     let role = c.register(req.id, sessionLockSurface)
-    lock.lockSurfaceId = role.id
+    lock.lockSurfaceIds.add(role.id)
     role.lockCore = core
     role.lockOwner = lock
+    role.lockOutput = target
     core.role = sessionLockRole
     core.roleId = role.id
+    c.syncSurfaceScale(core)
     c.sendLockConfigure(role)
   else:
     let active = lock == c.activeLock
@@ -4612,8 +4651,8 @@ proc handleSessionLock(
           "use unlock_and_destroy for an active session lock",
         )
     if active:
-      if lock.lockSurfaceId != 0:
-        let core = c.lookup(lock.lockSurfaceId).lockCore
+      for i in 0 ..< lock.lockSurfaceIds.len:
+        let core = c.lookup(lock.lockSurfaceIds[i]).lockCore
         c.hideSubsurfaces(core)
         c.hideSurface(core)
       c.activeLock = nil
@@ -4636,7 +4675,9 @@ proc handleSessionLockSurface(
     role.lockHeight = configured.height
   else:
     discard packet.decode(decodeExtSessionLockSurfaceV1Destroy)
-    role.lockOwner.lockSurfaceId = 0
+    let index = role.lockOwner.lockSurfaceIds.find(role.id)
+    assert index >= 0
+    role.lockOwner.lockSurfaceIds.delete(index)
     core.roleId = 0
     c.unmap(core)
     c.retire(role.id)

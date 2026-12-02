@@ -76,7 +76,7 @@ type
     capabilities*, supported*: uint32
     pointerInside*, keyboardInside*: bool
     pointerX*, pointerY*: WireFixed
-    pointerFocus*, keyboardFocus*, selected*: Layer
+    pointerFocus*, keyboardFocus*, selected*, lockSelected*: Layer
     constraint*: PointerConstraint
     gesture*: PointerGesture
     buttons*: seq[uint32]

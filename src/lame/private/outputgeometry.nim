@@ -26,6 +26,7 @@ type
     x*, y*: int32
     geometry*: OutputGeometry
     active*: bool
+    lockFrame*: uint64
 
 func bounds*(output: DisplayOutput): Rect =
   Rect(

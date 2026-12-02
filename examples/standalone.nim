@@ -526,6 +526,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   var lastCursorRevision = high(uint64)
   var lastRevision = high(uint64)
   var lastEpoch = 0'u64
+  var lastLockEpoch = session.outputEpoch()
+  let lockOutput = display.outputIds()[0]
   var lastX, lastY = -1.cint
   var input = InputState()
   var sessionGeneration = session.generation()
@@ -596,13 +598,17 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       lastFrame = getMonoTime()
       let time = (lastFrame - start).inMilliseconds and int64(high(uint32))
       display.repaint(uint32(time))
+    let lockEpoch = session.outputEpoch()
+    if lockEpoch != lastLockEpoch:
+      lastLockEpoch = lockEpoch
+      display.invalidateSessionLockPresentation(lockOutput)
     try:
       display.step(8)
     finally:
       session.setLock(display.sessionLocked(), display.sessionLockFrame())
     let lockedFrame = session.takeLockFrame()
     if lockedFrame != 0:
-      display.confirmSessionLock(lockedFrame)
+      display.confirmSessionLock(lockOutput, lockedFrame)
       session.setLock(display.sessionLocked(), display.sessionLockFrame())
     let allowBlank =
       config.lockIdleSeconds > 0 and display.sessionLockConfirmed() and

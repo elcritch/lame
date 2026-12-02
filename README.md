@@ -31,13 +31,20 @@ Give the locker one end of a Unix socket pair and pass the server end to
 The locker authenticates the user. If it disconnects, the display stays locked
 and the host can attach a trusted replacement.
 
-Record `sessionLockFrame()` alongside each output submission and pass it to
-`confirmSessionLock(frame)` after that submission reaches scanout. The display
-covers the desktop with opaque black immediately on accepting a lock request.
-Once the host confirms presentation, a configured lock surface can replace the
-black frame. Hosts using `drawTextures` must clear the full output to opaque
-black before the first locked draw and make sure resume or modesetting cannot
-restore any unlocked framebuffer while `sessionLocked()` is true.
+Record `sessionLockFrame()` alongside each output submission and call
+`confirmSessionLock(outputId, frame)` after that submission reaches scanout.
+The display covers the desktop with opaque black immediately on accepting a
+lock request. The locker gets its `locked` event after every active output has
+presented a frame with the current token. The request stays pending when there
+are no active outputs. Output additions, removals, and geometry changes
+invalidate a pending token. Hosts call `invalidateSessionLockPresentation(outputId)`
+when a scanout epoch changes without a new output mode or identity.
+
+After confirmation, each configured lock surface can replace black on its own
+output. An output with no usable lock surface stays black. Hosts using
+`drawTextures` must clear the full output to opaque black before the first
+locked draw and make sure resume or modesetting cannot restore an unlocked
+framebuffer while `sessionLocked()` is true.
 
 The standalone KMS host waits for a page-flip completion for the current lock
 frame on its active output. While locked, it activates new, resumed, and
