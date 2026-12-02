@@ -453,9 +453,7 @@ proc layoutDesktop(server: DisplayServer, notifyWindows = true) =
     for i in 0 ..< server.clients.len:
       server.clients[i].desktopLayoutChanged(changed and notifyWindows)
 
-proc step*(
-    server: DisplayServer, timeoutMs: int32 = -1, wakeFd: cint = -1
-) {.lameRaises.} =
+proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.} =
   ## Waits up to `timeoutMs` milliseconds and services ready clients once.
   ## Zero polls immediately. The default waits for activity.
   ## A readable `wakeFd` ends the wait so the host can service its own I/O.
@@ -538,6 +536,10 @@ proc step*(
   )
   if not server.scene.sessionLocked:
     server.idleResetOnUnlock = false
+
+proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
+  ## Waits up to `timeoutMs` milliseconds and services ready clients once.
+  server.step(timeoutMs, wakeFd = -1)
 
 proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
   ## Completes committed frame callbacks on mapped surfaces. The host supplies
