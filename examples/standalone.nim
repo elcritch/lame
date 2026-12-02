@@ -302,7 +302,7 @@ proc configuration(): Configuration {.lameRaises.} =
         result.portalGrim = value
       else:
         failWire(
-          "Build with -d:lameScreenshotPortal, Gio, and Cairo to enable the screenshot portal."
+          "Build with -d:lameScreenshotPortal, Gio, PangoFT2, and libpng to enable the screenshot portal."
         )
     of "--window-manager-socket":
       when defined(lameWindowManager):

@@ -578,15 +578,17 @@ revokes captures for that output, and session lock revokes them across all outpu
 
 The standalone KMS host can serve screen, region, and window PNGs through the
 desktop session's XDG Screenshot portal. Build with Nimony,
-`-d:lameScreenshotPortal`, Gio, and Cairo. Pass an absolute path to a trusted `grim`
-with `ext-image-copy-capture-v1` support, such as grim 1.5.0. The host needs
+`-d:lameScreenshotPortal`, Gio, PangoFT2, libpng, and an installed sans-serif font.
+Pass an absolute path to a trusted `grim` with `ext-image-copy-capture-v1`
+support, such as grim 1.5.0. The host needs
 `DBUS_SESSION_BUS_ADDRESS` and a user-owned, mode-0700 `XDG_RUNTIME_DIR`.
 
 ```sh
-kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor gio-2.0 cairo'
+kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor'
+portal_packages='gio-2.0 pangoft2 libpng'
 nimony c -d:lameScreenshotPortal --path:src --nimcache:build/nimony-cache \
-  --passC:"$(pkg-config --cflags $kms_packages)" \
-  --passL:"$(pkg-config --libs $kms_packages)" \
+  --passC:"$(pkg-config --cflags $kms_packages $portal_packages)" \
+  --passL:"$(pkg-config --libs $kms_packages $portal_packages)" \
   -o:build/lame-standalone examples/standalone.nim
 build/lame-standalone --drm /dev/dri/card0 --input /dev/input/eventN \
   --screenshot-portal /usr/local/bin/grim
@@ -641,8 +643,10 @@ fixture and sets an explicit permission in the isolated store for capture.
 
 ```sh
 mkdir -p build/portal
+portal_packages='gio-2.0 pangoft2 libpng'
 nimony c --path:src --nimcache:build/portal/cache \
-  --passC:"$(pkg-config --cflags gio-2.0 cairo)" --passL:"$(pkg-config --libs gio-2.0 cairo)" \
+  --passC:"$(pkg-config --cflags $portal_packages)" \
+  --passL:"$(pkg-config --libs $portal_packages)" \
   -o:build/portal/host tests/portal/host.nim
 python3 tests/portal/screenshot.py --host build/portal/host \
   --grim /usr/local/bin/grim \
@@ -661,7 +665,7 @@ nimony c --path:src --nimcache:build/portal/cache \
 ```
 
 To test the standalone entry point, use the mock KMS build above, adding
-`-d:lameScreenshotPortal` to the build flags and `gio-2.0 cairo` to the package list.
+`-d:lameScreenshotPortal` to the build flags and `gio-2.0 pangoft2 libpng` to the package list.
 Pass `--mock-standalone build/kms-capture/mock-standalone` in place of `--host`
 to the same test. This also checks screenshot denial while the mock output is
 powered off and recovery when the output returns.
