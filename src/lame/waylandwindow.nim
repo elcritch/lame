@@ -29,7 +29,7 @@ DEALINGS IN THE SOFTWARE.
 
 import std/[envvars, files, options, oserrors, paths, syncio, tempfiles]
 import ./[input, shm, transport, wire]
-import ./private/[oscompat, posixcompat, shmpixels, textinput]
+import ./private/[oscompat, posixcompat, shmpixels, textinput, unixsocket]
 export TextInputHandler
 include ./private/errorpragmas
 
@@ -102,10 +102,7 @@ proc connectDisplay(runtime: string): Transport {.lameRaises.} =
       runtime & "/" & display
     else:
       failWire("Set XDG_RUNTIME_DIR to connect to the Wayland display.")
-  var address = default(Sockaddr_un)
-  if socketPath.len >= address.sun_path.len or '\0' in socketPath:
-    failWire("Invalid Wayland socket path")
-  address = makeUnixAddr(socketPath)
+  var address = makeUnixAddress(socketPath, "Invalid Wayland socket path")
   let sock = socket(AF_UNIX, SOCK_STREAM, 0)
   if cint(sock) < 0:
     failOs(osLastError())

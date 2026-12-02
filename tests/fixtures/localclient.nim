@@ -2,7 +2,7 @@
 
 import std/[endians, options, os, oserrors, tables]
 import lame/[server, shm, transport, wire]
-import lame/private/oscompat
+import lame/private/[oscompat, unixsocket]
 include ../../src/lame/private/errorpragmas
 
 when defined(nimony):
@@ -13,13 +13,12 @@ when defined(nimony):
   include ./nimonyfiles
 else:
   import std/[posix, tempfiles]
-  from std/nativesockets import makeUnixAddr
 
 proc connectClient*(path: string): Transport {.lameRaises.} =
+  var address = makeUnixAddress(path)
   let fd = socket(AF_UNIX, SOCK_STREAM, 0)
   if cint(fd) < 0:
     failOs(osLastError())
-  var address = makeUnixAddr(path)
   if connect(fd, cast[ptr SockAddr](addr address), SockLen(sizeof(address))) < 0:
     let error = osLastError()
     discard posix.close(cint(fd))

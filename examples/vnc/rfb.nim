@@ -5,7 +5,7 @@
 
 from std/os import isAbsolute, splitPath
 from std/posix/posix import S_ISDIR, chmod
-import lame/private/[oscompat, posixcompat, rfbpixels]
+import lame/private/[oscompat, posixcompat, rfbpixels, unixsocket]
 from lame/private/xdgshell import Rect
 import lame/shm
 import ./rfbevents
@@ -311,9 +311,9 @@ func eventFd*(output: VncOutput): cint =
   output.queue
 
 proc listenPrivate*(output: var VncOutput, path: string): bool =
-  const pathCapacity = default(Sockaddr_un).sun_path.len
+  var address = default(UnixAddress)
   if not output.isOpen() or output.listener >= 0 or output.frame == nil or
-      not path.isAbsolute or '\0' in path or path.len >= pathCapacity:
+      not path.isAbsolute or not initUnixAddress(address, path):
     return false
   var directory = path.splitPath().head
   var info = default(Stat)
@@ -331,10 +331,8 @@ proc listenPrivate*(output: var VncOutput, path: string): bool =
       output.removeSocket()
       output.path = ""
       discard posixcompat.close(fd)
-  var address = makeUnixAddr(path)
   if not configureSocket(fd) or
-      bindSocket(socket, cast[ptr SockAddr](addr address), SockLen(sizeof(Sockaddr_un))) <
-      0:
+      bindSocket(socket, cast[ptr SockAddr](addr address), SockLen(sizeof(address))) < 0:
     return false
   var nativePath = path
   if lstat(nativePath.cPath, info) != 0 or not S_ISSOCK(info.st_mode) or

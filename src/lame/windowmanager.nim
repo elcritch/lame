@@ -4,12 +4,12 @@ when defined(nimony):
   {.feature: "lenientnils".}
   import ./private/posixcompat as posix
 else:
-  import std/[nativesockets, posix]
+  import std/posix
   import ./private/errors
 
 import std/[algorithm, os, oserrors]
 import ./server
-import ./private/[displaysocket, oscompat, windowmanagerwire]
+import ./private/[displaysocket, oscompat, unixsocket, windowmanagerwire]
 include ./private/errorpragmas
 
 export WindowManagerState, PlacementStatus
@@ -78,7 +78,7 @@ proc prepare(peer: Peer, nonblocking: bool) {.lameRaises.} =
       failOs(osLastError())
 
 proc validatePath(path: string) {.lameRaises.} =
-  if not path.isAbsolute or '\0' in path or path.len >= default(Sockaddr_un).sun_path.len:
+  if not path.isAbsolute or not unixPathFits(path):
     failWire(
       "expected an absolute window manager socket path that fits in a Unix address"
     )
@@ -122,7 +122,7 @@ proc connectWindowManager*(path: string): WindowManagerClient {.lameRaises.} =
   if peer.fd < 0:
     failOs(osLastError())
   peer.prepare(nonblocking = false)
-  var address = makeUnixAddr(path)
+  var address = makeUnixAddress(path)
   if connect(
     SocketHandle(peer.fd), cast[ptr SockAddr](addr address), SockLen(sizeof(address))
   ) < 0:

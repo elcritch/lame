@@ -3,19 +3,23 @@ when defined(nimony):
   include ../fixtures/nimonyfiles
   import ../fixtures/nimonyposix as posix
 else:
-  import std/[nativesockets, posix, tempfiles, unittest]
+  import std/[posix, tempfiles, unittest]
+  from lame/private/errors import WireError
   {.pragma: untypedTemplate.}
 
 import std/[options, os]
 import lame/[server, transport, windowindex, windowmanager, wire]
-import lame/private/windowmanagerwire
+import lame/private/[unixsocket, windowmanagerwire]
 import ../fixtures/localclient
 include ../../src/lame/private/errorpragmas
 
-proc connectManager(path: string): cint =
+when defined(bsd) or defined(macosx):
+  from std/strutils import repeat
+
+proc connectManager(path: string): cint {.lameRaises.} =
+  var address = makeUnixAddress(path)
   let fd = posix.socket(AF_UNIX, SOCK_STREAM, 0)
   check cint(fd) >= 0
-  var address = makeUnixAddr(path)
   check connect(fd, cast[ptr SockAddr](addr address), SockLen(sizeof(address))) == 0
   cint(fd)
 
@@ -112,6 +116,7 @@ template withManager(body: untyped) {.untypedTemplate.} =
     let directory = createTempDir("lame-wm-", "")
     defer:
       removeDir(directory)
+    setFilePermissions(directory, {fpUserRead, fpUserWrite, fpUserExec})
     let display {.inject.} = newDisplayServer(
       directory / "display", 12, 8, experimentalXdgShell = true, enableInput = true
     )
@@ -131,6 +136,26 @@ template withManager(body: untyped) {.untypedTemplate.} =
       quit error.msg, 1
 
 suite "Private window manager":
+  when defined(bsd) or defined(macosx):
+    test "Unix socket paths reserve one byte for the BSD layout terminator":
+      let directory = createTempDir("lame-wm-", "")
+      defer:
+        removeDir(directory)
+      setFilePermissions(directory, {fpUserRead, fpUserWrite, fpUserExec})
+      let prefix = directory & "/"
+      let path = prefix & repeat('x', 103 - prefix.len)
+      let manager = openWindowManager(path)
+      defer:
+        manager.close()
+      let client = connectWindowManager(path)
+      client.close()
+      let tooLong = path & "x"
+      expect WireError:
+        discard openWindowManager(tooLong)
+      expect WireError:
+        discard connectWindowManager(tooLong)
+      check not fileExists(tooLong & ".lock")
+
   test "CBOR commands require the version, shape, and full frame":
     try:
       check encodeStateRequest() == "\x82\x01\x00"

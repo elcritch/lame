@@ -331,6 +331,8 @@ suite "Wayland display over a Unix socket":
       check "wl_shm" in peer.discover(display)
       expect WireError:
         discard newDisplayServer(longest & "x")
+      expect WireError:
+        discard connectClient(longest & "x")
       check not fileExists(longest & "x.lock")
 
   test "a commit snapshots the pixels of a buffer whose pool was destroyed":

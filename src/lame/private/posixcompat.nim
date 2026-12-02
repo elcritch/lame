@@ -17,15 +17,6 @@ type
   Sockaddr_storage* {.importc: "struct sockaddr_storage", header: "<sys/socket.h>".} = object
     ss_family*: TSa_Family
 
-  Sockaddr_un* {.importc: "struct sockaddr_un", header: "<sys/un.h>".} = object
-    when defined(bsd) or defined(macosx):
-      sun_len*: uint8
-    sun_family*: TSa_Family
-    when defined(bsd) or defined(macosx):
-      sun_path*: array[104, char]
-    else:
-      sun_path*: array[108, char]
-
   Stat* {.importc: "struct stat", header: "<sys/stat.h>".} = object
     st_dev*: Dev
     st_ino*: Ino
@@ -152,9 +143,3 @@ let
 proc signal*(
   sig: cint, handler: Sighandler
 ): Sighandler {.importc, header: "<signal.h>".}
-
-func makeUnixAddr*(path: string): Sockaddr_un =
-  result = default(Sockaddr_un)
-  result.sun_family = TSa_Family(AF_UNIX)
-  for i, character in path:
-    result.sun_path[i] = character

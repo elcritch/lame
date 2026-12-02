@@ -11,9 +11,9 @@ else:
 when not defined(nimony):
   import ./errors
 include ./errorpragmas
-import ./oscompat
+import ./[oscompat, unixsocket]
 when not defined(nimony):
-  from std/nativesockets import createNativeSocket, makeUnixAddr, setBlocking
+  from std/nativesockets import createNativeSocket, setBlocking
 
 proc flock(fd, operation: cint): cint {.importc, header: "<sys/file.h>".}
 let
@@ -23,7 +23,7 @@ let
 
 type
   EndpointState = object
-    address: Sockaddr_un
+    address: UnixAddress
     socketFd: cint = -1
     lockFd: cint = -1
     device: Dev
@@ -91,7 +91,7 @@ template setNonblocking(socket: SocketHandle) =
   else:
     socket.setBlocking(false)
 
-proc removeStaleSocket(path: string, address: var Sockaddr_un) {.lameRaises.} =
+proc removeStaleSocket(path: string, address: var UnixAddress) {.lameRaises.} =
   var info = default(Stat)
   var nativePath = path
   if lstat(nativePath.cPath, info) < 0:
@@ -112,10 +112,11 @@ proc removeStaleSocket(path: string, address: var Sockaddr_un) {.lameRaises.} =
     failOs(osLastError(), path)
 
 proc openDisplaySocket*(path: string): DisplaySocket {.lameRaises.} =
-  const pathCapacity = default(Sockaddr_un).sun_path.len
-  if not path.isAbsolute or '\0' in path or path.len >= pathCapacity:
-    failWire("expected an absolute path that fits in a Unix socket address")
-  let endpoint = DisplaySocket(address: makeUnixAddr(path), socketFd: -1, lockFd: -1)
+  const invalidPath = "expected an absolute path that fits in a Unix socket address"
+  if not path.isAbsolute:
+    failWire(invalidPath)
+  let endpoint =
+    DisplaySocket(address: makeUnixAddress(path, invalidPath), socketFd: -1, lockFd: -1)
   var opened = false
   defer:
     if not opened:
@@ -134,7 +135,7 @@ proc openDisplaySocket*(path: string): DisplaySocket {.lameRaises.} =
   endpoint.socketFd = cint(socket)
   setNonblocking(socket)
   if bindSocket(
-    socket, cast[ptr SockAddr](addr endpoint.address), SockLen(sizeof(Sockaddr_un))
+    socket, cast[ptr SockAddr](addr endpoint.address), SockLen(sizeof(endpoint.address))
   ) < 0:
     failOs(osLastError(), path)
   var info = default(Stat)
