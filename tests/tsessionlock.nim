@@ -28,6 +28,11 @@ const
   pixelBuffer = 13'u32
   pointerId = 14'u32
   keyboardId = 15'u32
+  otherOutput = 16'u32
+  otherCore = 17'u32
+  otherRole = 18'u32
+  otherViewport = 19'u32
+  otherBuffer = 20'u32
   black = 0xff00_0000'u32
   red = 0xffff_0000'u32
   green = 0xff00_8000'u32
@@ -70,7 +75,12 @@ proc bindPeer(
     ("wp_single_pixel_buffer_manager_v1", pixelManager),
     (role, managerId),
   ]:
-    peer.bindGlobal(globals.globalId(name), name, id)
+    let global =
+      if name == "wl_output":
+        host.outputIds()[0]
+      else:
+        globals.globalId(name)
+    peer.bindGlobal(global, name, id)
   peer.exchange(host)
   discard peer.event(outputId, 0)
   discard peer.event(outputId, 1)
@@ -83,8 +93,14 @@ proc lockSurface(peer: Transport, host: DisplayServer): uint32 {.lameRaises.} =
   peer.exchange(host)
   peer.configure(lockRole, 12, 8)
 
-proc assertColor(host: DisplayServer, color: uint32) {.lameRaises.} =
-  let frame = host.compose(includeCursor = false)
+proc assertColor(
+    host: DisplayServer, color: uint32, output: OutputId = 0
+) {.lameRaises.} =
+  let frame =
+    if output == 0:
+      host.compose()
+    else:
+      host.compose(output)
   check frame.pixels.len == frame.width * frame.height
   for i in 0 ..< frame.pixels.len:
     check frame.pixels[i] == color
@@ -99,12 +115,15 @@ proc solid(
     peer: Transport,
     globals: Table[string, uint32],
     core, width, height, r, g, b, a: uint32,
+    viewport = viewportId,
+    buffer = pixelBuffer,
 ) {.lameRaises.} =
-  peer.bindGlobal(globals.globalId("wp_viewporter"), "wp_viewporter", viewportManager)
-  peer.request(viewportManager, 1, [viewportId, core])
-  peer.request(viewportId, 2, [width, height])
-  peer.request(pixelManager, 1, [pixelBuffer, r, g, b, a])
-  peer.request(core, 1, [pixelBuffer, 0, 0])
+  if viewport == viewportId:
+    peer.bindGlobal(globals.globalId("wp_viewporter"), "wp_viewporter", viewportManager)
+  peer.request(viewportManager, 1, [viewport, core])
+  peer.request(viewport, 2, [width, height])
+  peer.request(pixelManager, 1, [buffer, r, g, b, a])
+  peer.request(core, 1, [buffer, 0, 0])
   peer.request(core, 6)
 
 proc initializeSeat(host: DisplayServer) {.lameRaises.} =
@@ -131,6 +150,18 @@ proc drain(peer: Transport) {.lameRaises.} =
     let h = peer.peekHeader().get()
     let n = if h.objectId == keyboardId and h.opcode == 0: 1 else: 0
     check peer.popMessage(n).isSome
+
+proc focusSurface(
+    peer: Transport, device: uint32, opcode: uint16
+): uint32 {.lameRaises.} =
+  while peer.peekHeader().isSome:
+    let h = peer.peekHeader().get()
+    let n = if h.objectId == keyboardId and h.opcode == 0: 1 else: 0
+    let packet = peer.popMessage(n).get()
+    if h.objectId == device and h.opcode == opcode:
+      var pos = HeaderSize + 4
+      return packet.bytes.readUint(pos)
+  0
 
 suite "ext-session-lock-v1":
   test "public clients cannot discover or bind the trusted manager":
@@ -293,6 +324,235 @@ suite "ext-session-lock-v1":
       replacement.request(lockId, 2)
       replacement.exchange(host)
       check not host.sessionLocked()
+
+  test "waits for the current token on every active output after geometry and scanout changes":
+    withDisplay(host, path):
+      let first = host.outputIds()[0]
+      let second = host.addOutput(6, 4, x = 12)
+      let locker = host.connectLocker()
+      defer:
+        locker.close()
+      locker.bindPeer(host, locker.discover(host), trusted = true)
+      locker.request(managerId, 1, [lockId])
+      locker.exchange(host)
+      let initial = host.sessionLockFrame()
+      check initial != 0
+      host.confirmSessionLock(initial) # Legacy helper submits only the primary.
+      host.confirmSessionLock(first, initial)
+      locker.exchange(host)
+      check locker.peekHeader().isNone
+      host.configureOutput(second, 8, 4, x = 12, y = 0)
+      locker.exchange(host)
+      locker.drain()
+      let resized = host.sessionLockFrame()
+      check resized != initial
+      host.confirmSessionLock(second, initial)
+      host.confirmSessionLock(second, resized)
+      locker.exchange(host)
+      check locker.peekHeader().isNone
+      host.invalidateSessionLockPresentation(second)
+      let recovered = host.sessionLockFrame()
+      check recovered != resized
+      host.confirmSessionLock(first, recovered)
+      host.confirmSessionLock(second, resized)
+      locker.exchange(host)
+      check locker.peekHeader().isNone
+      host.confirmSessionLock(second, recovered)
+      locker.exchange(host)
+      discard locker.event(lockId, 0)
+      check host.sessionLockFrame() == 0
+      check host.sessionLockConfirmed()
+      host.confirmSessionLock(first, recovered)
+      locker.exchange(host)
+      check locker.peekHeader().isNone
+
+  test "restarts pending presentation after hotplug and keeps a zero-output request pending":
+    withDisplay(host, path):
+      const emptyManager = 3'u32
+      const emptyLock = 4'u32
+      let first = host.outputIds()[0]
+      host.removeOutput(first)
+      let locker = host.connectLocker()
+      defer:
+        locker.close()
+      let globals = locker.discover(host)
+      check "wl_output" notin globals
+      locker.bindGlobal(globals.globalId(managerName), managerName, emptyManager)
+      locker.request(emptyManager, 1, [emptyLock])
+      locker.exchange(host)
+      check host.sessionLocked()
+      check host.sessionLockFrame() == 0
+      check locker.peekHeader().isNone
+      let active = host.addOutput(6, 4)
+      let activeToken = host.sessionLockFrame()
+      check activeToken != 0
+      let added = host.addOutput(9, 5, x = 6)
+      let addedToken = host.sessionLockFrame()
+      check addedToken != activeToken
+      host.confirmSessionLock(active, activeToken)
+      host.confirmSessionLock(added, addedToken)
+      locker.exchange(host)
+      discard locker.event(2, 0)
+      discard locker.event(2, 0)
+      check locker.peekHeader().isNone
+      host.removeOutput(added)
+      let removedToken = host.sessionLockFrame()
+      check removedToken != addedToken
+      host.confirmSessionLock(added, removedToken)
+      locker.exchange(host)
+      discard locker.event(2, 1)
+      check locker.peekHeader().isNone
+      host.confirmSessionLock(active, removedToken)
+      locker.exchange(host)
+      discard locker.event(emptyLock, 0)
+
+  test "maps independent lock roles and routes focus only to the current lock surface":
+    withDisplay(host, path):
+      host.initializeSeat()
+      let first = host.outputIds()[0]
+      let second = host.addOutput(12, 8, x = -6, y = 2, scale = 240, name = "DP-lock")
+      let locker = host.connectLocker()
+      defer:
+        locker.close()
+      let globals = locker.discover(host)
+      locker.bindPeer(host, globals, trusted = true)
+      let serial = locker.lockSurface(host)
+      locker.request(lockRole, 1, [serial])
+      locker.solid(globals, lockCore, 12, 8, high(uint32), 0, 0, high(uint32))
+      locker.bindInput(host)
+      locker.drain()
+      locker.bindGlobal(second, "wl_output", otherOutput)
+      locker.request(compositorId, 0, [otherCore])
+      locker.request(lockId, 1, [otherRole, otherCore, otherOutput])
+      locker.exchange(host)
+      discard locker.event(otherOutput, 0)
+      discard locker.event(otherOutput, 1)
+      let otherSerial = locker.configure(otherRole, 6, 4)
+      locker.request(otherRole, 1, [otherSerial])
+      locker.solid(
+        globals,
+        otherCore,
+        6,
+        4,
+        0,
+        high(uint32) div 2 + 1,
+        0,
+        high(uint32),
+        viewport = otherViewport,
+        buffer = otherBuffer,
+      )
+      locker.exchange(host)
+      locker.drain()
+      host.assertColor(black, first)
+      host.assertColor(black, second)
+      let token = host.sessionLockFrame()
+      host.confirmSessionLock(second, token)
+      locker.exchange(host)
+      check locker.peekHeader().isNone
+      host.assertColor(black, second)
+      host.confirmSessionLock(first, token)
+      locker.exchange(host)
+      discard locker.event(lockId, 0)
+      check locker.focusSurface(pointerId, 0) == lockCore
+      locker.drain()
+      host.assertColor(red, first)
+      host.assertColor(green, second)
+      host.sendInput(
+        InputEvent(kind: pointerMotion, x: WireFixed(-4 * 256), y: WireFixed(4 * 256))
+      )
+      locker.exchange(host)
+      check locker.focusSurface(pointerId, 0) == otherCore
+      locker.drain()
+      host.sendInput(InputEvent(kind: pointerButton, code: 272, state: 1))
+      host.sendInput(InputEvent(kind: pointerButton, code: 272, state: 0))
+      locker.exchange(host)
+      check locker.focusSurface(keyboardId, 1) == otherCore
+      locker.drain()
+
+      host.configureOutput(second, 16, 8, x = -5, y = 2, scale = 240)
+      locker.exchange(host)
+      discard locker.event(otherOutput, 0)
+      discard locker.event(otherOutput, 1)
+      let resized = locker.configure(otherRole, 8, 4)
+      check resized != otherSerial
+      host.assertColor(red, first)
+      host.assertColor(black, second)
+      check not host.pointerState().visible
+      check locker.focusSurface(keyboardId, 1) == lockCore
+      locker.drain()
+      locker.request(otherRole, 1, [resized])
+      locker.request(otherViewport, 2, [8'u32, 4'u32])
+      locker.request(otherCore, 6)
+      locker.exchange(host)
+      check locker.focusSurface(pointerId, 0) == otherCore
+      locker.drain()
+      host.assertColor(red, first)
+        # The lock surfaces now overlap in desktop coordinates.
+      host.assertColor(green, second)
+      host.removeOutput(second)
+      locker.exchange(host)
+      locker.drain()
+      check not host.pointerState().visible
+      host.assertColor(red, first)
+      check host.sessionLockConfirmed()
+
+      let replacement =
+        host.addOutput(16, 8, x = -5, y = 2, scale = 240, name = "DP-lock")
+      check replacement != second
+      host.assertColor(black, replacement)
+      locker.exchange(host)
+      discard locker.event(2, 0)
+      const newOutput = 21'u32
+      const newCore = 22'u32
+      const newRole = 23'u32
+      locker.bindGlobal(replacement, "wl_output", newOutput)
+      locker.request(compositorId, 0, [newCore])
+      locker.request(lockId, 1, [newRole, newCore, newOutput])
+      locker.exchange(host)
+      discard locker.event(newOutput, 0)
+      discard locker.event(newOutput, 1)
+      let newSerial = locker.configure(newRole, 8, 4)
+      locker.request(newRole, 1, [newSerial])
+      locker.solid(
+        globals,
+        newCore,
+        8,
+        4,
+        0,
+        high(uint32) div 2 + 1,
+        0,
+        high(uint32),
+        viewport = 24,
+        buffer = 25,
+      )
+      locker.exchange(host)
+      host.assertColor(green, replacement)
+      locker.close()
+      host.step(0)
+      check host.sessionLocked()
+      host.assertColor(black, first)
+      host.assertColor(black, replacement)
+
+  test "rejects duplicate lock surfaces created via separate bindings to one output":
+    withDisplay(host, path):
+      const duplicateBinding = 11'u32
+      const duplicateCore = 12'u32
+      const duplicateRole = 13'u32
+      let output = host.outputIds()[0]
+      let locker = host.connectLocker()
+      defer:
+        locker.close()
+      locker.bindPeer(host, locker.discover(host), trusted = true)
+      discard locker.lockSurface(host)
+      locker.bindGlobal(output, "wl_output", duplicateBinding)
+      locker.exchange(host)
+      discard locker.event(duplicateBinding, 0)
+      discard locker.event(duplicateBinding, 1)
+      locker.request(compositorId, 0, [duplicateCore])
+      locker.request(lockId, 1, [duplicateRole, duplicateCore, duplicateBinding])
+      locker.exchange(host)
+      locker.expectError(lockId, 3)
+      check host.sessionLocked()
 
   test "rejects premature unlock and remains locked on the resulting disconnect":
     withDisplay(host, path):

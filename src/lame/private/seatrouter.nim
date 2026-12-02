@@ -168,7 +168,8 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
     seat.windowGrab = WindowGrab()
     seat.buttons.setLen(0)
     seat.buttonSerial = 0
-  let previousActive = previous.visible() and scene.modalTarget(previous) == nil
+  let previousActive =
+    scene.visibleOnOutput(previous) and scene.modalTarget(previous) == nil
   if previous != nil and not previousActive and not seat.discardDragButtons:
     seat.buttons.setLen(0)
     seat.buttonSerial = 0
@@ -226,7 +227,8 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
       nil
   var target: Layer = nil
   if active and scene.sessionLocked:
-    target = exclusive
+    target =
+      if scene.visibleOnOutput(seat.lockSelected): seat.lockSelected else: exclusive
   elif active:
     target = seat.selected
     if exclusive != nil:
@@ -346,7 +348,8 @@ proc pointerButton(
     refreshPointer(scene, seat, clients)
     refreshKeyboard(scene, seat, clients)
     return
-  if not changingWindow and not seat.discardDragButtons and not target.visible():
+  if not changingWindow and not seat.discardDragButtons and
+      not scene.visibleOnOutput(target):
     if event.state == 1 and seat.pointerInside:
       let hit = scene.hitTest(seat.pointerX, seat.pointerY)
       if scene.modalTarget(hit) != nil:
@@ -369,7 +372,9 @@ proc pointerButton(
       if scene.manageWindows:
         scene.raiseWindow(target)
       let candidate = target.keyboardLayer()
-      if not scene.sessionLocked and candidate.canFocusKeyboard():
+      if scene.sessionLocked:
+        seat.lockSelected = candidate
+      elif candidate.canFocusKeyboard():
         seat.selected = candidate
       elif seat.selected != nil and seat.selected.rootLayer().band != windowBand:
         seat.selected = nil
@@ -503,6 +508,7 @@ proc routeInput*(
   of keyboardLeave:
     seat.keyboardInside = false
     seat.switchingWindow = false
+    seat.lockSelected = nil
     seat.keys.setLen(0)
     seat.modifiers = InputEvent(kind: keyboardModifiers)
     dismissPopups(clients, seat)

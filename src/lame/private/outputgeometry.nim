@@ -27,7 +27,7 @@ type
     geometry*: OutputGeometry
     workArea*: Rect
     active*, presentationInFlight*, captureAvailable*: bool
-    captureEpoch*: uint64
+    captureEpoch*, lockFrame*: uint64
 
 func bounds*(output: DisplayOutput): Rect =
   Rect(

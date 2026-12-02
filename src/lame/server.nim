@@ -252,25 +252,50 @@ func sessionLockConfirmed*(server: DisplayServer): bool =
 
 func sessionLockFrame*(server: DisplayServer): uint64 =
   ## Returns the token for a locked scene awaiting presentation, or zero.
-  ## Record this token with the submitted frame, then pass it to
-  ## confirmSessionLock only when that frame is known to have reached scanout.
+  ## Record this token with each output's submitted frame. Call
+  ## `confirmSessionLock` only after that frame actually reaches scanout.
   let scene = server.scene
-  if scene.sessionLocked and scene.lockClient != 0 and not scene.lockConfirmed:
-    scene.lockFrame
-  else:
-    0'u64
+  if scene.sessionLocked and scene.lockClient != 0 and not scene.lockConfirmed and
+      scene.outputs.len > 0: scene.lockFrame else: 0'u64
 
-proc confirmSessionLock*(server: DisplayServer, frame: uint64) {.lameRaises.} =
-  ## Acknowledges a completed, currently valid locked frame on the only output.
+proc confirmSessionLock*(
+    server: DisplayServer, id: OutputId, frame: uint64
+) {.lameRaises.} =
+  ## Acknowledges a current locked frame on one output. The locker gets its
+  ## event after every active output has presented a frame with this token.
   if server.endpoint.fd < 0 or server.stepping:
     failWire("confirm a session lock outside step on an open display")
-  if frame != 0 and frame == server.sessionLockFrame():
-    for i in 0 ..< server.clients.len:
-      let client = server.clients[i]
-      if client.connected(server.scene.lockClient):
-        if client.confirmSessionLock() and server.seat != nil:
-          refreshInput(server.scene, server.seat, server.clients)
-        break
+  let scene = server.scene
+  if frame == 0 or frame != server.sessionLockFrame():
+    return
+  let output = scene.findOutput(id)
+  if output == nil:
+    return
+  output.lockFrame = frame
+  for i in 0 ..< scene.outputs.len:
+    if scene.outputs[i].lockFrame != frame:
+      return
+  for i in 0 ..< server.clients.len:
+    let client = server.clients[i]
+    if client.connected(scene.lockClient):
+      if client.confirmSessionLock() and server.seat != nil:
+        refreshInput(scene, server.seat, server.clients)
+      break
+
+proc confirmSessionLock*(server: DisplayServer, frame: uint64) {.lameRaises.} =
+  ## Acknowledges a completed lock frame on the primary output.
+  let primary = server.scene.primaryOutput()
+  server.confirmSessionLock(if primary == nil: 0'u32 else: primary.id, frame)
+
+proc invalidateSessionLockPresentation*(
+    server: DisplayServer, id: OutputId
+) {.lameRaises.} =
+  ## Use when a scanout epoch changes without a new output mode or identity.
+  ## Any pending token and acknowledgments for it become stale.
+  if server.endpoint.fd < 0 or server.stepping:
+    failWire("invalidate session lock presentation outside step on an open display")
+  if server.scene.findOutput(id) != nil:
+    server.scene.invalidateLockPresentation()
 
 proc acceptClients(server: DisplayServer) {.lameRaises.} =
   for i in 0 ..< 16:
@@ -657,6 +682,7 @@ proc addOutput*(
   added.workArea = added.bounds()
   scene.outputs.add(added)
   scene.lastOutputId = id
+  scene.invalidateLockPresentation()
   if scene.outputs.len == 1:
     scene.setMode(geometry)
   scene.markChanged()
@@ -687,6 +713,7 @@ proc removeOutput*(server: DisplayServer, id: OutputId) {.lameRaises.} =
       break
   removed.active = false
   server.invalidateCapture(removed)
+  scene.invalidateLockPresentation()
   for i in 0 ..< server.clients.len:
     server.clients[i].outputRemoved(removed)
   let primary = scene.primaryOutput()
@@ -715,6 +742,7 @@ proc setOutputGeometry(
   let layoutChanged =
     moved or geometry.logicalWidth != previous.geometry.logicalWidth or
     geometry.logicalHeight != previous.geometry.logicalHeight
+  scene.invalidateLockPresentation()
   if changed == scene.primaryOutput():
     scene.setMode(geometry)
     if moved:
@@ -876,6 +904,7 @@ proc compose*(
     server: DisplayServer, id: OutputId, includeCursor = false
 ): ShmFrame {.lameRaises.} =
   ## Returns an independent snapshot of one output in framebuffer pixels.
+  ## Uncovered pixels are opaque black while the session is locked.
   server.compose(server.requireOutput(id), includeCursor)
 
 proc compose*(server: DisplayServer, includeCursor = false): ShmFrame {.lameRaises.} =
