@@ -1,8 +1,11 @@
 """Check the consent panel helper's headless argv and RGBA8 protocol."""
 
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 WIDTH, HEIGHT = 296, 119
@@ -75,4 +78,24 @@ def main(helper):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    # Exercise the installed bundle from an unrelated working directory without
+    # the producer checkout or a loader search path pointing at the build tree.
+    source = Path(sys.argv[1]).resolve()
+    suffix = "dylib" if sys.platform == "darwin" else "so"
+    with tempfile.TemporaryDirectory() as directory:
+        bundle = Path(directory) / "panel bundle"
+        bundle.mkdir()
+        libraries = (f"libfigdraw_native.{suffix}", f"liblame_figdraw_panel.{suffix}")
+        for name in (source.name, *libraries):
+            shutil.copy2(source.with_name(name), bundle / name)
+        os.environ.pop("LD_LIBRARY_PATH", None)
+        os.environ.pop("DYLD_LIBRARY_PATH", None)
+        os.chdir(directory)
+        helper = bundle / source.name
+        main(str(helper))
+        for name in libraries:
+            (bundle / name).write_bytes(b"invalid shared library")
+            result = subprocess.run([helper, str(WIDTH), str(HEIGHT), "Title", "Instructions",
+                                     "Requester", "Region", "Window"], capture_output=True, timeout=15)
+            assert result.returncode != 0 and not result.stdout and result.stderr, name
+            shutil.copy2(source.with_name(name), bundle / name)

@@ -618,6 +618,21 @@ the `lame-screenshot-panel` FigDraw helper.
 Enable it with `--screenshot-portal-native`. The host needs
 `DBUS_SESSION_BUS_ADDRESS` and a user-owned, mode-0700 `XDG_RUNTIME_DIR`.
 
+For interactive capture, enable the shared library in the FigDraw checkout.
+Use Nim 2.4.2 with its compiler sources,
+`nifler`, and `nifmake`. The tested FigDraw revision is `ca49e8a` with
+Binny `ac5b74d`. [FigDraw PR #122](https://github.com/elcritch/figdraw/pull/122) ·
+[Binny's Nimony bindings](https://github.com/elcritch/binny/pull/28)
+
+```sh
+(cd ../figdraw && atlas install --features:siwin,sharedlib)
+```
+
+From the LAME checkout, build the host and panel with Nimony. The panel build
+also uses the same Nim 2 compiler as the native library. It reuses FigDraw's
+staged library and bindings from `bin/` or runs `nim build_dynlib` to create
+them. Set `NIM` and `NIMONY` to the compiler paths if needed.
+
 ```sh
 kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor'
 portal_packages='gio-2.0 libpng'
@@ -630,15 +645,17 @@ build/lame-standalone --drm /dev/dri/card0 --input /dev/input/eventN \
   --screenshot-portal-native
 ```
 
-Build the panel with Nim 2 and a FigDraw Atlas checkout. In a fresh FigDraw
-checkout, run `atlas --project:. --feature:figdraw.harfbuzz install` first.
-The helper uses FigDraw's text layout and glyph rasterizer with HarfBuzz and
-FriBidi. Install a sans-serif font discoverable by Fontconfig. Install the
-helper beside the compositor executable or pass its absolute path with
-`--screenshot-panel-helper`. It receives the panel dimensions and labels and
-writes panel pixels to a pipe. LAME owns input, frame presentation, the capture
-decision, and the screenshot pixels. Whole-screen noninteractive capture uses
-the compositor alone.
+Install `lame-screenshot-panel`, `liblame_figdraw_panel.so`, and
+`libfigdraw_native.so` together (the libraries use `.dylib` on macOS).
+The helper imports Binny's generated Nimony bindings. Its Nim 2 adapter calls
+`figdraw/dynlib` for font discovery, text layout, and glyph rasterization.
+For HarfBuzz shaping and bidirectional text on Linux or FreeBSD, install
+HarfBuzz, FriBidi, and a sans-serif font discoverable by Fontconfig. Place the bundle beside
+the compositor executable or pass the helper's absolute path with
+`--screenshot-panel-helper`. The helper receives dimensions and labels and
+writes one RGBA frame to a pipe. LAME owns input, presentation, the capture
+decision, and screenshot pixels. Whole-screen noninteractive capture uses the
+compositor alone.
 
 Make `examples/portal/lame.portal` available in the frontend's backend directory
 and add `org.freedesktop.impl.portal.Screenshot=lame` under `[preferred]` in the
