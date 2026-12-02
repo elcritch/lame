@@ -116,6 +116,32 @@ also exchanged exact binary MIME payloads in both drag-and-drop directions.
 Waybar, swaybg, and Fuzzel mapped layer surfaces on FreeBSD, and Fuzzel
 received exclusive keyboard focus to select an item in a nested Sway session.
 
+### Repeat the native application checks
+
+Run the smoke harness as an unprivileged user on FreeBSD or Linux. It starts a
+headless Sway session with a software renderer and a temporary Wayland socket
+for each check. Install Python 3.8 or later, Sway with `swaymsg`, and `xkbcli`.
+The popup checks also need `pkg-config`, a C compiler, a C++17 compiler, the
+GTK 3 and Qt 6 Widgets development files, and Qt 6's Wayland platform plugin.
+The launcher check needs Fuzzel.
+
+```sh
+mkdir -p build
+nimony c -d:release --path:src --nimcache:build/nimony-app-cache \
+  -o:build/lame-nested examples/nested.nim
+python3 -B tests/real-apps/smoke.py --nested build/lame-nested \
+  --logs build/real-app-smoke
+```
+
+Both toolkits take turns opening a grabbed menu. The harness selects an item
+with the keyboard, dismisses the menu with Escape and an outside click, checks
+focus restoration, and maximizes and restores the toplevel. Fuzzel must map a
+layer surface, receive keyboard focus, and return the second item after Down
+and Enter. Use `--check gtk-popup`, `--check qt-popup`, or `--check fuzzel` to
+run individual cases. Choose a new `--logs` directory for each run. Its
+`checkpoints.json` records check results, application versions, and the SHA-256
+of the tested compositor. Each case keeps Sway, LAME, and client logs.
+
 ## Run on a DRM/KMS output
 
 The standalone example runs a single-output compositor from an active seat on Linux or FreeBSD. Build it with Nimony and the development files for libseat, libdrm, libinput, xkbcommon, GBM, EGL, GLESv2, and libXcursor.
