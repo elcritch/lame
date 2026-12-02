@@ -417,4 +417,7 @@ publish each detected output with `addOutput`. The returned ID identifies that
 output until `removeOutput` withdraws it. `configureOutput` changes its pixel
 mode, scale and position in the logical layout. Surface entry and preferred
 scale follow the outputs a surface intersects. The no-argument rendering and
-presentation APIs use the primary output.
+presentation APIs use the primary output. Pass an output ID to `compose`,
+`composeCursor`, or `drawTextures` for its framebuffer. An output ID also
+identifies each submission and completion through `submitPresentation` and
+`finishPresentation`.
