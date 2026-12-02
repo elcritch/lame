@@ -1672,6 +1672,131 @@ const interfaces* = [
         ArgumentInfo(name: "y", kind: akInt),
       ]),
     ]),
+  InterfaceInfo(name: "zwp_input_method_v2", version: 1,
+    requests: @[
+      MessageInfo(name: "commit_string", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "text", kind: akString),
+      ]),
+      MessageInfo(name: "set_preedit_string", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "text", kind: akString),
+        ArgumentInfo(name: "cursor_begin", kind: akInt),
+        ArgumentInfo(name: "cursor_end", kind: akInt),
+      ]),
+      MessageInfo(name: "delete_surrounding_text", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "before_length", kind: akUint),
+        ArgumentInfo(name: "after_length", kind: akUint),
+      ]),
+      MessageInfo(name: "commit", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+      ]),
+      MessageInfo(name: "get_input_popup_surface", opcode: 4, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_input_popup_surface_v2"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+      MessageInfo(name: "grab_keyboard", opcode: 5, since: 1, args: @[
+        ArgumentInfo(name: "keyboard", kind: akNewId, interfaceName: "zwp_input_method_keyboard_grab_v2"),
+      ]),
+      MessageInfo(name: "destroy", opcode: 6, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "activate", opcode: 0, since: 1),
+      MessageInfo(name: "deactivate", opcode: 1, since: 1),
+      MessageInfo(name: "surrounding_text", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "text", kind: akString),
+        ArgumentInfo(name: "cursor", kind: akUint),
+        ArgumentInfo(name: "anchor", kind: akUint),
+      ]),
+      MessageInfo(name: "text_change_cause", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "cause", kind: akUint, enumName: "zwp_text_input_v3.change_cause"),
+      ]),
+      MessageInfo(name: "content_type", opcode: 4, since: 1, args: @[
+        ArgumentInfo(name: "hint", kind: akUint, enumName: "zwp_text_input_v3.content_hint"),
+        ArgumentInfo(name: "purpose", kind: akUint, enumName: "zwp_text_input_v3.content_purpose"),
+      ]),
+      MessageInfo(name: "done", opcode: 5, since: 1),
+      MessageInfo(name: "unavailable", opcode: 6, since: 1),
+    ]),
+  InterfaceInfo(name: "zwp_input_popup_surface_v2", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "text_input_rectangle", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+      ]),
+    ]),
+  InterfaceInfo(name: "zwp_input_method_keyboard_grab_v2", version: 1,
+    requests: @[
+      MessageInfo(name: "release", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "keymap", opcode: 0, since: 1, fdCount: 1, args: @[
+        ArgumentInfo(name: "format", kind: akUint, enumName: "wl_keyboard.keymap_format"),
+        ArgumentInfo(name: "fd", kind: akFd),
+        ArgumentInfo(name: "size", kind: akUint),
+      ]),
+      MessageInfo(name: "key", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "time", kind: akUint),
+        ArgumentInfo(name: "key", kind: akUint),
+        ArgumentInfo(name: "state", kind: akUint, enumName: "wl_keyboard.key_state"),
+      ]),
+      MessageInfo(name: "modifiers", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "mods_depressed", kind: akUint),
+        ArgumentInfo(name: "mods_latched", kind: akUint),
+        ArgumentInfo(name: "mods_locked", kind: akUint),
+        ArgumentInfo(name: "group", kind: akUint),
+      ]),
+      MessageInfo(name: "repeat_info", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "rate", kind: akInt),
+        ArgumentInfo(name: "delay", kind: akInt),
+      ]),
+    ]),
+  InterfaceInfo(name: "zwp_input_method_manager_v2", version: 1,
+    requests: @[
+      MessageInfo(name: "get_input_method", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "wl_seat"),
+        ArgumentInfo(name: "input_method", kind: akNewId, interfaceName: "zwp_input_method_v2"),
+      ]),
+      MessageInfo(name: "destroy", opcode: 1, since: 1, isDestructor: true),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zwp_virtual_keyboard_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "keymap", opcode: 0, since: 1, fdCount: 1, args: @[
+        ArgumentInfo(name: "format", kind: akUint),
+        ArgumentInfo(name: "fd", kind: akFd),
+        ArgumentInfo(name: "size", kind: akUint),
+      ]),
+      MessageInfo(name: "key", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "time", kind: akUint),
+        ArgumentInfo(name: "key", kind: akUint),
+        ArgumentInfo(name: "state", kind: akUint),
+      ]),
+      MessageInfo(name: "modifiers", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "mods_depressed", kind: akUint),
+        ArgumentInfo(name: "mods_latched", kind: akUint),
+        ArgumentInfo(name: "mods_locked", kind: akUint),
+        ArgumentInfo(name: "group", kind: akUint),
+      ]),
+      MessageInfo(name: "destroy", opcode: 3, since: 1, isDestructor: true),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "zwp_virtual_keyboard_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "create_virtual_keyboard", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "wl_seat"),
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "zwp_virtual_keyboard_v1"),
+      ]),
+    ],
+    events: @[
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1767,6 +1892,12 @@ func interfaceIndex(name: string): int =
   of "ext_image_copy_capture_session_v1": 88
   of "ext_image_copy_capture_frame_v1": 89
   of "ext_image_copy_capture_cursor_session_v1": 90
+  of "zwp_input_method_v2": 91
+  of "zwp_input_popup_surface_v2": 92
+  of "zwp_input_method_keyboard_grab_v2": 93
+  of "zwp_input_method_manager_v2": 94
+  of "zwp_virtual_keyboard_v1": 95
+  of "zwp_virtual_keyboard_manager_v1": 96
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -5542,3 +5673,283 @@ proc encodeExtImageCopyCaptureCursorSessionV1Hotspot*(
   result.addUint(cast[uint32](x))
   result.addUint(cast[uint32](y))
   result.finishMessage()
+
+type ZwpInputMethodV2CommitStringRequest* = object
+  text*: string
+
+proc decodeZwpInputMethodV2CommitString*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpInputMethodV2CommitStringRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpInputMethodV2CommitStringRequest()
+  result.text = readString(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpInputMethodV2SetPreeditStringRequest* = object
+  text*: string
+  cursorBegin*: int32
+  cursorEnd*: int32
+
+proc decodeZwpInputMethodV2SetPreeditString*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpInputMethodV2SetPreeditStringRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpInputMethodV2SetPreeditStringRequest()
+  result.text = readString(bytes, pos)
+  result.cursorBegin = cast[int32](readUint(bytes, pos))
+  result.cursorEnd = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type ZwpInputMethodV2DeleteSurroundingTextRequest* = object
+  beforeLength*: uint32
+  afterLength*: uint32
+
+proc decodeZwpInputMethodV2DeleteSurroundingText*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpInputMethodV2DeleteSurroundingTextRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = ZwpInputMethodV2DeleteSurroundingTextRequest()
+  result.beforeLength = readUint(bytes, pos)
+  result.afterLength = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpInputMethodV2CommitRequest* = object
+  serial*: uint32
+
+proc decodeZwpInputMethodV2Commit*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpInputMethodV2CommitRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 3, 0)
+  result = ZwpInputMethodV2CommitRequest()
+  result.serial = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpInputMethodV2GetInputPopupSurfaceRequest* = object
+  id*: uint32
+  surface*: uint32
+
+proc decodeZwpInputMethodV2GetInputPopupSurface*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpInputMethodV2GetInputPopupSurfaceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 4, 0)
+  result = ZwpInputMethodV2GetInputPopupSurfaceRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpInputMethodV2GrabKeyboardRequest* = object
+  keyboard*: uint32
+
+proc decodeZwpInputMethodV2GrabKeyboard*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpInputMethodV2GrabKeyboardRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 5, 0)
+  result = ZwpInputMethodV2GrabKeyboardRequest()
+  result.keyboard = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpInputMethodV2DestroyRequest* = object
+
+proc decodeZwpInputMethodV2Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpInputMethodV2DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 6, 0)
+  result = ZwpInputMethodV2DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpInputMethodV2Activate*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeZwpInputMethodV2Deactivate*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+proc encodeZwpInputMethodV2SurroundingText*(
+  objectId: uint32,
+  text: string,
+  cursor: uint32,
+  anchor: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addString(text)
+  result.addUint(cursor)
+  result.addUint(anchor)
+  result.finishMessage()
+
+proc encodeZwpInputMethodV2TextChangeCause*(
+  objectId: uint32,
+  cause: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.addUint(cause)
+  result.finishMessage()
+
+proc encodeZwpInputMethodV2ContentType*(
+  objectId: uint32,
+  hint: uint32,
+  purpose: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 4)
+  result.addUint(hint)
+  result.addUint(purpose)
+  result.finishMessage()
+
+proc encodeZwpInputMethodV2Done*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 5)
+  result.finishMessage()
+
+proc encodeZwpInputMethodV2Unavailable*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 6)
+  result.finishMessage()
+
+type ZwpInputPopupSurfaceV2DestroyRequest* = object
+
+proc decodeZwpInputPopupSurfaceV2Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpInputPopupSurfaceV2DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpInputPopupSurfaceV2DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpInputPopupSurfaceV2TextInputRectangle*(
+  objectId: uint32,
+  x: int32,
+  y: int32,
+  width: int32,
+  height: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(cast[uint32](x))
+  result.addUint(cast[uint32](y))
+  result.addUint(cast[uint32](width))
+  result.addUint(cast[uint32](height))
+  result.finishMessage()
+
+type ZwpInputMethodKeyboardGrabV2ReleaseRequest* = object
+
+proc decodeZwpInputMethodKeyboardGrabV2Release*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpInputMethodKeyboardGrabV2ReleaseRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpInputMethodKeyboardGrabV2ReleaseRequest()
+  finishRequest(bytes, pos)
+
+proc encodeZwpInputMethodKeyboardGrabV2Keymap*(
+  objectId: uint32,
+  format: uint32,
+  fd: cint,
+  size: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(format)
+  result.addFd(fd)
+  result.addUint(size)
+  result.finishMessage()
+
+proc encodeZwpInputMethodKeyboardGrabV2Key*(
+  objectId: uint32,
+  serial: uint32,
+  time: uint32,
+  key: uint32,
+  state: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(serial)
+  result.addUint(time)
+  result.addUint(key)
+  result.addUint(state)
+  result.finishMessage()
+
+proc encodeZwpInputMethodKeyboardGrabV2Modifiers*(
+  objectId: uint32,
+  serial: uint32,
+  modsDepressed: uint32,
+  modsLatched: uint32,
+  modsLocked: uint32,
+  group: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addUint(serial)
+  result.addUint(modsDepressed)
+  result.addUint(modsLatched)
+  result.addUint(modsLocked)
+  result.addUint(group)
+  result.finishMessage()
+
+proc encodeZwpInputMethodKeyboardGrabV2RepeatInfo*(
+  objectId: uint32,
+  rate: int32,
+  delay: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.addUint(cast[uint32](rate))
+  result.addUint(cast[uint32](delay))
+  result.finishMessage()
+
+type ZwpInputMethodManagerV2GetInputMethodRequest* = object
+  seat*: uint32
+  inputMethod*: uint32
+
+proc decodeZwpInputMethodManagerV2GetInputMethod*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpInputMethodManagerV2GetInputMethodRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpInputMethodManagerV2GetInputMethodRequest()
+  result.seat = readObjectId(bytes, pos)
+  result.inputMethod = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpInputMethodManagerV2DestroyRequest* = object
+
+proc decodeZwpInputMethodManagerV2Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpInputMethodManagerV2DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpInputMethodManagerV2DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpVirtualKeyboardV1KeymapRequest* = object
+  format*: uint32
+  fd*: cint
+  size*: uint32
+
+proc decodeZwpVirtualKeyboardV1Keymap*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpVirtualKeyboardV1KeymapRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 1)
+  result = ZwpVirtualKeyboardV1KeymapRequest()
+  result.format = readUint(bytes, pos)
+  result.fd = fds[0]
+  result.size = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpVirtualKeyboardV1KeyRequest* = object
+  time*: uint32
+  key*: uint32
+  state*: uint32
+
+proc decodeZwpVirtualKeyboardV1Key*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpVirtualKeyboardV1KeyRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ZwpVirtualKeyboardV1KeyRequest()
+  result.time = readUint(bytes, pos)
+  result.key = readUint(bytes, pos)
+  result.state = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpVirtualKeyboardV1ModifiersRequest* = object
+  modsDepressed*: uint32
+  modsLatched*: uint32
+  modsLocked*: uint32
+  group*: uint32
+
+proc decodeZwpVirtualKeyboardV1Modifiers*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpVirtualKeyboardV1ModifiersRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = ZwpVirtualKeyboardV1ModifiersRequest()
+  result.modsDepressed = readUint(bytes, pos)
+  result.modsLatched = readUint(bytes, pos)
+  result.modsLocked = readUint(bytes, pos)
+  result.group = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ZwpVirtualKeyboardV1DestroyRequest* = object
+
+proc decodeZwpVirtualKeyboardV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpVirtualKeyboardV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 3, 0)
+  result = ZwpVirtualKeyboardV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ZwpVirtualKeyboardManagerV1CreateVirtualKeyboardRequest* = object
+  seat*: uint32
+  id*: uint32
+
+proc decodeZwpVirtualKeyboardManagerV1CreateVirtualKeyboard*(bytes: openArray[byte], fds: openArray[cint] = []): ZwpVirtualKeyboardManagerV1CreateVirtualKeyboardRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ZwpVirtualKeyboardManagerV1CreateVirtualKeyboardRequest()
+  result.seat = readObjectId(bytes, pos)
+  result.id = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
