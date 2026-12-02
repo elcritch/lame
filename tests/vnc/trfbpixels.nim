@@ -192,6 +192,46 @@ suite "RFB ZRLE rectangle stream":
     require encodeZrle(encoder, frame, rect, fmt, packet)
     check decode(decoder, packet, 0, 4) == "\x01\0\xaa\x11"
 
+  test "decode all packed palette index widths with byte padding on each row":
+    const width = 13
+    const height = 4
+    let rect = Rect(width: width, height: height)
+    var frame =
+      ShmFrame(width: width, height: height, pixels: newSeq[uint32](width * height))
+    var encoder = default(ZrleEncoder)
+    defer:
+      encoder.close()
+    var decoder = default(Inflater)
+    require inflateInit(addr decoder) == 0
+    defer:
+      discard inflateEnd(addr decoder)
+    for (colors, bits) in [(2, 1), (3, 2), (4, 2), (5, 4), (16, 4)]:
+      for i in 0 ..< frame.pixels.len:
+        let color = uint32(i mod colors)
+        frame.pixels[i] =
+          0xff000000'u32 or (color * 3 shl 16) or (color * 7 shl 8) or color * 11
+
+      var packet = ""
+      require encodeZrle(encoder, frame, rect, defaultRfbPixelFormat(), packet)
+      let rowBytes = (width * bits + 7) div 8
+      let start = 1 + colors * 3
+      let tile = decode(decoder, packet, 0, start + rowBytes * height)
+      check ord(tile[0]) == colors
+      let indexMask = (1 shl bits) - 1
+      for y in 0 ..< height:
+        let rowStart = start + y * rowBytes
+        for x in 0 ..< width:
+          let packed = ord(tile[rowStart + x * bits div 8])
+          let index = (packed shr (8 - bits - (x * bits mod 8))) and indexMask
+          require index < colors
+          let entry = 1 + index * 3
+          let pixel =
+            uint32(ord(tile[entry])) or (uint32(ord(tile[entry + 1])) shl 8) or
+            (uint32(ord(tile[entry + 2])) shl 16)
+          check pixel == (frame.pixels[y * width + x] and 0xffffff'u32)
+        let paddingMask = (1 shl (8 - (width * bits mod 8))) - 1
+        check (ord(tile[rowStart + rowBytes - 1]) and paddingMask) == 0
+
   test "decode mixed tiles at a nonzero offset across independent client streams":
     const width = 203
     const height = 140
