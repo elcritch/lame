@@ -34,7 +34,7 @@ type
 
   ZrleEncoder* = object
     ## One encoder per connection. zlib retains a pointer to its stream, so
-    ## the stream must stay at a fixed address if the encoder moves.
+    ## keep the stream at a fixed address and use a separate encoder per peer.
     state: ref DeflateState
     failed: bool
 
@@ -69,6 +69,7 @@ proc `=copy`(dest: var DeflateState, source: DeflateState) {.error.}
 proc `=dup`(source: DeflateState): DeflateState {.error.}
 
 proc close*(encoder: var ZrleEncoder) =
+  ## Release the stream when its connection is closed.
   encoder.state = nil
   encoder.failed = false
 
@@ -188,6 +189,7 @@ proc finishStorage(dst: var string) {.inline.} =
 proc encodeRaw*(
     frame: ShmFrame, rect: Rect, fmt: RfbPixelFormat, dst: var string
 ): bool =
+  ## Append the pixels for a Raw rectangle in scanline order.
   if not validPixelFormat(fmt) or not validRectangle(frame, rect):
     return false
   let layout = pixelLayout(fmt, compact = false)
@@ -217,6 +219,68 @@ func solidTile(frame: ShmFrame, x, y, width, height: int, rgb: uint32): bool =
       if (frame.pixels[start + column] and RgbMask) != rgb:
         return false
   true
+
+proc writePackedPalette(
+    frame: ShmFrame,
+    x, y, width, height: int,
+    layout: PixelLayout,
+    output: ptr UncheckedArray[uint8],
+): int =
+  ## Return zero when Raw takes fewer bytes or the palette exceeds 16 colors.
+  var palette = default(array[16, uint32])
+  var slots = default(array[32, uint8])
+  var indices = default(array[TileSize * TileSize, uint8])
+  var colors = 0
+  var index = 0
+  for row in y ..< y + height:
+    let start = row * frame.width + x
+    for column in 0 ..< width:
+      let rgb = frame.pixels[start + column] and RgbMask
+      var slot = int((rgb xor (rgb shr 7) xor (rgb shr 13)) and 31)
+      while slots[slot] != 0 and palette[slots[slot] - 1] != rgb:
+        slot = (slot + 1) and 31
+      if slots[slot] == 0:
+        if colors == palette.len:
+          return 0
+        palette[colors] = rgb
+        inc colors
+        slots[slot] = uint8(colors)
+      indices[index] = slots[slot] - 1
+      inc index
+
+  let bits =
+    if colors == 2:
+      1
+    elif colors <= 4:
+      2
+    else:
+      4
+  let paletteBytes = colors * layout.size
+  if paletteBytes + ((width * bits + 7) div 8) * height >= width * height * layout.size:
+    return 0
+  output[0] = uint8(colors)
+  var position = 1
+  for i in 0 ..< colors:
+    writePixel(output, position, convertPixel(palette[i], layout), layout)
+    position += layout.size
+
+  index = 0
+  for row in 0 ..< height:
+    var value = 0'u8
+    var remaining = 8
+    for column in 0 ..< width:
+      remaining -= bits
+      value = value or (indices[index] shl remaining)
+      inc index
+      if remaining == 0:
+        output[position] = value
+        inc position
+        value = 0
+        remaining = 8
+    if remaining != 8:
+      output[position] = value
+      inc position
+  position
 
 proc compress(
     stream: var ZStream,
@@ -253,6 +317,8 @@ proc encodeZrle*(
     fmt: RfbPixelFormat,
     dst: var string,
 ): bool =
+  ## Append a ZRLE rectangle length and payload. The caller must send encoded
+  ## rectangles in order and close the connection on a compression failure.
   if encoder.failed or not validPixelFormat(fmt) or not validRectangle(frame, rect):
     return false
   let start = dst.len
@@ -291,9 +357,11 @@ proc encodeZrle*(
         writePixel(output, 1, convertPixel(rgb, layout), layout)
         length = 1 + layout.size
       else:
-        tile[0] = 0
-        writeRows(frame, x, y, width, height, layout, output, 1)
-        length = 1 + width * height * layout.size
+        length = writePackedPalette(frame, x, y, width, height, layout, output)
+        if length == 0:
+          tile[0] = 0
+          writeRows(frame, x, y, width, height, layout, output, 1)
+          length = 1 + width * height * layout.size
       if not compress(
         encoder.state.stream, addr tile[0], length, ZNoFlush, compressed, dst
       ):
