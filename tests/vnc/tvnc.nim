@@ -2,7 +2,7 @@
 
 import std/[assertions, endians, options, tables]
 import lame/[server, shm, transport, wire]
-import ../../examples/vnc/neatvnc
+import ../../examples/vnc/rfb
 import ../fixtures/localclient
 import ../fixtures/nimonyposix as posix
 import ./scene
@@ -128,13 +128,14 @@ proc main() {.lameRaises.} =
 
   var initial = VncOutput()
   if not initial.openOutput():
-    quit "could not start Neat VNC", 1
+    quit "could not start the RFB server", 1
   let fd = initial.eventFd()
   var vnc = move(initial)
   assert initial.eventFd() == -1
   initial.dispatch()
   initial.close()
-  assert not initial.openOutput()
+  assert initial.openOutput()
+  initial.close()
   assert fd >= 0 and vnc.eventFd() == fd
   vnc.publishScene(peer, host, source, 0)
   if not vnc.listenPrivate(runtime / "rfb"):

@@ -8,7 +8,7 @@ from std/posix/posix import O_RDONLY
 import lame/server
 import lame/private/posixcompat as systemPosix
 from lame/wire import WireFixed
-import ./neatvnc
+import ./rfb
 include ../../src/lame/private/errorpragmas
 
 type
@@ -80,7 +80,7 @@ proc stringLength(
 
 const
   evdevOffset = 8'u32
-  # Neat VNC button bits and Linux evdev codes expected by wl_pointer.
+  # RFB button bits and Linux evdev codes expected by wl_pointer.
   pointerButtons = [
     (1'u32, 0x110'u32),
     (2'u32, 0x112'u32),
@@ -306,17 +306,17 @@ proc keyEvent(
     control.error = err.msg
 
 proc pointerEvent(
-    peer: ptr VncClient, x, y: uint16, buttons: VncButtonMask
+    peer: ptr VncClient, x, y: uint16, buttons: uint32
 ) {.cdecl, raises: [].} =
   let control = cast[ptr VncControl](peer.inputContext())
   try:
-    control[].handlePointer(peer, x, y, uint32(buttons))
+    control[].handlePointer(peer, x, y, buttons)
   except LameError as err:
     control.error = err.msg
 
 proc install*(
     control: var VncControl,
-    output: VncOutput,
+    output: var VncOutput,
     display: DisplayServer,
     directory: string,
 ) {.lameRaises.} =

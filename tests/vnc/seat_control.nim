@@ -2,7 +2,7 @@
 
 import std/[assertions, options, os, syncio, tables]
 import lame/[server, transport, wire]
-import ../../examples/vnc/[control, neatvnc]
+import ../../examples/vnc/[control, rfb]
 import ../fixtures/localclient
 import ../fixtures/nimonyposix as posix
 include ../../src/lame/private/errorpragmas

@@ -453,9 +453,12 @@ proc layoutDesktop(server: DisplayServer, notifyWindows = true) =
     for i in 0 ..< server.clients.len:
       server.clients[i].desktopLayoutChanged(changed and notifyWindows)
 
-proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
+proc step*(
+    server: DisplayServer, timeoutMs: int32 = -1, wakeFd: cint = -1
+) {.lameRaises.} =
   ## Waits up to `timeoutMs` milliseconds and services ready clients once.
   ## Zero polls immediately. The default waits for activity.
+  ## A readable `wakeFd` ends the wait so the host can service its own I/O.
   if server.endpoint.fd < 0:
     failWire("display is closed")
   if timeoutMs < -1:
@@ -467,8 +470,11 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
     server.stepping = false
   let previousRevision = server.scene.revision
   server.layoutDesktop()
-  var polls = newSeq[TPollfd](1 + server.clients.len)
+  let wakeCount = if wakeFd >= 0: 1 else: 0
+  var polls = newSeq[TPollfd](1 + server.clients.len + wakeCount)
   polls[0] = TPollfd(fd: server.endpoint.fd, events: POLLIN)
+  if wakeCount != 0:
+    polls[polls.len - 1] = TPollfd(fd: wakeFd, events: POLLIN)
   var timeout = timeoutMs
   let now = getMonoTime()
   let retryIn = server.retryAcceptAt - now

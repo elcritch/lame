@@ -4,7 +4,7 @@ import std/[cmdline, monotimes, os, strutils, syncio, times, volatile]
 from std/posix/posix import S_ISDIR
 import lame/[server, shm]
 import lame/private/[oscompat, posixcompat]
-import ./[control, neatvnc]
+import ./[control, rfb]
 include ../../src/lame/private/errorpragmas
 {.feature: "assumeSync".}
 
@@ -93,7 +93,7 @@ proc main() {.lameRaises.} =
     remoteControl.close()
   var vnc = VncOutput()
   if not vnc.openOutput():
-    failWire("could not initialize Neat VNC")
+    failWire("could not initialize the RFB server")
   defer:
     vnc.close()
   if allowControl:
@@ -113,19 +113,27 @@ proc main() {.lameRaises.} =
   let refreshInterval = initDuration(nanoseconds = 1_000_000_000 div 60)
   var nextFrame = start + refreshInterval
   var lastRevision = display.sceneRevision()
+  var locked = false
   while volatileLoad(addr stopping) == Sig_atomic(0):
     let remaining = (nextFrame - getMonoTime()).inNanoseconds
     let wait = int32((max(remaining, 0) + 999_999) div 1_000_000)
-    # Turn Wayland and AML on one thread. The Wayland poll is bounded by the
-    # next repaint, so even an idle desktop services RFB without a busy loop.
-    display.step(wait)
+    display.step(wait, wakeFd = vnc.eventFd())
     if allowControl:
       remoteControl.syncLock()
+    let sessionLocked = display.sessionLocked()
+    if sessionLocked and not locked:
+      vnc.disconnectViewers()
+      if not vnc.publishBlack(dimensions.width, dimensions.height):
+        failWire("could not blank the VNC frame")
+    if locked and not sessionLocked:
+      if not vnc.publish(display.compose()):
+        failWire("could not publish the unlocked VNC frame")
+    locked = sessionLocked
     vnc.dispatch()
     let now = getMonoTime()
     if now >= nextFrame:
       let revision = display.sceneRevision()
-      if revision != lastRevision:
+      if revision != lastRevision and not locked:
         let damage = display.outputGeometry().physicalDamage(display.takeSceneDamage())
         if not vnc.publish(display.compose(), damage):
           failWire("could not publish the updated VNC frame")

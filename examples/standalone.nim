@@ -292,7 +292,7 @@ proc configuration(): Configuration {.lameRaises.} =
           failWire("Specify one absolute VNC socket path.")
         result.vncSocket = value
       else:
-        failWire("Build with -d:lameLiveVnc and Neat VNC to enable --vnc-socket.")
+        failWire("Build with -d:lameLiveVnc to enable --vnc-socket.")
     of "--screenshot-portal":
       when defined(lameScreenshotPortal):
         if result.portalGrim.len != 0 or value.len == 0 or value[0] != '/':
@@ -756,7 +756,10 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       lastLockEpoch = lockEpoch
       display.invalidateSessionLockPresentation(lockOutput)
     try:
-      display.step(8)
+      when defined(lameLiveVnc):
+        display.step(8, wakeFd = mirror.eventFd())
+      else:
+        display.step(8)
     finally:
       session.setLock(display.sessionLocked(), display.sessionLockFrame())
       when defined(lameLiveVnc):

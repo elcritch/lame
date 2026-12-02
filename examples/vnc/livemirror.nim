@@ -1,10 +1,10 @@
 ## View-only RFB display driven by completed standalone KMS page flips.
 
-import std/[os, oserrors, syncio]
-from std/posix/posix import S_ISDIR, chmod
+import std/[os, syncio]
+from std/posix/posix import S_ISDIR
 import lame/[shm, wire]
 import lame/private/[oscompat, posixcompat]
-import ./neatvnc
+import ./rfb
 include ../../src/lame/private/errorpragmas
 
 type LiveMirror* = object
@@ -24,7 +24,7 @@ proc start*(mirror: var LiveMirror, path: string, width, height: int) {.lameRais
       "The VNC socket requires an existing parent directory owned by your user with mode 0700."
     )
   if not mirror.output.openOutput("LAME standalone desktop"):
-    failWire("Could not initialize Neat VNC.")
+    failWire("Could not initialize the RFB server.")
   (mirror.width, mirror.height) =
     if validFrameSize(width, height):
       (width, height)
@@ -34,16 +34,6 @@ proc start*(mirror: var LiveMirror, path: string, width, height: int) {.lameRais
     failWire("Could not allocate the initial VNC framebuffer.")
   if not mirror.output.listenPrivate(path):
     failWire("Could not listen on the private VNC socket " & path)
-  var address = path
-  if chmod(address.cPath, Mode(0o600)) != 0:
-    failOs(osLastError(), "set the VNC socket permissions")
-
-proc setLock*(mirror: var LiveMirror, locked: bool) =
-  if locked and not mirror.locked:
-    # A queued or in-flight encode still owns its old pixels after a new feed.
-    # Close its stream before replacing the cached desktop and resuming dispatch.
-    mirror.output.disconnectViewers()
-  mirror.locked = locked
 
 proc blank(mirror: var LiveMirror, width, height: int) =
   if not mirror.output.isOpen():
@@ -55,6 +45,16 @@ proc blank(mirror: var LiveMirror, width, height: int) =
     mirror.width = width
     mirror.height = height
     mirror.live = false
+
+proc setLock*(mirror: var LiveMirror, locked: bool) =
+  if locked and not mirror.locked:
+    # A partly sent update cannot be replaced without corrupting its stream.
+    mirror.output.disconnectViewers()
+    mirror.blank(mirror.width, mirror.height)
+  mirror.locked = locked
+
+func eventFd*(mirror: LiveMirror): cint =
+  mirror.output.eventFd()
 
 proc update*(
     mirror: var LiveMirror, available, epochChanged: bool, width, height: int
@@ -73,8 +73,10 @@ proc hasViewers*(mirror: LiveMirror): bool =
 proc needsFrame*(mirror: LiveMirror): bool =
   not mirror.live
 
-proc publish*(mirror: var LiveMirror, snapshot: ShmFrame) =
-  if snapshot.pixels.len > 0 and mirror.output.publish(snapshot):
+proc publish*(mirror: var LiveMirror, snapshot: sink ShmFrame) =
+  if mirror.locked:
+    return
+  if snapshot.pixels.len > 0 and mirror.output.publish(move(snapshot)):
     mirror.live = true
   else:
     mirror.blank(mirror.width, mirror.height)
