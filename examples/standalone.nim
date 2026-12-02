@@ -82,7 +82,7 @@ proc closeSession(session: ptr Session): cint {.importc: "lame_session_close".}
 proc sessionError(session: ptr Session): cstring {.importc: "lame_session_error".}
 proc stepSession(session: ptr Session): cint {.importc: "lame_session_step".}
 proc generation(session: ptr Session): cuint {.importc: "lame_session_generation".}
-proc outputEpoch(session: ptr Session): cuint {.importc: "lame_session_output_epoch".}
+proc outputEpoch(session: ptr Session): uint64 {.importc: "lame_session_output_epoch".}
 proc outputMode(
   session: ptr Session, width, height, refreshMilliHz: var uint32
 ) {.importc: "lame_session_mode".}
@@ -102,6 +102,14 @@ proc setPointerPosition(
 proc keymap(
   session: ptr Session, size: var uint32
 ): cint {.importc: "lame_session_keymap".}
+
+proc setLock(
+  session: ptr Session, locked: bool, frame: uint64
+) {.importc: "lame_session_set_lock".}
+
+proc takeLockFrame(
+  session: ptr Session
+): uint64 {.importc: "lame_session_take_lock_frame".}
 
 proc canPresent(session: ptr Session): cint {.importc: "lame_session_can_present".}
 proc presentationClock(
@@ -451,7 +459,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   var lastCursorBounds = Rect()
   var lastCursorRevision = high(uint64)
   var lastRevision = high(uint64)
-  var lastEpoch = 0.cuint
+  var lastEpoch = 0'u64
   var lastX, lastY = -1.cint
   var input = InputState()
   var sessionGeneration = session.generation()
@@ -508,7 +516,14 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       lastFrame = getMonoTime()
       let time = (lastFrame - start).inMilliseconds and int64(high(uint32))
       display.repaint(uint32(time))
-    display.step(8)
+    try:
+      display.step(8)
+    finally:
+      session.setLock(display.sessionLocked(), display.sessionLockFrame())
+    let lockedFrame = session.takeLockFrame()
+    if lockedFrame != 0:
+      display.confirmSessionLock(lockedFrame)
+      session.setLock(display.sessionLocked(), display.sessionLockFrame())
     session.syncPointerPosition(display, geometry, input)
     if session.canPresent() != 0:
       let visible = display.pointerState().visible

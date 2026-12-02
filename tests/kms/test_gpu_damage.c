@@ -13,6 +13,7 @@
 struct lame_renderer { int unused; };
 struct lame_gpu_target { int fd; uint32_t fb; };
 static bool fail_draw;
+static unsigned full_clears;
 
 struct lame_gpu_target *lame_gpu_target_create(struct lame_renderer *renderer, int fd,
                                               uint32_t width, uint32_t height) {
@@ -38,6 +39,12 @@ void lame_gpu_target_destroy(struct lame_gpu_target *target, int preserve) {
 
 uint32_t lame_gpu_target_fb(const struct lame_gpu_target *target) {
   return target->fb;
+}
+
+int lame_gpu_target_begin(struct lame_gpu_target *target) {
+  assert(target);
+  ++full_clears;
+  return 0;
 }
 
 int lame_gpu_target_begin_damage(struct lame_gpu_target *target, const struct lame_damage *damage) {
@@ -75,7 +82,7 @@ int main(void) {
   int fd = mkstemp(path);
   assert(fd >= 0 && unlink(path) == 0);
   struct lame_renderer renderer = {0};
-  struct lame_output *output = lame_output_open_gpu(fd, "DP-3", "", NULL, true, false,
+  struct lame_output *output = lame_output_open_gpu(fd, "DP-3", "", NULL, true, false, false,
                                                     &renderer);
   assert(output);
   const struct lame_damage empty = {0};
@@ -108,15 +115,17 @@ int main(void) {
   begin(output, empty, -1, -1, erase_cursor);
   finish(output);
 
-  assert(lame_output_set_power(output, false) == 0);
-  assert(lame_output_set_power(output, true) == 0);
+  assert(lame_output_set_power(output, false, false) == 0);
+  unsigned before = full_clears;
+  assert(lame_output_set_power(output, true, true) == 0);
+  assert(full_clears == before + 1);
   begin(output, empty, -1, -1, full);
   finish(output);
   assert(lame_output_change_mode(output, "1280x720@60") == 0);
   begin(output, empty, -1, -1, (struct lame_damage){0, 0, 1280, 720});
   finish(output);
 
-  assert(lame_output_release(output, true, true) == 0);
+  assert(lame_output_release(output, true, true, false) == 0);
   lame_output_destroy(output);
   assert(close(fd) == 0);
 }

@@ -99,6 +99,10 @@ int drmGetCap(int fd, uint64_t cap, uint64_t *value) {
   (void)fd;
   if (cap != DRM_CAP_DUMB_BUFFER && cap != DRM_CAP_TIMESTAMP_MONOTONIC)
     abort();
+  if (cap == DRM_CAP_TIMESTAMP_MONOTONIC && getenv("LAME_MOCK_NO_TIMESTAMP")) {
+    errno = ENOTSUP;
+    return -1;
+  }
   *value = !(cap == DRM_CAP_TIMESTAMP_MONOTONIC && getenv("LAME_MOCK_REALTIME_TIMESTAMP"));
   return 0;
 }
@@ -249,6 +253,20 @@ int drmModeSetCrtc(int fd, uint32_t id, uint32_t buffer_id, uint32_t x, uint32_t
     errno = EACCES;
     return -1;
   }
+  if (getenv("LAME_MOCK_EXPECT_BLACK_MODESET")) {
+    if (buffer_id == saved)
+      abort();
+    for (unsigned y = 0; y < requested->vdisplay; y++) {
+      uint32_t row[1280];
+      size_t bytes = requested->hdisplay * sizeof(row[0]);
+      off_t offset = buffer_offset(buffer_id) + y * pitches_by_handle[buffer_id];
+      if (requested->hdisplay > 1280 || pread(fd, row, bytes, offset) != (ssize_t)bytes)
+        abort();
+      for (unsigned x = 0; x < requested->hdisplay; x++)
+        if (row[x] & UINT32_C(0x00ffffff))
+          abort();
+    }
+  }
   front = (int)buffer_id;
   fprintf(stderr, "mock CRTC %s\n", buffer_id == saved ? "restored" : "set");
   return 0;
@@ -277,6 +295,8 @@ int drmModePageFlip(int fd, uint32_t id, uint32_t fb, uint32_t flags, void *data
 }
 
 int drmHandleEvent(int fd, drmEventContextPtr ctx) {
+  if (flip_data && getenv("LAME_MOCK_HOLD_FLIP"))
+    return 0;
   if (flip_data && getenv("LAME_MOCK_DELAY_FLIP") && pending_polls++ < 10)
     return 0;
   if (flip_data && getenv("LAME_MOCK_LOST_DISPATCH") && !lost_dispatch) {

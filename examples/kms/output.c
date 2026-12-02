@@ -27,6 +27,10 @@ struct scanout {
 #endif
 };
 
+struct lock_frame {
+  uint64_t token, epoch;
+};
+
 struct lame_output {
   int fd;
   char name[32];
@@ -45,6 +49,7 @@ struct lame_output {
   int timestamp_clock;
   int64_t submitted_ns, submitted_offset;
   struct lame_presentation_sample sample;
+  struct lock_frame pending_lock, completed_lock;
   bool sample_ready;
   bool modeset, powered, pending, presented;
 };
@@ -278,6 +283,33 @@ static int set_crtc(struct lame_output *output, uint32_t fb, drmModeModeInfo *mo
   return drmModeSetCrtc(output->fd, output->crtc, fb, 0, 0, connectors, count, mode);
 }
 
+static int disable_crtc(struct lame_output *output) {
+  return drmModeSetCrtc(output->fd, output->crtc, 0, 0, 0, NULL, 0, NULL);
+}
+
+static int activate_scanout(struct lame_output *output, bool locked) {
+  unsigned front = output->front;
+  if (locked) {
+    // Avoid reusing a desktop framebuffer when the connector starts scanning again.
+    front ^= 1;
+    struct scanout *buffer = &output->buffers[front];
+#ifdef LAME_GPU
+    if (buffer->gpu) {
+      if (lame_gpu_target_begin(buffer->gpu) < 0 ||
+          lame_gpu_target_end(buffer->gpu, -1, -1) < 0)
+        return -1;
+    } else
+#endif
+    {
+      memset(buffer->map, 0, buffer->size);
+    }
+  }
+  if (set_crtc(output, output->buffers[front].fb, &output->mode) < 0)
+    return -1;
+  output->front = front;
+  return 0;
+}
+
 static int install_mode(struct lame_output *output, drmModeModeInfo *mode, bool power) {
   const uint32_t w = mode->hdisplay, h = mode->vdisplay;
   // Match the server's framebuffer limits before performing a modeset.
@@ -329,7 +361,7 @@ static int choose_reconnect_mode(const drmModeConnector *connector,
 
 static struct lame_output *open_output(int fd, const char *connector_name, const char *mode_name,
                                        const struct lame_output *previous, bool power, bool probe,
-                                       struct lame_renderer *renderer) {
+                                       bool locked, struct lame_renderer *renderer) {
   if (!renderer) {
     uint64_t dumb = 0;
     if (drmGetCap(fd, DRM_CAP_DUMB_BUFFER, &dumb) < 0)
@@ -374,6 +406,12 @@ static struct lame_output *open_output(int fd, const char *connector_name, const
   errno = saved_errno;
   if (selected < 0)
     goto failed;
+  if (locked) {
+    // Drop scanout inherited from another VT even when our output is powered off.
+    if (disable_crtc(output) < 0)
+      goto failed;
+    output->modeset = true;
+  }
   if (install_mode(output, &mode, power) < 0)
     goto failed;
 
@@ -395,15 +433,15 @@ failed:
 }
 
 struct lame_output *lame_output_open(int fd, const char *connector, const char *mode,
-                                    const struct lame_output *previous, bool power, bool probe) {
-  return open_output(fd, connector, mode, previous, power, probe, NULL);
+                                    const struct lame_output *previous, bool power, bool probe, bool locked) {
+  return open_output(fd, connector, mode, previous, power, probe, locked, NULL);
 }
 
 #ifdef LAME_GPU
 struct lame_output *lame_output_open_gpu(int fd, const char *connector, const char *mode,
-                                        const struct lame_output *previous, bool power, bool probe,
+                                        const struct lame_output *previous, bool power, bool probe, bool locked,
                                         struct lame_renderer *renderer) {
-  return open_output(fd, connector, mode, previous, power, probe, renderer);
+  return open_output(fd, connector, mode, previous, power, probe, locked, renderer);
 }
 #endif
 
@@ -422,16 +460,24 @@ static void preserve_scanout(const struct lame_output *output, unsigned index) {
 #endif
 }
 
-int lame_output_release(struct lame_output *output, bool restore, bool drain_flip) {
+int lame_output_release(struct lame_output *output, bool restore, bool drain_flip, bool locked) {
   if (!output || output->fd < 0)
     return 0;
   int error = 0;
-  if (restore && output->modeset) {
-    if (output->pending && drain_flip) {
-      struct pollfd fd = {.fd = output->fd, .events = POLLIN};
-      if (poll(&fd, 1, 100) > 0 && (fd.revents & POLLIN))
-        lame_output_dispatch(output);
-    }
+  if ((restore || locked) && output->modeset && output->pending && drain_flip) {
+    struct pollfd fd = {.fd = output->fd, .events = POLLIN};
+    if (poll(&fd, 1, 100) > 0 && (fd.revents & POLLIN))
+      lame_output_dispatch(output);
+  }
+  if (locked && output->powered) {
+    if (output->pending)
+      error = EBUSY;
+    else if (disable_crtc(output) < 0)
+      error = errno;
+    if (error)
+      fprintf(stderr, "KMS could not disable locked output %s: %s\n",
+              output->name, strerror(error));
+  } else if (restore && output->modeset && !locked) {
     drmModeCrtc *saved = output->saved_crtc;
     if (saved->mode_valid) {
       if (!saved->buffer_id || !output->saved_count) {
@@ -440,7 +486,7 @@ int lame_output_release(struct lame_output *output, bool restore, bool drain_fli
                                 output->saved_connectors, output->saved_count, &saved->mode) < 0) {
         error = errno;
       }
-    } else if (drmModeSetCrtc(output->fd, output->crtc, 0, 0, 0, NULL, 0, NULL) < 0) {
+    } else if (disable_crtc(output) < 0) {
       error = errno;
     }
     if (error) {
@@ -455,7 +501,7 @@ int lame_output_release(struct lame_output *output, bool restore, bool drain_fli
   }
   for (unsigned i = 0; i < 2; i++) {
     struct scanout *buffer = &output->buffers[i];
-    if (error && output->powered && (i == output->front || output->pending)) {
+    if (!locked && error && output->powered && (i == output->front || output->pending)) {
 #ifdef LAME_GPU
       if (buffer->gpu) {
         lame_gpu_target_destroy(buffer->gpu, 1);
@@ -472,6 +518,7 @@ int lame_output_release(struct lame_output *output, bool restore, bool drain_fli
     *buffer = (struct scanout){0};
   }
   output->fd = -1;
+  output->pending_lock = output->completed_lock = (struct lock_frame){0};
   output->powered = output->pending = output->presented = false;
   if (error)
     errno = error;
@@ -546,27 +593,28 @@ static void invalidate_scanout(struct lame_output *output) {
 #endif
 }
 
-int lame_output_set_power(struct lame_output *output, bool power) {
+int lame_output_set_power(struct lame_output *output, bool power, bool locked) {
   if (output->powered == power)
     return 0;
   if (output->pending) {
     errno = EBUSY;
     return -1;
   }
-  if (power) {
-    if (set_crtc(output, output->buffers[output->front].fb, &output->mode) < 0)
-      return -1;
-    invalidate_scanout(output);
-  } else if (drmModeSetCrtc(output->fd, output->crtc, 0, 0, 0, NULL, 0, NULL) < 0) {
+  if ((power ? activate_scanout(output, locked) : disable_crtc(output)) < 0)
     return -1;
-  }
+  if (power)
+    invalidate_scanout(output);
   output->powered = power;
   output->modeset = true;
   fprintf(stderr, "KMS output %s power %s\n", output->name, power ? "on" : "off");
   return 0;
 }
 
-int lame_output_resume(struct lame_output *output) {
+int lame_output_resume(struct lame_output *output, bool locked) {
+  if (output->pending) {
+    errno = EBUSY;
+    return -1;
+  }
   drmModeConnector *connector = drmModeGetConnectorCurrent(output->fd, output->connector);
   if (!connector)
     return -1;
@@ -581,10 +629,10 @@ int lame_output_resume(struct lame_output *output) {
     if (install_mode(output, &mode, true) < 0)
       return -1;
   } else if (output->powered) {
-    if (set_crtc(output, output->buffers[output->front].fb, &output->mode) < 0)
+    if (activate_scanout(output, locked) < 0)
       return -1;
     invalidate_scanout(output);
-  } else if (lame_output_set_power(output, true) < 0) {
+  } else if (lame_output_set_power(output, true, locked) < 0) {
     return -1;
   }
   fprintf(stderr, "KMS output %s resumed at %ux%u@%u\n", output->name,
@@ -691,6 +739,7 @@ static void page_flip(int fd, unsigned frame, unsigned sec, unsigned usec, void 
   struct lame_output *output = data;
   output->front ^= 1;
   output->pending = false;
+  output->completed_lock = output->pending_lock;
   output->presented = true;
   if (output->flips == 0) {
     output->sequence = frame;
@@ -701,6 +750,17 @@ static void page_flip(int fd, unsigned frame, unsigned sec, unsigned usec, void 
   }
   output->flips++;
   output->sample_ready = sample_flip(output, sec, usec);
+}
+
+void lame_output_tag_lock_frame(struct lame_output *output, uint64_t frame, uint64_t epoch) {
+  // Submissions and DRM event dispatch run on the same thread.
+  output->pending_lock = (struct lock_frame){.token = frame, .epoch = epoch};
+}
+
+uint64_t lame_output_take_lock_frame(struct lame_output *output, uint64_t epoch) {
+  struct lock_frame completed = output->completed_lock;
+  output->completed_lock = (struct lock_frame){0};
+  return completed.epoch == epoch ? completed.token : 0;
 }
 
 int lame_output_presentation_clock(const struct lame_output *output) {
@@ -789,6 +849,7 @@ static int flip(struct lame_output *output, const struct scanout *buffer) {
     read_presentation_clock(output->timestamp_clock, &output->submitted_offset);
   if (drmModePageFlip(output->fd, output->crtc, buffer->fb, DRM_MODE_PAGE_FLIP_EVENT, output) < 0)
     return -1;
+  output->pending_lock = (struct lock_frame){0};
   output->pending = true;
   return 0;
 }

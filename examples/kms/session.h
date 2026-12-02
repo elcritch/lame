@@ -1,6 +1,7 @@
 #ifndef LAME_KMS_SESSION_H
 #define LAME_KMS_SESSION_H
 
+#include <stdbool.h>
 #include <signal.h>
 #include <stdint.h>
 #include "presentation.h"
@@ -47,13 +48,15 @@ int lame_session_close(struct lame_session *session);
 const char *lame_session_error(const struct lame_session *session);
 int lame_session_step(struct lame_session *session);
 unsigned lame_session_generation(const struct lame_session *session);
-unsigned lame_session_output_epoch(const struct lame_session *session);
+uint64_t lame_session_output_epoch(const struct lame_session *session);
 void lame_session_mode(const struct lame_session *session, uint32_t *width, uint32_t *height,
                        uint32_t *refresh_mhz);
 int lame_session_request_output(struct lame_session *session, const char *request);
 int lame_session_event(struct lame_session *session, struct lame_input_event *event);
 void lame_session_set_pointer_position(struct lame_session *session, int32_t x, int32_t y);
 int lame_session_keymap(const struct lame_session *session, uint32_t *size);
+void lame_session_set_lock(struct lame_session *session, bool locked, uint64_t frame);
+uint64_t lame_session_take_lock_frame(struct lame_session *session);
 int lame_session_can_present(const struct lame_session *session);
 int lame_session_presentation_clock(const struct lame_session *session);
 int lame_session_presentation_pending(const struct lame_session *session);
