@@ -47,6 +47,7 @@ struct input_path {
 
 struct lame_session {
   struct libseat *seat;
+  struct lame_output_card *output_card;
   struct lame_output *output;
 #ifdef LAME_GPU
   struct lame_renderer *renderer;
@@ -407,6 +408,8 @@ static int close_drm(struct lame_session *session) {
   int error = errno;
   close(session->drm_fd);
   session->drm_fd = -1;
+  lame_output_card_destroy(session->output_card);
+  session->output_card = NULL;
   errno = error;
   return result;
 }
@@ -419,7 +422,6 @@ static int release_output(struct lame_session *session, bool restore) {
     errno : 0;
   if (lame_output_take_presentation(session->output, &session->presentation))
     session->presentation_ready = true;
-  // A queued page flip can still contain the output pointer until the fd is closed.
   if (close_drm(session) < 0) {
     int release_error = errno;
     fprintf(stderr, "KMS could not release device %s: %s\n",
@@ -455,6 +457,13 @@ static int open_output(struct lame_session *session, bool probe) {
   session->drm_id = open_device(session, session->card, &session->drm_fd);
   if (session->drm_id < 0)
     return fail(session, "open DRM device through libseat");
+  session->output_card = lame_output_card_create(session->drm_fd);
+  if (!session->output_card) {
+    int error = errno;
+    close_drm(session);
+    errno = error;
+    return fail(session, "allocate the DRM output card");
+  }
   const char *connector =
     session->selected_connector[0] ? session->selected_connector : session->connector;
   struct lame_output *output = NULL;
@@ -467,7 +476,7 @@ static int open_output(struct lame_session *session, bool probe) {
       fprintf(stderr, "KMS using CPU rendering: %s\n", strerror(errno));
   }
   if (session->renderer) {
-    output = lame_output_open_gpu(session->drm_fd, connector, session->mode, session->output,
+    output = lame_output_open_gpu(session->output_card, connector, session->mode, session->output,
                                   session->power_requested && !session->idle_blank, probe, session->locked, session->renderer);
     if (!output && first) {
       fprintf(stderr, "KMS GPU scanout unavailable, using CPU rendering: %s\n", strerror(errno));
@@ -477,7 +486,7 @@ static int open_output(struct lame_session *session, bool probe) {
   }
   if (!session->renderer)
 #endif
-    output = lame_output_open(session->drm_fd, connector, session->mode, session->output,
+    output = lame_output_open(session->output_card, connector, session->mode, session->output,
                               session->power_requested && !session->idle_blank, probe, session->locked);
   if (!output) {
     int error = errno;
@@ -825,10 +834,10 @@ int lame_session_step(struct lame_session *session) {
     return -1;
   if (session->drm_fd < 0 || session->lost_access)
     return 0;
-  int presented = lame_output_dispatch(session->output);
-  if (presented < 0)
+  if (lame_output_card_dispatch(session->output_card) < 0)
     return handle_display_error(session, now, "dispatch KMS page flip");
-  if (presented > 0 && lame_output_take_presentation(session->output, &session->presentation))
+  bool presented = lame_output_take_flip(session->output);
+  if (presented && lame_output_take_presentation(session->output, &session->presentation))
     session->presentation_ready = true;
   if (!lame_output_pending(session->output)) {
     session->flip_deadline = 0;

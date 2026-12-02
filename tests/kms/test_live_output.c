@@ -1,11 +1,16 @@
+#include "output.h"
 #include "session.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <libseat.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <xf86drmMode.h>
 
 static void check_mode(struct lame_session *session, uint32_t width, uint32_t height) {
   uint32_t w, h, mhz;
@@ -23,7 +28,7 @@ static void wait_for_presentation(struct lame_session *session, bool expected) {
   abort();
 }
 
-int main(void) {
+static void test_live_session(void) {
   struct lame_session *session = lame_session_create("/dev/null", "DP-3", "");
   assert(session);
   volatile sig_atomic_t stopping = 0;
@@ -139,4 +144,122 @@ int main(void) {
   free(pixels);
   assert(lame_session_close(session) == 0);
   puts("Live mode transaction, rollback, flip drain, power, hotplug, FD recovery, and VT passed.");
+}
+
+static void test_shared_card(void) {
+  assert(setenv("LAME_MOCK_MULTI_OUTPUT", "1", 1) == 0);
+  struct libseat *seat = libseat_open_seat(NULL, NULL);
+  int fd;
+  int device = libseat_open_device(seat, "/dev/null", &fd);
+  assert(device >= 0);
+  struct lame_output_card *card = lame_output_card_create(fd);
+  assert(card);
+  struct lame_output *left = lame_output_open(card, "", "", NULL, true, false, false);
+  assert(left && !strcmp(lame_output_name(left), "DP-3"));
+  assert(!lame_output_open(card, "DP-3", "", NULL, true, false, false) && errno == ENODEV);
+
+  // An idle CRTC still belongs to the output that powered it off.
+  assert(lame_output_set_power(left, false, false) == 0);
+  struct lame_output *right = lame_output_open(card, "", "640x480", NULL, true, false, false);
+  assert(right && !strcmp(lame_output_name(right), "DP-4"));
+  assert(lame_output_set_power(left, true, false) == 0);
+
+  uint32_t *pixels = calloc(640 * 480, sizeof(*pixels));
+  assert(pixels);
+  assert(lame_output_present(right, pixels, -1, -1) == 0);
+  lame_output_tag_lock_frame(right, 41, 7);
+  assert(lame_output_present(left, pixels, -1, -1) == 0);
+  lame_output_tag_lock_frame(left, 41, 8);
+  assert(!lame_output_take_lock_frame(right, 7));
+  assert(lame_output_resume(left, false) < 0 && errno == EBUSY);
+  // Teardown sees the right output's completion before the flip it is draining.
+  assert(lame_output_release(left, true, true, false) == 0);
+  struct lame_presentation_sample sample;
+  assert(lame_output_take_presentation(left, &sample) && sample.sequence == 1);
+  assert(!lame_output_take_lock_frame(left, 8));
+  assert(lame_output_take_lock_frame(right, 7) == 41);
+  assert(lame_output_take_flip(right));
+  assert(!lame_output_take_flip(right));
+  assert(lame_output_take_presentation(right, &sample) && sample.sequence == 1);
+  assert(lame_output_can_present(right));
+
+  struct lame_output *previous = left;
+  left = lame_output_open(card, "DP-3", "", previous, true, false, false);
+  assert(left);
+  lame_output_destroy(previous);
+  assert(lame_output_present(left, pixels, -1, -1) == 0);
+  lame_output_tag_lock_frame(left, 42, 9);
+  assert(lame_output_release(left, true, false, false) < 0 && errno == EBUSY);
+  lame_output_destroy(left);
+
+  // The retired cookie can still arrive on the shared fd during the next output's flip.
+  assert(lame_output_present(right, pixels, -1, -1) == 0);
+  lame_output_tag_lock_frame(right, 43, 7);
+  assert(lame_output_card_dispatch(card) == 0);
+  assert(lame_output_pending(right));
+  assert(!lame_output_take_lock_frame(right, 7));
+  assert(!lame_output_take_flip(right));
+  assert(!lame_output_take_presentation(right, &sample));
+  assert(lame_output_card_dispatch(card) == 0);
+  assert(lame_output_can_present(right));
+  assert(lame_output_take_flip(right));
+  assert(lame_output_take_presentation(right, &sample) && sample.sequence == 2);
+  assert(lame_output_take_lock_frame(right, 7) == 43);
+  assert(lame_output_release(right, true, true, false) == 0);
+  lame_output_destroy(right);
+  free(pixels);
+
+  assert(libseat_close_device(seat, device) == 0);
+  assert(close(fd) == 0);
+  lame_output_card_destroy(card);
+  assert(libseat_close_seat(seat) == 0);
+  assert(unsetenv("LAME_MOCK_MULTI_OUTPUT") == 0);
+  puts("Shared DRM card claims, flip routing, drain, and independent recovery passed.");
+}
+
+static void check_cloned_routes(int fd) {
+  drmModeRes *resources = drmModeGetResources(fd);
+  assert(resources && resources->count_connectors == 2);
+  for (int i = 0; i < resources->count_connectors; i++) {
+    drmModeConnector *connector = drmModeGetConnectorCurrent(fd, resources->connectors[i]);
+    assert(connector && connector->encoder_id);
+    drmModeEncoder *encoder = drmModeGetEncoder(fd, connector->encoder_id);
+    assert(encoder && encoder->crtc_id == resources->crtcs[0]);
+    drmModeFreeEncoder(encoder);
+    drmModeFreeConnector(connector);
+  }
+  drmModeFreeResources(resources);
+}
+
+static void test_cloned_output(void) {
+  assert(setenv("LAME_MOCK_MULTI_OUTPUT", "1", 1) == 0);
+  assert(setenv("LAME_MOCK_CLONED_OUTPUTS", "1", 1) == 0);
+  struct libseat *seat = libseat_open_seat(NULL, NULL);
+  int fd;
+  int device = libseat_open_device(seat, "/dev/null", &fd);
+  assert(device >= 0);
+  struct lame_output_card *card = lame_output_card_create(fd);
+  assert(card);
+  struct lame_output *output = lame_output_open(card, "DP-4", "", NULL, true, false, false);
+  assert(output);
+  assert(lame_output_set_power(output, false, false) == 0);
+  assert(!lame_output_open(card, "DP-3", "", NULL, true, false, false) && errno == ENODEV);
+  assert(lame_output_set_power(output, true, false) == 0);
+  check_cloned_routes(fd);
+  assert(lame_output_release(output, true, true, false) == 0);
+  check_cloned_routes(fd);
+  lame_output_destroy(output);
+  assert(libseat_close_device(seat, device) == 0);
+  assert(close(fd) == 0);
+  lame_output_card_destroy(card);
+  assert(libseat_close_seat(seat) == 0);
+  assert(unsetenv("LAME_MOCK_CLONED_OUTPUTS") == 0);
+  assert(unsetenv("LAME_MOCK_MULTI_OUTPUT") == 0);
+  puts("Single-output clone routing and restoration passed.");
+}
+
+int main(void) {
+  test_live_session();
+  test_shared_card();
+  test_cloned_output();
 }

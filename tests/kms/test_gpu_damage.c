@@ -74,20 +74,23 @@ static void begin(struct lame_output *output, struct lame_damage delta, int curs
          delta.width == expected.width && delta.height == expected.height);
 }
 
-static void finish(struct lame_output *output) {
+static void finish(struct lame_output_card *card, struct lame_output *output) {
   assert(lame_output_present_gpu(output) == 0);
   assert(lame_output_pending(output));
   struct lame_damage empty = {0};
   assert(lame_output_begin_gpu(output, &empty, -1, -1) == -1 && errno == EBUSY);
-  assert(lame_output_dispatch(output) == 1);
+  assert(lame_output_card_dispatch(card) == 0);
+  assert(lame_output_take_flip(output));
 }
 
 int main(void) {
   char path[] = "/tmp/lame-mock-gpu-XXXXXX";
   int fd = mkstemp(path);
   assert(fd >= 0 && unlink(path) == 0);
+  struct lame_output_card *card = lame_output_card_create(fd);
+  assert(card);
   struct lame_renderer renderer = {0};
-  struct lame_output *output = lame_output_open_gpu(fd, "DP-3", "", NULL, true, false, false,
+  struct lame_output *output = lame_output_open_gpu(card, "DP-3", "640x480", NULL, true, false, false,
                                                     &renderer);
   assert(output);
   const struct lame_damage empty = {0};
@@ -103,23 +106,24 @@ int main(void) {
   uint32_t scanout = 0;
   assert(lame_output_read_pixels(output, false, &scanout) == 0 && scanout == front);
   assert(lame_output_read_pixels(output, true, &scanout) == -1 && errno == EBUSY);
-  assert(lame_output_dispatch(output) == 1);
+  assert(lame_output_card_dispatch(card) == 0);
+  assert(lame_output_take_flip(output));
   assert(lame_output_read_pixels(output, false, &scanout) == 0 && scanout == back);
   begin(output, empty, -1, -1, full);
-  finish(output);
+  finish(card, output);
   begin(output, first, -1, -1, first);
-  finish(output);
+  finish(card, output);
   begin(output, second, -1, -1, (struct lame_damage){10, 20, 4, 4});
-  finish(output);
+  finish(card, output);
   begin(output, empty, -1, -1, second);
-  finish(output);
+  finish(card, output);
   begin(output, empty, -1, -1, empty);
-  finish(output);
+  finish(card, output);
 
   begin(output, empty, 638, 476, (struct lame_damage){638, 476, 2, 4});
-  finish(output);
+  finish(card, output);
   begin(output, empty, 630, 472, (struct lame_damage){630, 472, 10, 8});
-  finish(output);
+  finish(card, output);
   const struct lame_damage erase_cursor = {630, 472, 10, 8};
   begin(output, empty, -1, -1, erase_cursor);
   fail_draw = true;
@@ -127,19 +131,20 @@ int main(void) {
   assert(!lame_output_pending(output));
   fail_draw = false;
   begin(output, empty, -1, -1, erase_cursor);
-  finish(output);
+  finish(card, output);
 
   assert(lame_output_set_power(output, false, false) == 0);
   unsigned before = full_clears;
   assert(lame_output_set_power(output, true, true) == 0);
   assert(full_clears == before + 1);
   begin(output, empty, -1, -1, full);
-  finish(output);
+  finish(card, output);
   assert(lame_output_change_mode(output, "1280x720@60") == 0);
   begin(output, empty, -1, -1, (struct lame_damage){0, 0, 1280, 720});
-  finish(output);
+  finish(card, output);
 
   assert(lame_output_release(output, true, true, false) == 0);
   lame_output_destroy(output);
   assert(close(fd) == 0);
+  lame_output_card_destroy(card);
 }
