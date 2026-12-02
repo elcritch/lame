@@ -64,7 +64,7 @@ struct lame_session {
   uint64_t output_epoch, lock_frame;
   uint32_t width, height, refresh_mhz, keymap_size;
   struct lame_presentation_sample presentation;
-  bool presentation_ready, locked;
+  bool presentation_ready, locked, idle_blank;
   int drm_fd, drm_id, keymap;
   bool enabled, pending_disable, connected, power_requested, inherit_restore, resume_pending;
   int lost_access;
@@ -468,7 +468,7 @@ static int open_output(struct lame_session *session, bool probe) {
   }
   if (session->renderer) {
     output = lame_output_open_gpu(session->drm_fd, connector, session->mode, session->output,
-                                  session->power_requested, probe, session->locked, session->renderer);
+                                  session->power_requested && !session->idle_blank, probe, session->locked, session->renderer);
     if (!output && first) {
       fprintf(stderr, "KMS GPU scanout unavailable, using CPU rendering: %s\n", strerror(errno));
       lame_renderer_destroy(session->renderer);
@@ -478,7 +478,7 @@ static int open_output(struct lame_session *session, bool probe) {
   if (!session->renderer)
 #endif
     output = lame_output_open(session->drm_fd, connector, session->mode, session->output,
-                              session->power_requested, probe, session->locked);
+                              session->power_requested && !session->idle_blank, probe, session->locked);
   if (!output) {
     int error = errno;
     close_drm(session);
@@ -712,15 +712,16 @@ static int apply_request(struct lame_session *session) {
   bool on = !strcmp(request, "on");
   if (off || on) {
     if (session->drm_fd >= 0 && session->connected) {
-      if (on && session->resume_pending) {
+      bool power = on && !session->idle_blank;
+      if (power && session->resume_pending) {
         result = lame_output_resume(session->output, session->locked);
         if (!result) {
           session->resume_pending = false;
           update_mode(session);
         }
       } else {
-        bool changed = lame_output_powered(session->output) != on;
-        result = lame_output_set_power(session->output, on, session->locked);
+        bool changed = lame_output_powered(session->output) != power;
+        result = lame_output_set_power(session->output, power, session->locked);
         if (!result && changed)
           session->output_epoch++;
       }
@@ -755,18 +756,21 @@ static int apply_request(struct lame_session *session) {
 static int settle_output(struct lame_session *session, uint64_t now) {
   if (lame_output_pending(session->output))
     return 0;
-  if ((!session->connected || !session->power_requested) &&
+  if ((!session->connected || !session->power_requested || session->idle_blank) &&
       lame_output_powered(session->output)) {
     if (lame_output_set_power(session->output, false, session->locked) < 0) {
       if (errno == EACCES || errno == EPERM)
         return handle_device_error(session, "disable KMS output");
       recover_display(session, now, "disable KMS output");
+    } else {
+      session->output_epoch++;
     }
     return 0;
   }
   if (!session->connected || !session->power_requested)
     return 0;
-  if (session->resume_pending && now >= session->next_retry) {
+  if (!session->idle_blank && (session->resume_pending || !lame_output_powered(session->output)) &&
+      now >= session->next_retry) {
     session->next_retry = now + device_retry_ms;
     if (lame_output_resume(session->output, session->locked) < 0) {
       if (errno == EACCES || errno == EPERM)
@@ -776,7 +780,7 @@ static int settle_output(struct lame_session *session, uint64_t now) {
     session->resume_pending = false;
     update_mode(session);
   }
-  if (!session->resume_pending && session->path_count && now >= session->next_input) {
+  if ((!session->resume_pending || session->idle_blank) && session->path_count && now >= session->next_input) {
     session->next_input = now + input_scan_ms;
     if (session->input)
       rescan_input(session);
@@ -784,6 +788,12 @@ static int settle_output(struct lame_session *session, uint64_t now) {
       fprintf(stderr, "KMS could not reopen input %s: %s\n", session->error, strerror(errno));
   }
   return 0;
+}
+
+// A blanked lock screen still receives the input that wakes it.
+static bool can_dispatch_input(const struct lame_session *session) {
+  return session->connected && session->enabled && session->power_requested && !session->lost_access &&
+    (session->idle_blank || (!session->resume_pending && lame_output_powered(session->output)));
 }
 
 int lame_session_step(struct lame_session *session) {
@@ -831,8 +841,7 @@ int lame_session_step(struct lame_session *session) {
 
   if (apply_request(session) < 0 || settle_output(session, now) < 0)
     return -1;
-  if (!session->connected || !lame_output_powered(session->output) ||
-      session->resume_pending || session->lost_access)
+  if (!can_dispatch_input(session))
     return 0;
   if (session->input) {
     int status = libinput_dispatch(session->input);
@@ -1034,8 +1043,7 @@ static int keyboard_event(struct lame_session *session, struct libinput_event_ke
 }
 
 int lame_session_event(struct lame_session *session, struct lame_input_event *result) {
-  if (!session->input || !session->connected || session->lost_access ||
-      session->resume_pending || !lame_output_powered(session->output))
+  if (!session->input || !can_dispatch_input(session))
     return 0;
   struct libinput_event *event;
   int status = 0;
@@ -1082,9 +1090,15 @@ int lame_session_keymap(const struct lame_session *session, uint32_t *size) {
   return session->keymap;
 }
 
+void lame_session_set_idle_blank(struct lame_session *session, bool blank) {
+  session->idle_blank = blank && session->locked && !session->lock_frame;
+}
+
 void lame_session_set_lock(struct lame_session *session, bool locked, uint64_t frame) {
   session->locked = locked;
   session->lock_frame = locked ? frame : 0;
+  if (!locked || frame)
+    session->idle_blank = false;
 }
 
 uint64_t lame_session_take_lock_frame(struct lame_session *session) {
@@ -1097,7 +1111,7 @@ uint64_t lame_session_take_lock_frame(struct lame_session *session) {
 }
 
 int lame_session_can_present(const struct lame_session *session) {
-  return session->connected && !session->request && !session->lost_access &&
+  return session->connected && !session->idle_blank && !session->request && !session->lost_access &&
     !session->resume_pending && lame_output_can_present(session->output);
 }
 

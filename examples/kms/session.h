@@ -54,6 +54,7 @@ int lame_session_request_output(struct lame_session *session, const char *reques
 int lame_session_event(struct lame_session *session, struct lame_input_event *event);
 void lame_session_set_pointer_position(struct lame_session *session, int32_t x, int32_t y);
 int lame_session_keymap(const struct lame_session *session, uint32_t *size);
+void lame_session_set_idle_blank(struct lame_session *session, bool blank);
 void lame_session_set_lock(struct lame_session *session, bool locked, uint64_t frame);
 uint64_t lame_session_take_lock_frame(struct lame_session *session);
 int lame_session_can_present(const struct lame_session *session);

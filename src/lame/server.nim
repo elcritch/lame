@@ -167,6 +167,10 @@ func sessionLocked*(server: DisplayServer): bool =
   ## True from when the lock request is accepted until authorized unlock.
   server.scene.sessionLocked
 
+func sessionLockConfirmed*(server: DisplayServer): bool =
+  ## True after the current locker received presentation confirmation.
+  server.scene.lockConfirmed
+
 func sessionLockFrame*(server: DisplayServer): uint64 =
   ## Returns the token for a locked scene awaiting presentation, or zero.
   ## Record this token with the submitted frame, then pass it to
