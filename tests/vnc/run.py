@@ -79,8 +79,8 @@ def check_mirror(mirror, viewer, encoding):
 
 def check_cli(desktop):
     result = subprocess.run([desktop, "--help"], check=True, capture_output=True, timeout=5)
-    if b"PRIVATE_RUNTIME_DIRECTORY" not in result.stdout:
-        raise RuntimeError("headless VNC CLI help is missing the runtime argument")
+    if b"PRIVATE_RUNTIME_DIRECTORY" not in result.stdout or b"--control" not in result.stdout:
+        raise RuntimeError("headless VNC CLI help is missing the runtime argument or control option")
     with tempfile.TemporaryDirectory(prefix="lame-vnc-", dir="/tmp") as directory:
         Path(directory).chmod(0o755)
         result = subprocess.run([desktop, directory], capture_output=True, timeout=5)

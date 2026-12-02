@@ -4,16 +4,19 @@ import std/[cmdline, monotimes, os, strutils, syncio, times, volatile]
 from std/posix/posix import S_ISDIR
 import lame/[server, shm]
 import lame/private/[oscompat, posixcompat]
-import ./neatvnc
+import ./[control, neatvnc]
 include ../../src/lame/private/errorpragmas
 {.feature: "assumeSync".}
 
-const usage = """Usage: headless-vnc [--size WIDTHxHEIGHT] PRIVATE_RUNTIME_DIRECTORY
+const usage =
+  """Usage: headless-vnc [--size WIDTHxHEIGHT] [--control] PRIVATE_RUNTIME_DIRECTORY
 
 Run a persistent LAME desktop. The directory must be absolute and accessible
 only by your user. Wayland apps connect to wayland-lame. Local VNC viewers
 connect to rfb. The desktop keeps running when the last viewer disconnects.
 The default framebuffer size is 1280x720.
+
+Use --control to enable a virtual Wayland keyboard and pointer for one viewer.
 """
 
 var stopping: Sig_atomic
@@ -50,18 +53,27 @@ proc requirePrivateDirectory(path: string) {.lameRaises.} =
 proc main() {.lameRaises.} =
   var dimensions = (width: Positive(1280), height: Positive(720))
   var directory = ""
-  case paramCount()
-  of 1:
-    directory = paramStr(1)
-    if directory in ["-h", "--help"]:
+  var allowControl = false
+  var i = 1
+  while i <= paramCount():
+    let argument = paramStr(i)
+    case argument
+    of "-h", "--help":
       echo usage
       return
-  of 3:
-    if paramStr(1) != "--size":
-      quit usage, 1
-    dimensions = parseSize(paramStr(2))
-    directory = paramStr(3)
-  else:
+    of "--control":
+      allowControl = true
+    of "--size":
+      inc i
+      if i > paramCount():
+        quit usage, 1
+      dimensions = parseSize(paramStr(i))
+    else:
+      if directory.len != 0:
+        quit usage, 1
+      directory = argument
+    inc i
+  if directory.len == 0:
     quit usage, 1
   requirePrivateDirectory(directory)
 
@@ -76,11 +88,16 @@ proc main() {.lameRaises.} =
   )
   defer:
     display.close()
+  var remoteControl = VncControl()
+  defer:
+    remoteControl.close()
   var vnc = VncOutput()
   if not vnc.openOutput():
     failWire("could not initialize Neat VNC")
   defer:
     vnc.close()
+  if allowControl:
+    remoteControl.install(vnc, display, directory)
   if not vnc.publish(display.compose()):
     failWire("could not allocate the initial VNC frame")
   if not vnc.listenPrivate(rfbPath):
@@ -102,6 +119,8 @@ proc main() {.lameRaises.} =
     # Turn Wayland and AML on one thread. The Wayland poll is bounded by the
     # next repaint, so even an idle desktop services RFB without a busy loop.
     display.step(wait)
+    if allowControl:
+      remoteControl.syncLock()
     vnc.dispatch()
     let now = getMonoTime()
     if now >= nextFrame:
