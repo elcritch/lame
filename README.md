@@ -110,6 +110,8 @@ nim r --outdir:build examples/headless.nim "$runtime_dir/wayland-lame"
 
 With no argument, the example uses `$XDG_RUNTIME_DIR/wayland-nim-test`. Ctrl+C removes the socket and releases the advisory lock. The reusable `.lock` file stays in the runtime directory.
 
+The experimental [headless VNC desktop](examples/vnc/README.md) keeps Wayland apps running between viewer sessions. The optional Nimony build uses a private Unix socket for local RFB viewers.
+
 ## Run the Nimony simple-shm client
 
 The port of Weston's sample draws an animated shared-memory pattern and waits for each compositor frame callback. It connects to `WAYLAND_DISPLAY` in `XDG_RUNTIME_DIR` and uses `wayland-0` by default. Pass a frame count to exit after that many callbacks.
