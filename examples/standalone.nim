@@ -61,6 +61,7 @@ type
     devices, clipboardArgs, lockerArgs: seq[string]
     lockOnStart: bool
     scale: uint32
+    lockIdleSeconds: int
 
   InputState = object
     capabilities: uint32
@@ -105,6 +106,10 @@ proc setPointerPosition(
 proc keymap(
   session: ptr Session, size: var uint32
 ): cint {.importc: "lame_session_keymap".}
+
+proc setIdleBlank(
+  session: ptr Session, blank: bool
+) {.importc: "lame_session_set_idle_blank".}
 
 proc setLock(
   session: ptr Session, locked: bool, frame: uint64
@@ -160,7 +165,7 @@ proc statDevice(
 
 const usage =
   "Usage: lame-standalone --drm /dev/dri/card0 [--connector DP-3] " &
-  "[--mode 1920x1080[@60]] [--scale 1.5] [--output-control path] " &
+  "[--mode 1920x1080[@60]] [--scale 1.5] [--output-control path] [--lock-idle-seconds N] " &
   "[--input /dev/input/eventN] [--socket path] " &
   "[--clipboard-manager absolute-path] [--clipboard-arg argument] " &
   "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start]"
@@ -213,6 +218,16 @@ proc configuration(): Configuration {.lameRaises.} =
       if not (numerator >= 1.0 and numerator < float64(high(uint32)) + 1.0):
         failWire("Output scale is outside the supported range.")
       result.scale = uint32(numerator)
+    of "--lock-idle-seconds":
+      if result.lockIdleSeconds != 0 or value.len == 0:
+        failWire("Specify one positive lock idle timeout in seconds.")
+      for digit in value:
+        if digit < '0' or digit > '9' or
+            result.lockIdleSeconds > (int(high(int32)) - 9) div 10:
+          failWire("Invalid lock idle timeout.")
+        result.lockIdleSeconds = result.lockIdleSeconds * 10 + ord(digit) - ord('0')
+      if result.lockIdleSeconds == 0:
+        failWire("Lock idle timeout must be positive.")
     of "--output-control":
       if result.outputControl.len != 0 or value.len == 0 or '\0' in value:
         failWire("Specify one output control file.")
@@ -316,13 +331,16 @@ proc dispatchInput(
     display: DisplayServer,
     geometry: OutputGeometry,
     input: var InputState,
-) {.lameRaises.} =
+): bool {.lameRaises.} =
+  result = false
   for i in 0 ..< 64:
     var event = default(DeviceEvent)
     let received = session.nextEvent(event)
     received.check(session)
     if received == 0:
       break
+    if event.kind != capsEvent:
+      result = true
     if event.kind == capsEvent:
       if event.gestureCancelled != 0:
         display.sendGesture(geometry, event)
@@ -499,6 +517,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   echo "WAYLAND_DISPLAY=", socketPath
   stdout.flushFile()
   let start = getMonoTime()
+  var lastActivity = start
+  var idleTimerActive = false
   var lastFrame = start
   var cachedFrame = ShmFrame()
   var cursorOverlay = CursorOverlay()
@@ -571,7 +591,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           )
         )
     let geometry = display.outputGeometry()
-    session.dispatchInput(display, geometry, input)
+    let inputActivity = session.dispatchInput(display, geometry, input)
     if presented > 0:
       lastFrame = getMonoTime()
       let time = (lastFrame - start).inMilliseconds and int64(high(uint32))
@@ -584,6 +604,16 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     if lockedFrame != 0:
       display.confirmSessionLock(lockedFrame)
       session.setLock(display.sessionLocked(), display.sessionLockFrame())
+    let allowBlank =
+      config.lockIdleSeconds > 0 and display.sessionLockConfirmed() and
+      not display.idleInhibited()
+    let now = getMonoTime()
+    if not idleTimerActive or inputActivity or not allowBlank:
+      lastActivity = now
+    idleTimerActive = allowBlank
+    session.setIdleBlank(
+      allowBlank and (now - lastActivity).inSeconds >= int64(config.lockIdleSeconds)
+    )
     session.syncPointerPosition(display, geometry, input)
     if session.canPresent() != 0:
       let visible = display.pointerState().visible

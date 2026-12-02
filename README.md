@@ -44,6 +44,11 @@ frame on its active output. While locked, it activates new, resumed, and
 reconnected scanout with a black framebuffer. It blanks the output when releasing
 the DRM device during a VT switch.
 
+Pass `--lock-idle-seconds 300` to blank a confirmed standalone lock after five
+minutes without seat input. A visible locker idle inhibitor holds the output on.
+Keyboard, pointer, or gesture activity wakes it through the locked modeset path.
+Explicit output power-off stays in effect until an output-control `on` request.
+
 ## Run the window demo on macOS
 
 Build with Nimony 0.6.4 and the Apple command-line tools. The demo opens an AppKit window and presents the composited framebuffer from a built-in Wayland client with overlapping popup surfaces. Close the window to stop the server.

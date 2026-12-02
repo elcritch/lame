@@ -66,6 +66,27 @@ int main(void) {
   wait_for_presentation(session, true);
   assert(!lame_session_take_lock_frame(session));
 
+  // Blanking is gated on confirmation. Clearing the idle flag wakes a black
+  // scanout without pausing input or overriding a manual off request.
+  lame_session_set_idle_blank(session, true);
+  assert(lame_session_step(session) >= 0 && lame_session_can_present(session));
+  lame_session_set_lock(session, true, 0);
+  unsigned generation = lame_session_generation(session);
+  lame_session_set_idle_blank(session, true);
+  assert(lame_session_step(session) >= 0 && !lame_session_can_present(session));
+  assert(lame_session_generation(session) == generation);
+  lame_session_set_idle_blank(session, false);
+  wait_for_presentation(session, true);
+  assert(lame_session_generation(session) == generation);
+  lame_session_set_idle_blank(session, true);
+  assert(lame_session_request_output(session, "off") == 0);
+  assert(lame_session_step(session) >= 0);
+  lame_session_set_idle_blank(session, false);
+  assert(lame_session_step(session) >= 0 && !lame_session_can_present(session));
+  assert(lame_session_request_output(session, "on") == 0);
+  wait_for_presentation(session, true);
+  lame_session_set_lock(session, true, 41);
+
   // If the pending lock token changes, only a new frame can confirm it.
   submit(session, black);
   lame_session_set_lock(session, true, 42);
