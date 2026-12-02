@@ -1,6 +1,26 @@
 # Wayland protocol sources
 
-Lame builds its server bindings from these unmodified protocol descriptions. Each XML file contains its upstream copyright and permission notice.
+LAME generates its Nim bindings from the unmodified XML files in this
+directory. Each file retains its upstream copyright and permission notice.
+Regular builds use the checked-in bindings.
+
+## Regenerate the bindings
+
+Run these commands from the repository root with Nim 2. The first updates
+`src/lame/protocol/generated.nim`. The second checks it against a fresh
+generation. Both work offline.
+
+```sh
+nim r --outdir:build tools/waylandscan.nim
+nim r --outdir:build tools/waylandscan.nim --check
+```
+
+The XML reader follows the MIT-licensed parser in panno8M's
+`wayland-nim`. LAME's emitter generates its own Nim wire codecs.
+[Original scanner](https://github.com/panno8M/wayland-nim/blob/c58e58bd6fd6c646cf78f4bf586c655d9f7419d7/src/wayland/scanner.nim) ·
+[Scanner license](wayland-nim-LICENSE)
+
+## Upstream versions
 
 | File | Upstream release | SHA-256 |
 | --- | --- | --- |
@@ -33,7 +53,3 @@ Lame builds its server bindings from these unmodified protocol descriptions. Eac
 | `ext-image-copy-capture-v1.xml` | [wayland-protocols 1.45](https://github.com/wayland-mirror/wayland-protocols/blob/0091197f5c1b1f2c131f1410e99f9c95d50646be/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml) | `41a446653f788fabb404cab3168c0bd667c1ff4b54f1f0bb1e18810a1f47d73f` |
 | `input-method-unstable-v2.xml` | [wlroots 0.20.0](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/c1d38536c926134698ff2615843e0d4103e84ac4/protocol/input-method-unstable-v2.xml) | `aaf68b2aec481f507a4b915ab7c624bf676495ebb2030eaf207a9c8bcac7630d` |
 | `virtual-keyboard-unstable-v1.xml` | [wlroots 0.20.0](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/c1d38536c926134698ff2615843e0d4103e84ac4/protocol/virtual-keyboard-unstable-v1.xml) | `7ad7870003ecd592cae47dc19d277a609b7f18fd7b7be012623cf3225a7294f5` |
-
-Run `nim r --outdir:build tools/waylandscan.nim` from the repository root to regenerate the checked-in Nim source. Add `--check` after the scanner filename to compare it with a fresh generation. The scanner uses the Nim standard library and runs offline.
-
-The XML reader follows the MIT-licensed schema parser in panno8M's `wayland-nim`. Lame’s emitter generates server-side wire operations in Nim. [Original scanner](https://github.com/panno8M/wayland-nim/blob/c58e58bd6fd6c646cf78f4bf586c655d9f7419d7/src/wayland/scanner.nim) · [Scanner license](wayland-nim-LICENSE)
