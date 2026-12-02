@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "cursor.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -375,12 +376,10 @@ struct lame_renderer *lame_renderer_create(int card) {
   glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
   glGenFramebuffers(1, &renderer->read_fbo);
 
-  uint32_t cursor[16 * 8] = {0};
-  for (int y = 0; y < 16; y++) {
-    int width = y <= 10 ? y * 2 / 3 + 1 : (y <= 13 ? 5 : 3);
-    for (int x = 0; x < width; x++)
-      cursor[y * 8 + x] = x == 0 || x == width - 1 || y == 15 ? 0xff202020 : 0xffffffff;
-  }
+  uint32_t cursor[16 * 8];
+  for (int y = 0; y < 16; y++)
+    for (int x = 0; x < 8; x++)
+      cursor[y * 8 + x] = lame_cursor_pixel(x, y);
   renderer->cursor = allocate_image(cursor, 8, 16);
   if (!renderer->cursor)
     goto failed;
@@ -671,7 +670,7 @@ static void transform_uv(int32_t transform, double x, double y, double *u, doubl
 }
 
 void lame_renderer_draw_surface(struct lame_renderer *renderer, const struct lame_image *image,
-                                int64_t x, int64_t y, int32_t width, int32_t height,
+                                int64_t x, int64_t y, int64_t width, int64_t height,
                                 int32_t scale, int32_t transform, uint32_t opacity,
                                 double source_x, double source_y,
                                 double source_width, double source_height) {

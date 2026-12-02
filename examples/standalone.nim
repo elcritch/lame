@@ -11,8 +11,10 @@ when not (defined(nimony) and (defined(linux) or defined(bsd))):
 {.passC: "-Iexamples".}
 
 import
-  std/
-    [cmdline, envvars, monotimes, options, oserrors, strutils, syncio, times, volatile]
+  std/[
+    cmdline, envvars, monotimes, options, oserrors, parseutils, strutils, syncio, times,
+    volatile,
+  ]
 from std/posix/posix import O_RDONLY
 import lame/[server, shm, wire]
 import lame/private/[oscompat, posixcompat]
@@ -51,10 +53,12 @@ type
   Configuration = object
     card, connector, mode, socket, outputControl: string
     devices: seq[string]
+    scale: uint32
 
   InputState = object
     capabilities: uint32
     x, y: WireFixed
+    physicalX, physicalY: int32
     modifiers: array[4, uint32]
 
 {.push header: "kms/session.h", cdecl.}
@@ -140,7 +144,7 @@ proc statDevice(
 
 const usage =
   "Usage: lame-standalone --drm /dev/dri/card0 [--connector DP-3] " &
-  "[--mode 1920x1080[@60]] [--output-control path] " &
+  "[--mode 1920x1080[@60]] [--scale 1.5] [--output-control path] " &
   "[--input /dev/input/eventN] [--socket path]"
 
 var stopping, reloadRequested: Sig_atomic
@@ -174,6 +178,14 @@ proc configuration(): Configuration {.lameRaises.} =
       if result.mode.len != 0 or value.len == 0:
         failWire("Specify one DRM mode name.")
       result.mode = value
+    of "--scale":
+      var scale = 0.0
+      if result.scale != 0 or value.len == 0 or parseFloat(value, scale) != value.len:
+        failWire("Specify one positive output scale, for example 1.5.")
+      let numerator = scale * float64(OutputScaleUnit) + 0.5
+      if not (numerator >= 1.0 and numerator < float64(high(uint32)) + 1.0):
+        failWire("Output scale is outside the supported range.")
+      result.scale = uint32(numerator)
     of "--output-control":
       if result.outputControl.len != 0 or value.len == 0 or '\0' in value:
         failWire("Specify one output control file.")
@@ -193,6 +205,8 @@ proc configuration(): Configuration {.lameRaises.} =
 
   if result.card.len == 0:
     failWire(usage)
+  if result.scale == 0:
+    result.scale = OutputScaleUnit
   if result.socket.len == 0:
     let runtime = getEnv("XDG_RUNTIME_DIR")
     if runtime.len == 0:
@@ -220,16 +234,23 @@ proc check(status: cint, session: ptr Session) {.lameRaises.} =
     failOs(error, session.sessionError().fromCString)
 
 proc syncPointerPosition(
-    session: ptr Session, display: DisplayServer, input: var InputState
+    session: ptr Session,
+    display: DisplayServer,
+    geometry: OutputGeometry,
+    input: var InputState,
 ) =
   if (input.capabilities and SeatPointer) != 0:
     let pointer = display.pointerState()
     if int32(input.x) != int32(pointer.x) or int32(input.y) != int32(pointer.y):
-      session.setPointerPosition(int32(pointer.x), int32(pointer.y))
       input.x = pointer.x
       input.y = pointer.y
+      (input.physicalX, input.physicalY) = geometry.physicalPointer(input.x, input.y)
+      session.setPointerPosition(input.physicalX, input.physicalY)
 
-proc sendGesture(display: DisplayServer, event: DeviceEvent) {.lameRaises.} =
+proc sendGesture(
+    display: DisplayServer, geometry: OutputGeometry, event: DeviceEvent
+) {.lameRaises.} =
+  let (dx, dy) = geometry.logicalPointer(event.dx, event.dy)
   display.sendInput InputEvent(
     kind: pointerGesture,
     gesture: GestureEvent(
@@ -237,8 +258,8 @@ proc sendGesture(display: DisplayServer, event: DeviceEvent) {.lameRaises.} =
       phase: GesturePhase(event.gesturePhase),
       time: event.time,
       fingers: event.gestureFingers,
-      dx: WireFixed(event.dx),
-      dy: WireFixed(event.dy),
+      dx: dx,
+      dy: dy,
       scale: WireFixed(event.gestureScale),
       rotation: WireFixed(event.gestureRotation),
       cancelled: event.gestureCancelled != 0,
@@ -246,7 +267,10 @@ proc sendGesture(display: DisplayServer, event: DeviceEvent) {.lameRaises.} =
   )
 
 proc dispatchInput(
-    session: ptr Session, display: DisplayServer, input: var InputState
+    session: ptr Session,
+    display: DisplayServer,
+    geometry: OutputGeometry,
+    input: var InputState,
 ) {.lameRaises.} =
   for i in 0 ..< 64:
     var event = default(DeviceEvent)
@@ -256,17 +280,17 @@ proc dispatchInput(
       break
     if event.kind == capsEvent:
       if event.gestureCancelled != 0:
-        display.sendGesture(event)
+        display.sendGesture(geometry, event)
       display.sendInput(
         InputEvent(kind: seatCapabilities, capabilities: event.capabilities)
       )
       let added = event.capabilities and not input.capabilities
       input.capabilities = event.capabilities
       if (added and SeatPointer) != 0:
-        input.x = WireFixed(event.x)
-        input.y = WireFixed(event.y)
+        (input.physicalX, input.physicalY) = (event.x, event.y)
+        (input.x, input.y) = geometry.logicalPointer(event.x, event.y)
         display.sendInput(InputEvent(kind: pointerEnter, x: input.x, y: input.y))
-        session.syncPointerPosition(display, input)
+        session.syncPointerPosition(display, geometry, input)
       if (added and SeatKeyboard) != 0:
         var size = 0'u32
         let fd = session.keymap(size)
@@ -276,20 +300,23 @@ proc dispatchInput(
         display.sendInput(InputEvent(kind: keyboardEnter))
         input.modifiers = default(array[4, uint32])
     elif event.kind == motionEvent:
-      input.x = WireFixed(event.x)
-      input.y = WireFixed(event.y)
+      (input.physicalX, input.physicalY) = (event.x, event.y)
+      (input.x, input.y) = geometry.logicalPointer(event.x, event.y)
       display.sendInput(
         InputEvent(kind: pointerMotion, motionTime: event.time, x: input.x, y: input.y)
       )
-      session.syncPointerPosition(display, input)
+      session.syncPointerPosition(display, geometry, input)
       if event.relativeTime != 0:
+        let (dx, dy) = geometry.logicalPointer(event.dx, event.dy)
+        let (dxUnaccel, dyUnaccel) =
+          geometry.logicalPointer(event.dxUnaccel, event.dyUnaccel)
         display.sendInput InputEvent(
           kind: pointerRelativeMotion,
           motionUsec: event.relativeTime,
-          dx: WireFixed(event.dx),
-          dy: WireFixed(event.dy),
-          dxUnaccel: WireFixed(event.dxUnaccel),
-          dyUnaccel: WireFixed(event.dyUnaccel),
+          dx: dx,
+          dy: dy,
+          dxUnaccel: dxUnaccel,
+          dyUnaccel: dyUnaccel,
         )
     elif event.kind == buttonEvent:
       display.sendInput(
@@ -298,20 +325,17 @@ proc dispatchInput(
         )
       )
     elif event.kind == scrollEvent:
-      if event.x != 0:
+      let (x, y) = geometry.logicalPointer(event.x, event.y)
+      if int32(x) != 0:
         display.sendInput(
-          InputEvent(
-            kind: pointerAxis, axisTime: event.time, axis: 1, value: WireFixed(event.x)
-          )
+          InputEvent(kind: pointerAxis, axisTime: event.time, axis: 1, value: x)
         )
-      if event.y != 0:
+      if int32(y) != 0:
         display.sendInput(
-          InputEvent(
-            kind: pointerAxis, axisTime: event.time, axis: 0, value: WireFixed(event.y)
-          )
+          InputEvent(kind: pointerAxis, axisTime: event.time, axis: 0, value: y)
         )
     elif event.kind == gestureEvent:
-      display.sendGesture(event)
+      display.sendGesture(geometry, event)
     elif event.kind == keyEvent:
       display.sendInput(
         InputEvent(
@@ -359,8 +383,8 @@ proc reloadOutput(session: ptr Session, path: string) {.lameRaises.} =
   if session.requestOutput(request.toCString) < 0:
     stderr.writeLine("Could not queue KMS output request: " & osErrorMsg(osLastError()))
 
-func clampCoordinate(value: WireFixed, dimension: uint32): WireFixed =
-  WireFixed(clamp(int32(value), 0'i32, int32(dimension) * 256 - 1))
+func clampCoordinate(value: int32, dimension: uint32): int32 =
+  clamp(value, 0'i32, int32(dimension) * 256 - 1)
 
 proc applyOutputMode(
     display: DisplayServer, width, height, refreshMilliHz: uint32
@@ -391,6 +415,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     experimentalXdgShell = true,
     enableInput = true,
     manageWindows = true,
+    outputScale = config.scale,
   )
   defer:
     display.close()
@@ -407,7 +432,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   let nativeRenderer = session.getRenderer()
   if nativeRenderer != nil:
     display.setRenderer(nativeRenderer.backend())
-  display.setCursorTheme(loadCursorTheme())
+  display.setCursorTheme(loadCursorTheme(useBuiltIn = config.scale != OutputScaleUnit))
 
   var refreshMilliHz = 0'u32
   session.outputMode(outputWidth, outputHeight, refreshMilliHz)
@@ -461,31 +486,34 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       outputHeight = height
       refreshMilliHz = refresh
       if (input.capabilities and SeatPointer) != 0:
-        input.x = clampCoordinate(input.x, width)
-        input.y = clampCoordinate(input.y, height)
+        input.physicalX = clampCoordinate(input.physicalX, width)
+        input.physicalY = clampCoordinate(input.physicalY, height)
+        (input.x, input.y) =
+          display.outputGeometry().logicalPointer(input.physicalX, input.physicalY)
         let time = (getMonoTime() - start).inMilliseconds and int64(high(uint32))
         display.sendInput(
           InputEvent(
             kind: pointerMotion, x: input.x, y: input.y, motionTime: uint32(time)
           )
         )
-    session.dispatchInput(display, input)
+    let geometry = display.outputGeometry()
+    session.dispatchInput(display, geometry, input)
     if presented > 0:
       lastFrame = getMonoTime()
       let time = (lastFrame - start).inMilliseconds and int64(high(uint32))
       display.repaint(uint32(time))
     display.step(8)
-    session.syncPointerPosition(display, input)
+    session.syncPointerPosition(display, geometry, input)
     if session.canPresent() != 0:
       let visible = display.pointerState().visible
       let x =
         if visible:
-          cint(int32(input.x) div 256)
+          cint(input.physicalX div 256)
         else:
           -1.cint
       let y =
         if visible:
-          cint(int32(input.y) div 256)
+          cint(input.physicalY div 256)
         else:
           -1.cint
       let revision = display.sceneRevision()

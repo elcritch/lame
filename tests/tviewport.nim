@@ -112,6 +112,45 @@ proc attachAndCommit(peer: Transport, surfaceId: uint32) {.lameRaises.} =
   peer.request(surfaceId, 6)
 
 suite "Wayland viewporter and fractional scale":
+  test "fractional viewports rasterize to pixels while input stays logical":
+    withViewportClient(peer, display):
+      display.setOutputMode(9, 6)
+      display.setOutputScale(180)
+      let geometry = display.outputGeometry()
+      check geometry.logicalWidth == 6 and geometry.logicalHeight == 4
+      peer.exchange(display)
+      check peer.eventWord(scale, 0) == 180
+      peer.request(viewport, 2, [4'u32, 2])
+      peer.attachAndCommit(core)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      let frame = display.compose()
+      check frame.width == 9 and frame.height == 6
+      let columns = [0, 2, 3, 4, 6, 7]
+      let rows = [0, 2, 3]
+      for y in 0 ..< frame.height:
+        for x in 0 ..< frame.width:
+          let expected =
+            if x < columns.len and y < rows.len:
+              patternPixel(columns[x], rows[y])
+            else:
+              0'u32
+          check frame.pixels[y * frame.width + x] == expected
+
+      let pointer = geometry.logicalPointer(5'i32 * 256, 2'i32 * 256)
+      display.sendInput(InputEvent(kind: pointerEnter, x: pointer.x, y: pointer.y))
+      peer.exchange(display)
+      let enter = peer.event(pointerId, 0)
+      var pos = HeaderSize
+      discard enter.readUint(pos)
+      check enter.readUint(pos) == core
+      check enter.readUint(pos) == 853
+      check enter.readUint(pos) == 341
+      let outside = geometry.logicalPointer(6'i32 * 256, 2'i32 * 256)
+      display.sendInput(InputEvent(kind: pointerMotion, x: outside.x, y: outside.y))
+      peer.exchange(display)
+      discard peer.event(pointerId, 1)
+
   test "fractional crops follow buffer transform and scale and define pointer bounds":
     withViewportClient(peer, display):
       peer.request(viewport, 1, [48'u32, 288, 384, 640])

@@ -8,8 +8,8 @@ import std/[monotimes, options, tables, times, unicode]
 import ../[input, protocol, shm, transport, wire]
 import
   ./[
-    activation, dmabuf, layershell, opaquehandle, pointerconstraint, presentation,
-    rendering, scene, seat, xdgshell,
+    activation, dmabuf, layershell, opaquehandle, outputgeometry, pointerconstraint,
+    presentation, rendering, scene, seat, xdgshell,
   ]
 when not defined(nimony):
   import ./errors
@@ -365,8 +365,6 @@ const
   AlphaModifierNoSurface = 0'u32
   DataControlUsedSource = 1'u32
   DataControlInvalidOffer = 1'u32
-  OutputScale = 1'i32
-  FractionalScaleUnit = 120'u32
   DataDeviceRole = 0'u32
   DataDeviceUsedSource = 1'u32
   DataSourceInvalidMask = 0'u32
@@ -615,9 +613,12 @@ func globalVersion(c: Client, kind: Kind): uint32 =
     1'u32
 
 proc sendOutputMode(c: Client, bound: Resource) {.lameRaises.} =
+  let geometry = c.scene.output
   c.send encodeWlOutputMode(
-    bound.id, 3, c.scene.width, c.scene.height, c.scene.refreshMilliHz
+    bound.id, 3, geometry.modeWidth, geometry.modeHeight, geometry.refreshMilliHz
   )
+
+proc sendOutputDone(c: Client, bound: Resource) {.lameRaises.} =
   if bound.version >= 2:
     c.send encodeWlOutputDone(bound.id)
 
@@ -686,11 +687,12 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
     c.outputs.add(bound)
     c.send encodeWlOutputGeometry(id, 0, 0, 0, 0, 0, "Lame", "Virtual output", 0)
     if bound.version >= 2:
-      c.send encodeWlOutputScale(id, OutputScale)
+      c.send encodeWlOutputScale(id, c.scene.output.integerScale())
     if bound.version >= 4:
       c.send encodeWlOutputName(id, "LAME-1")
       c.send encodeWlOutputDescription(id, "Lame virtual output")
     c.sendOutputMode(bound)
+    c.sendOutputDone(bound)
     for i in 0 ..< c.mappedSurfaces.len:
       let core = c.mappedSurfaces[i]
       c.send encodeWlSurfaceEnter(core.id, id)
@@ -2567,26 +2569,44 @@ proc syncSelections*(c: Client, target: Layer) =
     except LameError:
       c.dropClient()
 
-proc outputModeChanged*(c: Client, resized: bool) =
+proc outputModeChanged*(
+    c: Client, resized, modeChanged, scaleChanged, integerScaleChanged: bool
+) =
   if not c.closing:
     try:
       if resized:
         for i in 0 ..< c.xdgOutputs.len:
           c.sendXdgOutputSize(c.xdgOutputs[i])
-      for i in 0 ..< c.outputs.len:
-        c.sendOutputMode(c.outputs[i])
-      if resized:
+      if resized or modeChanged or integerScaleChanged:
+        for i in 0 ..< c.outputs.len:
+          let bound = c.outputs[i]
+          if integerScaleChanged and bound.version >= 2:
+            c.send encodeWlOutputScale(bound.id, c.scene.output.integerScale())
+          if modeChanged:
+            c.sendOutputMode(bound)
+          c.sendOutputDone(bound)
+      if resized or scaleChanged:
         let objects = c.objects
-        for _, role in objects:
-          if role.kind == sessionLockSurface and role.lockOwner == c.activeLock:
-            c.sendLockConfigure(role)
-          elif role.kind == xdgToplevel and
-              not role.shellSurface.coreSurface.mapping.needsConfigure:
-            if role.window.mode != windowed:
-              c.configureWindowMode(role)
-            elif role.version >= 4:
-              c.sendToplevelConfigure(role)
-        c.updatePopups()
+        for _, bound in objects:
+          if resized and bound.kind == sessionLockSurface and bound.lockOwner == c.activeLock:
+            c.sendLockConfigure(bound)
+          elif resized and bound.kind == xdgToplevel and
+              not bound.shellSurface.coreSurface.mapping.needsConfigure:
+            if bound.window.mode != windowed:
+              c.configureWindowMode(bound)
+            elif bound.version >= 4:
+              c.sendToplevelConfigure(bound)
+          elif integerScaleChanged and bound.kind == surface and bound.version >= 6:
+            c.send encodeWlSurfacePreferredBufferScale(
+              bound.id, c.scene.output.integerScale()
+            )
+          elif scaleChanged and bound.kind == fractionalScale and
+              bound.extensionCore != nil:
+            c.send encodeWpFractionalScaleV1PreferredScale(
+              bound.id, c.scene.output.scale
+            )
+        if resized:
+          c.updatePopups()
     except LameError:
       c.dropClient()
 
@@ -3686,9 +3706,7 @@ proc handleFractionalScaleManager(
     let bound = c.register(req.id, fractionalScale)
     bound.extensionCore = core
     core.fractionalScaleId = bound.id
-    c.send encodeWpFractionalScaleV1PreferredScale(
-      bound.id, uint32(OutputScale) * FractionalScaleUnit
-    )
+    c.send encodeWpFractionalScaleV1PreferredScale(bound.id, c.scene.output.scale)
 
 proc handleAlphaModifier(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
@@ -4587,7 +4605,7 @@ proc dispatch(
       core.pendingScale = 1
       core.pendingOpacity = high(uint32)
       if core.version >= 6:
-        c.send encodeWlSurfacePreferredBufferScale(id, OutputScale)
+        c.send encodeWlSurfacePreferredBufferScale(id, c.scene.output.integerScale())
         c.send encodeWlSurfacePreferredBufferTransform(id, 0)
       if c.seat != nil or c.scene.presentationEnabled:
         core.identity = SurfaceIdentity(clientId: c.id, surfaceId: id, alive: true)

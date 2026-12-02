@@ -37,8 +37,8 @@ proc read(
 proc drawSurface(
   renderer: ptr NativeRenderer,
   image: ptr NativeImage,
-  x, y: int64,
-  width, height, scale, transform: int32,
+  x, y, width, height: int64,
+  scale, transform: int32,
   opacity: uint32,
   sourceX, sourceY, sourceWidth, sourceHeight: cdouble,
 ) {.importc: "lame_renderer_draw_surface".}
@@ -90,8 +90,8 @@ proc readImage(
 
 proc drawImage(
     context, image: pointer,
-    x, y: int64,
-    width, height, scale, transform: int32,
+    x, y, width, height: int64,
+    scale, transform: int32,
     source: TextureRegion,
     opacity: uint32,
 ) =

@@ -10,7 +10,7 @@ else:
 
 import std/[endians, options, os, tables]
 import lame/[server, shm, transport, wire]
-import lame/private/[rendering, scene]
+import lame/private/[outputgeometry, rendering, scene]
 import fixtures/localclient
 
 const
@@ -46,8 +46,7 @@ proc fakeTheme(): CursorTheme =
   result[35] = CursorImage(frame: ShmFrame(width: 1, height: 1, pixels: @[allResize]))
 
 type CursorDraw = object
-  x, y: int64
-  width, height: int32
+  x, y, width, height: int64
   draws: int
 
 proc uploadCursor(context: pointer, pixels: ptr uint32, width, height: int32): pointer =
@@ -58,8 +57,8 @@ proc deleteCursor(context, image: pointer) =
 
 proc drawCursor(
     context, image: pointer,
-    x, y: int64,
-    width, height, scale, transform: int32,
+    x, y, width, height: int64,
+    scale, transform: int32,
     source: TextureRegion,
     opacity: uint32,
 ) =
@@ -146,8 +145,7 @@ suite "Wayland cursor shape":
   test "the texture backend draws the themed cursor at its hotspot":
     var draw = CursorDraw()
     let scene = Scene(
-      width: 8,
-      height: 8,
+      output: initOutputGeometry(8, 8, 60_000, OutputScaleUnit),
       renderer: Renderer(
         context: addr draw, upload: uploadCursor, delete: deleteCursor, draw: drawCursor
       ),
@@ -162,6 +160,36 @@ suite "Wayland cursor shape":
     scene.setCursorSurface(nil, nil, 0, 0, 0, 0)
     scene.drawTextures()
     check draw.draws == 1
+
+  test "fractional cursor geometry matches the CPU and texture backends":
+    let geometry = initOutputGeometry(9, 6, 60_000, 180)
+    let cpuScene = Scene(output: geometry)
+    cpuScene.installCursorTheme(fakeTheme())
+    cpuScene.moveCursor(1, 2, true)
+    cpuScene.setCursorShape(9)
+    let overlay = cpuScene.composeCursor()
+    check overlay.x == 0 and overlay.y == 3
+    check overlay.frame.width == 3 and overlay.frame.height == 2
+    check overlay.frame.pixels ==
+      @[textLeft, textRight, textRight, textLeft, textRight, textRight]
+    let composed = cpuScene.compose(includeCursor = true)
+    check composed.pixels[27] == textLeft
+    check composed.pixels[28] == textRight
+
+    var draw = CursorDraw()
+    let textureScene = Scene(
+      output: geometry,
+      renderer: Renderer(
+        context: addr draw, upload: uploadCursor, delete: deleteCursor, draw: drawCursor
+      ),
+    )
+    textureScene.installCursorTheme(fakeTheme())
+    textureScene.moveCursor(1, 2, true)
+    textureScene.setCursorShape(9)
+    textureScene.drawTextures()
+    check draw.draws == 1
+    check draw.x == overlay.x and draw.y == overlay.y
+    check draw.width == overlay.frame.width and draw.height == overlay.frame.height
 
   test "an empty theme keeps the native cursor and omits the shape manager":
     withHost(peer, host):

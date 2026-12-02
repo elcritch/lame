@@ -721,12 +721,13 @@ static void paint_cursor(const struct lame_output *output, struct scanout *buffe
     return;
   for (int dy = 0; dy < 16 && y + dy < output->mode.vdisplay; dy++) {
     uint8_t *row = (uint8_t *)buffer->map + (size_t)(y + dy) * buffer->pitch;
-    int right = dy <= 10 ? dy * 2 / 3 + 1 : (dy <= 13 ? 5 : 3);
-    for (int dx = 0; dx < right && x + dx < output->mode.hdisplay; dx++) {
-      uint8_t color = dx == 0 || dx == right - 1 || dy == 15 ? 0x20 : 0xff;
-      uint8_t *pixel = row + (size_t)(x + dx) * 4;
-      pixel[0] = pixel[1] = pixel[2] = color;
-      pixel[3] = 0;
+    for (int dx = 0; dx < 8 && x + dx < output->mode.hdisplay; dx++) {
+      uint32_t color = lame_cursor_pixel(dx, dy);
+      if (color) {
+        uint8_t *pixel = row + (size_t)(x + dx) * 4;
+        pixel[0] = pixel[1] = pixel[2] = (uint8_t)color;
+        pixel[3] = 0;
+      }
     }
   }
 }
