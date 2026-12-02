@@ -93,6 +93,81 @@ suite "Wayland display over a Unix socket":
     display.step(0)
     check display.clientCount == 0
 
+  test "fractional outputs publish pixel modes and independent logical sizes":
+    let dir = createTempDir("lame-output-", "")
+    defer:
+      removeDir(dir)
+    let path = dir / "display"
+    let display = newDisplayServer(path, 3840, 2160, outputScale = 180)
+    defer:
+      display.close()
+    let peer = connectClient(path)
+    defer:
+      peer.close()
+    let globals = peer.discover(display)
+    for (name, id, version) in [
+      ("wl_output", 3'u32, 4'u32),
+      ("zxdg_output_manager_v1", 4'u32, 3'u32),
+      ("wl_compositor", 5'u32, 6'u32),
+      ("wp_fractional_scale_manager_v1", 6'u32, 1'u32),
+    ]:
+      peer.bindGlobal(globalId(globals, name), name, id, version)
+    peer.request(4, 1, [7'u32, 3])
+    peer.request(5, 0, [8'u32])
+    peer.request(6, 1, [9'u32, 8])
+    peer.exchange(display)
+
+    discard peer.event(3, 0) # geometry
+    var pos = HeaderSize
+    check peer.event(3, 3).readUint(pos) == 2
+    discard peer.event(3, 4) # name
+    discard peer.event(3, 5) # description
+    let mode = peer.event(3, 1)
+    pos = HeaderSize
+    check mode.readUint(pos) == 3
+    check mode.readUint(pos) == 3840
+    check mode.readUint(pos) == 2160
+    discard peer.event(3, 2)
+    discard peer.event(7, 0) # logical position
+    discard peer.event(7, 3) # name
+    discard peer.event(7, 4) # description
+    let logical = peer.event(7, 1)
+    pos = HeaderSize
+    check logical.readUint(pos) == 2560
+    check logical.readUint(pos) == 1440
+    discard peer.event(3, 2) # completes the xdg-output transaction
+    pos = HeaderSize
+    check peer.event(8, 2).readUint(pos) == 2
+    discard peer.event(8, 3) # preferred buffer transform
+    pos = HeaderSize
+    check peer.event(9, 0).readUint(pos) == 180
+
+    display.setOutputScale(240)
+    peer.exchange(display)
+    let resized = peer.event(7, 1)
+    pos = HeaderSize
+    check resized.readUint(pos) == 1920
+    check resized.readUint(pos) == 1080
+    discard peer.event(3, 2)
+    pos = HeaderSize
+    check peer.event(9, 0).readUint(pos) == 240
+    check peer.peekHeader().isNone
+
+    display.setOutputMode(1920, 1080, 59_940)
+    peer.exchange(display)
+    let smaller = peer.event(7, 1)
+    pos = HeaderSize
+    check smaller.readUint(pos) == 960
+    check smaller.readUint(pos) == 540
+    let smallerMode = peer.event(3, 1)
+    pos = HeaderSize
+    check smallerMode.readUint(pos) == 3
+    check smallerMode.readUint(pos) == 1920
+    check smallerMode.readUint(pos) == 1080
+    check smallerMode.readUint(pos) == 59_940
+    discard peer.event(3, 2)
+    check peer.peekHeader().isNone
+
   test "publish logical output size and close updates on the versioned done event":
     for (managerVersion, outputVersion) in [
       (1'u32, 1'u32), (2'u32, 2'u32), (3'u32, 1'u32), (3'u32, 2'u32)

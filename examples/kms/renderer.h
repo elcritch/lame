@@ -42,7 +42,7 @@ void lame_renderer_draw(struct lame_renderer *renderer, const struct lame_image 
                         int32_t scale, int32_t transform);
 /* Source bounds are normalized in transformed texture coordinates. Zero width uses buffer scale. */
 void lame_renderer_draw_surface(struct lame_renderer *renderer, const struct lame_image *image,
-                                int64_t x, int64_t y, int32_t width, int32_t height,
+                                int64_t x, int64_t y, int64_t width, int64_t height,
                                 int32_t scale, int32_t transform, uint32_t opacity,
                                 double source_x, double source_y,
                                 double source_width, double source_height);

@@ -1,6 +1,7 @@
 ## Load the standalone compositor's cursor shapes without an X server.
 
 {.feature: "lenientnils".}
+{.passC: "-Iexamples".}
 
 import std/envvars
 import lame/[server, shm]
@@ -16,6 +17,19 @@ proc loadImage(
 
 proc destroy(image: ptr XcursorImage) {.importc: "XcursorImageDestroy".}
 {.pop.}
+
+proc cursorPixel(
+  x, y: cint
+): uint32 {.importc: "lame_cursor_pixel", header: "kms/cursor.h", cdecl, raises: [].}
+
+proc defaultCursorImage(): CursorImage =
+  const width = 8
+  const height = 16
+  var pixels = newSeq[uint32](width * height)
+  for y in 0 ..< height:
+    for x in 0 ..< width:
+      pixels[y * width + x] = cursorPixel(cint(x), cint(y))
+  CursorImage(frame: ShmFrame(width: width, height: height, pixels: move(pixels)))
 
 # CSS names first, followed by conventional Xcursor aliases.
 const names: array[CursorShapeCount, tuple[css, legacy: string]] = [
@@ -89,7 +103,7 @@ proc loadCursor(theme: string, index: int, size: cint): CursorImage =
     hotspotY: int32(image.yhot),
   )
 
-proc loadCursorTheme*(): CursorTheme =
+proc loadCursorTheme*(useBuiltIn = false): CursorTheme =
   let size = cursorSize(getEnv("XCURSOR_SIZE"))
   let requested = getEnv("XCURSOR_THEME")
   var theme = if requested.len > 0: requested else: "default"
@@ -101,3 +115,5 @@ proc loadCursorTheme*(): CursorTheme =
   if result[0].frame.width > 0:
     for i in 1 ..< result.len:
       result[i] = loadCursor(theme, i, size)
+  elif useBuiltIn:
+    result[0] = defaultCursorImage()

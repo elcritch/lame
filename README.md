@@ -143,6 +143,12 @@ LIBSEAT_BACKEND=seatd build/lame-standalone --drm /dev/dri/card0 \
   --input /dev/input/eventN --input /dev/input/eventM
 ```
 
+Set `--scale 1.5` for fractional display scaling or `--scale 2` for integer scaling.
+For example, `--mode 3840x2160@60 --scale 1.5` keeps the 3840×2160 scanout and gives
+clients a 2560×1440 logical desktop. Clients using the fractional scale protocol
+receive the selected factor. Clients using integer buffer scaling receive the
+next whole factor when the configured scale is fractional. The default scale is 1.
+
 The backend logs the selected mode and CRTC, page flips, and the restoration result. When the seat is deactivated, LAME keeps client connections open and reopens the display and input devices on return.
 
 LAME keeps windows and client connections when the connector disconnects. Frame callbacks
@@ -203,3 +209,9 @@ build/lame-headless --xdg-shell "$runtime_dir/wayland-lame"
 ```
 
 Embedders can pass `experimentalXdgShell = true` to `newDisplayServer` and call `repaint(timeMs)` from their repaint loop. Call `compose()` to retrieve an independent premultiplied ARGB snapshot. Set `enableInput = true` and `manageWindows = true` to feed seat events and enable cascading, click-to-raise, and pointer-driven moves and resizes. Each popup stays above its parent within the same stacking group. The prototype supports non-grabbing popups and positioner constraints.
+
+The dimensions passed to `newDisplayServer` and `setOutputMode` are framebuffer
+pixels. Use `outputScale = 180` or `setOutputScale(180)` for 1.5× scaling.
+`outputGeometry()` reports the physical mode and logical size. Feed pointer
+positions to `sendInput` in logical coordinates and use the physical pixel
+dimensions for `compose()`, `composeCursor()`, and texture render targets.

@@ -23,8 +23,8 @@ type
 
   DrawImage* = proc(
     context, image: pointer,
-    x, y: int64,
-    width, height, scale, transform: int32,
+    x, y, width, height: int64,
+    scale, transform: int32,
     source: TextureRegion,
     opacity: uint32,
   ) {.nimcall, raises: [].}
@@ -110,8 +110,8 @@ func dimensions*(image: RenderImage): tuple[width, height: int] =
 proc drawImage*(
     renderer: Renderer,
     image: RenderImage,
-    x, y: int64,
-    width, height, scale, transform: int32,
+    x, y, width, height: int64,
+    scale, transform: int32,
     source: TextureRegion,
     opacity: uint32,
 ) =

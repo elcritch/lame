@@ -13,7 +13,10 @@ when not defined(nimony):
 include ./private/errorpragmas
 import ./private/oscompat
 import
-  ./private/[client, displaysocket, presentation, rendering, scene, seat, seatrouter]
+  ./private/[
+    client, displaysocket, outputgeometry, presentation, rendering, scene, seat,
+    seatrouter,
+  ]
 import ./[input, shm, transport]
 from ./wire import WireFixed
 import ./private/textinput
@@ -22,6 +25,7 @@ export
   SurfaceCommit, CommitHandler, PresentationSample, CursorImage, CursorTheme,
   CursorOverlay, CursorShapeCount
 export input
+export OutputGeometry, OutputScaleUnit, physicalDamage, logicalPointer, physicalPointer
 export TextInputUpdate, TextInputBatch
 
 type DisplayServer* = ref object
@@ -43,6 +47,7 @@ proc newDisplayServer*(
     experimentalXdgShell = false,
     enableInput = false,
     manageWindows = false,
+    outputScale: uint32 = OutputScaleUnit,
 ): DisplayServer {.lameRaises.} =
   ## Listens at an absolute socket path in an existing private runtime directory.
   ## `onCommit` runs inside `step` and observes copied attachments, including
@@ -53,12 +58,13 @@ proc newDisplayServer*(
   ## so applications can map surfaces that receive focus.
   ## `manageWindows` cascades new toplevels and enables click-to-raise and
   ## pointer-driven move and resize when a seat is available.
+  ## `width` and `height` are framebuffer pixels. `outputScale` is in 120ths.
   if int64(width) > high(int32) or int64(height) > high(int32):
     failWire("output dimensions exceed the Wayland integer range")
+  let geometry = initOutputGeometry(int32(width), int32(height), 60_000, outputScale)
   let server = DisplayServer(
     endpoint: openDisplaySocket(socketPath),
-    scene:
-      Scene(width: int32(width), height: int32(height), manageWindows: manageWindows),
+    scene: Scene(output: geometry, manageWindows: manageWindows),
     toplevels: ToplevelRegistry(),
     onCommit: onCommit,
     experimentalXdgShell: experimentalXdgShell,
@@ -374,37 +380,67 @@ func canCompose(width, height: int): bool =
   width <= MaxShmDimension and height <= MaxShmDimension and
     int64(width) * int64(height) <= MaxShmFrameBytes div sizeof(uint32)
 
+func outputGeometry*(server: DisplayServer): OutputGeometry =
+  ## Reports the current physical mode, logical size, and configured scale.
+  server.scene.output
+
+proc setOutputGeometry(server: DisplayServer, geometry: OutputGeometry) {.lameRaises.} =
+  let scene = server.scene
+  let previous = scene.output
+  if previous == geometry:
+    return
+  let resized =
+    geometry.logicalWidth != previous.logicalWidth or
+    geometry.logicalHeight != previous.logicalHeight
+  let modeChanged =
+    geometry.modeWidth != previous.modeWidth or
+    geometry.modeHeight != previous.modeHeight or
+    geometry.refreshMilliHz != previous.refreshMilliHz
+  let scaleChanged = geometry.scale != previous.scale
+  let integerScaleChanged = geometry.integerScale() != previous.integerScale()
+  scene.setMode(geometry)
+  server.layoutDesktop(notifyWindows = false)
+  for i in 0 ..< server.clients.len:
+    server.clients[i].outputModeChanged(
+      resized, modeChanged, scaleChanged, integerScaleChanged
+    )
+  if server.seat != nil:
+    refreshInput(scene, server.seat, server.clients)
+
 proc setOutputMode*(
     server: DisplayServer, width, height: Positive, refreshMilliHz: Natural = 60_000
 ) {.lameRaises.} =
-  ## Changes the logical output in place and notifies existing wl_output
-  ## resources. Mapped surfaces, buffers, and pending frame callbacks survive.
+  ## Changes the physical mode and notifies existing output resources.
+  ## Mapped surfaces, buffers, and pending frame callbacks survive.
   if server.endpoint.fd < 0:
     failWire("display is closed")
   if server.stepping:
     failWire("cannot change output mode during a display step")
   if not canCompose(width, height) or int64(refreshMilliHz) > high(int32):
     failWire("invalid output mode")
-  let scene = server.scene
-  if width == int(scene.width) and height == int(scene.height) and
-      refreshMilliHz == int(scene.refreshMilliHz):
-    return
-  let resized = width != int(scene.width) or height != int(scene.height)
-  scene.setMode(int32(width), int32(height), int32(refreshMilliHz))
-  server.layoutDesktop(notifyWindows = false)
-  for i in 0 ..< server.clients.len:
-    server.clients[i].outputModeChanged(resized)
-  if server.seat != nil:
-    refreshInput(scene, server.seat, server.clients)
+  server.setOutputGeometry(
+    initOutputGeometry(
+      int32(width), int32(height), int32(refreshMilliHz), server.scene.output.scale
+    )
+  )
+
+proc setOutputScale*(server: DisplayServer, scale: uint32) {.lameRaises.} =
+  ## Changes the logical size and preferred buffer scales. `scale` is in 120ths.
+  if server.endpoint.fd < 0 or server.stepping:
+    failWire("change output scale on an open display outside step")
+  let mode = server.scene.output
+  server.setOutputGeometry(
+    initOutputGeometry(mode.modeWidth, mode.modeHeight, mode.refreshMilliHz, scale)
+  )
 
 proc compose*(server: DisplayServer, includeCursor = false): ShmFrame {.lameRaises.} =
-  ## Returns an independent, output-sized snapshot of the mapped surfaces.
+  ## Returns an independent snapshot of the mapped surfaces in framebuffer pixels.
   ## Uncovered pixels are transparent. Toplevels are stacked in mapping order.
   ## With `includeCursor`, composites the current client cursor on top.
   if server.endpoint.fd < 0:
     failWire("display is closed")
-  let width = server.scene.width
-  let height = server.scene.height
+  let width = server.scene.output.modeWidth
+  let height = server.scene.output.modeHeight
   if not canCompose(width, height):
     failWire("output exceeds the framebuffer size limit")
   server.scene.compose(includeCursor)
@@ -458,10 +494,10 @@ func cursorRevision*(server: DisplayServer): uint64 =
   server.scene.cursorRevision
 
 proc composeCursor*(server: DisplayServer): CursorOverlay {.lameRaises.} =
-  ## Returns the cursor overlay for a CPU backend, independently of the scene.
+  ## Returns the cursor overlay in framebuffer pixels, independently of the scene.
   if server.endpoint.fd < 0:
     failWire("display is closed")
-  if not canCompose(server.scene.width, server.scene.height):
+  if not canCompose(server.scene.output.modeWidth, server.scene.output.modeHeight):
     failWire("output exceeds the framebuffer size limit")
   server.scene.composeCursor()
 
