@@ -25,6 +25,8 @@ when defined(lameLiveVnc):
   import ./vnc/livemirror
 when defined(lameScreenshotPortal):
   import ./portal/screenshotportal
+when defined(lameWindowManager):
+  import lame/windowmanager
 include ../src/lame/private/errorpragmas
 
 type
@@ -61,7 +63,7 @@ type
 
   Configuration = object
     card, connector, mode, socket, outputControl: string
-    vncSocket: string
+    vncSocket, windowManagerSocket: string
     clipboardManager, sessionLocker, inputMethod, captureHelper, portalGrim: string
     devices, clipboardArgs, lockerArgs, inputMethodArgs, captureArgs: seq[string]
     lockOnStart: bool
@@ -190,7 +192,8 @@ const usage =
   "[--input-method absolute-path] [--input-method-arg argument] " &
   "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start] " &
   "[--capture-helper absolute-path] [--capture-arg argument] " &
-  "[--screenshot-portal absolute-grim-path] [--vnc-socket absolute-path]"
+  "[--screenshot-portal absolute-grim-path] [--vnc-socket absolute-path] " &
+  "[--window-manager-socket absolute-path]"
 
 let SIGUSR1 {.importc, header: "<signal.h>".}: cint
 
@@ -296,6 +299,15 @@ proc configuration(): Configuration {.lameRaises.} =
       else:
         failWire(
           "Build with -d:lameScreenshotPortal and gio-2.0 to enable the screenshot portal."
+        )
+    of "--window-manager-socket":
+      when defined(lameWindowManager):
+        if result.windowManagerSocket.len != 0 or value.len == 0 or value[0] != '/':
+          failWire("Specify one absolute window manager socket path.")
+        result.windowManagerSocket = value
+      else:
+        failWire(
+          "Build with -d:lameWindowManager to enable the external window manager."
         )
     of "--input":
       for existing in result.devices:
@@ -555,6 +567,14 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   )
   defer:
     display.close()
+  when defined(lameWindowManager):
+    let manager: WindowManagerHost =
+      if config.windowManagerSocket.len == 0:
+        nil
+      else:
+        openWindowManager(config.windowManagerSocket)
+    defer:
+      manager.close()
   display.enableRelativePointer()
   display.enablePointerGestures()
   display.enableIdleNotifications()
@@ -717,6 +737,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       session.setLock(display.sessionLocked(), display.sessionLockFrame())
       when defined(lameLiveVnc):
         mirror.setLock(display.sessionLocked())
+    when defined(lameWindowManager):
+      manager.step(display)
     let lockedFrame = session.takeLockFrame()
     if lockedFrame != 0:
       display.confirmSessionLock(lockOutput, lockedFrame)

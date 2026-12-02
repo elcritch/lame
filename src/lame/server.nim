@@ -519,6 +519,13 @@ proc managedWindows*(server: DisplayServer): seq[ManagedWindow] =
     return @[]
   server.toplevels.mappedWindows()
 
+proc windowWorkArea*(server: DisplayServer): Rect =
+  ## Global logical work area of the primary output, after reserving panel space.
+  if server.endpoint.fd >= 0 and not server.scene.sessionLocked and
+      server.scene.primaryOutput() != nil:
+    return server.scene.workArea()
+  Rect()
+
 proc placeWindow*(
     server: DisplayServer, id: uint64, bounds: Rect
 ): bool {.lameRaises.} =

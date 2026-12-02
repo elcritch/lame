@@ -21,10 +21,75 @@ parent. Superseding a pending placement prevents an older acknowledgment
 from moving the window back. While the session is locked the inventory is
 empty and placement requests return false.
 
-Run `atlas rep atlas.lock` to fetch the tested Nimony-compatible cborious revision. A host can
-`import lame/windowcbor` and call `encodeWindowInventory(display.managedWindows())`.
+Run `atlas --project:. rep atlas.lock` to fetch the tested Nimony-compatible cborious
+revision. A host can `import lame/windowcbor` and call
+`encodeWindowInventory(display.managedWindows())`.
 `decodeWindowInventory(data)` reads the resulting array of canonical CBOR maps.
 Run `nimony c -r --outdir:build tests/wm/twindowcbor.nim` to check the round-trip.
+
+### Run the external tiler
+
+LAME can serve a private window manager socket alongside its Wayland socket.
+Build `examples/headless.nim` or `examples/standalone.nim` with
+`-d:lameWindowManager` and pass `--window-manager-socket` with an absolute path
+in a user-owned directory with mode `0700`. The manager socket has mode `0600`.
+One manager connects at a time. The host keeps the windows, their placements,
+and the Wayland connections alive when the manager exits.
+
+```sh
+atlas --project:. rep atlas.lock
+mkdir -p build
+nimony c -d:lameWindowManager -o:build/lame-headless examples/headless.nim
+nimony c -o:build/lame-tiler examples/tiler.nim
+runtime=$(mktemp -d /tmp/lame-wm.XXXXXX)
+printf 'Runtime directory is %s\n' "$runtime"
+build/lame-headless --window-manager-socket "$runtime/wm" "$runtime/wayland"
+```
+
+In another terminal, set `runtime` to the printed directory and run
+`build/lame-tiler "$runtime/wm"`. Launch Wayland apps with
+`XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=wayland`. The tiler polls the
+snapshot, uses the primary output's logical work area, and splits it into two
+columns for the two oldest mapped windows without parents. One window gets the
+full work area. The tiler respects client size limits and can be exited and
+started again while the applications keep running.
+
+Embedders can `import lame/windowmanager`, call `openWindowManager(path)`, and
+call `manager.step(display)` after each `display.step()` with a short timeout.
+Close the endpoint with `manager.close()`. Managers can use
+`connectWindowManager(path)`, `snapshot()` and `place(revision, id, bounds)`.
+
+### Private window manager protocol v1
+
+Messages travel over a Unix stream socket. Each frame consists of an unsigned
+32-bit big-endian payload length and one definite-length CBOR array. Requests
+are limited to 128 bytes and replies to 4 MiB. Send one request at a time and
+read its reply before sending another. Each message starts with the version and
+opcode.
+
+| Direction | CBOR array | Meaning |
+| --- | --- | --- |
+| Manager to host | `[1, 0]` | Request a snapshot. |
+| Host to manager | `[1, 0, revision, locked, workArea, windows]` | Current snapshot. `workArea` is `[x, y, width, height]` in global logical coordinates. `windows` is the canonical CBOR inventory described above. |
+| Manager to host | `[1, 1, revision, windowId, [x, y, width, height]]` | Request one placement using a revision from this connection. |
+| Host to manager | `[1, 1, status]` | `0` accepted, `1` stale revision, `2` unavailable window or geometry, `3` locked. |
+
+Each window map contains unsigned `id` and `parentId`, text `title` and `appId`,
+an integer `bounds` map with `x`, `y`, `width` and `height`, and integer
+`minWidth`, `minHeight`, `maxWidth` and `maxHeight` size limits. A `parentId` of
+zero means no mapped parent. A zero size limit means the client left it unset.
+
+Revisions change with the inventory, work area, and lock transitions. Placement
+requires the last revision returned to the manager to still be current. The
+compositor evaluates each placement independently. An accepted placement takes
+effect when the client acknowledges its configure and commits its surface.
+While locked, the snapshot contains an empty inventory and a zero work area.
+Malformed frames and unsupported versions close the manager connection.
+
+Run the protocol and lock regressions with
+`nimony c -r --outdir:build tests/wm/twindowmanager.nim`. To check crash recovery
+with two Wayland terminals and their live PTYs, install Foot and run
+`python3 tests/wm/restart.py build/lame-headless build/lame-tiler`.
 
 ## Wayland client protocols
 
