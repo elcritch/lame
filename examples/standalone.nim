@@ -17,6 +17,7 @@ from std/posix/posix import O_RDONLY
 import lame/[server, shm, wire]
 import lame/private/[oscompat, posixcompat]
 import ./kms/[cursortheme, renderer]
+import ./waylandhelper
 include ../src/lame/private/errorpragmas
 
 type
@@ -50,7 +51,9 @@ type
 
   Configuration = object
     card, connector, mode, socket, outputControl: string
-    devices: seq[string]
+    clipboardManager, sessionLocker: string
+    devices, clipboardArgs, lockerArgs: seq[string]
+    lockOnStart: bool
 
   InputState = object
     capabilities: uint32
@@ -141,14 +144,21 @@ proc statDevice(
 const usage =
   "Usage: lame-standalone --drm /dev/dri/card0 [--connector DP-3] " &
   "[--mode 1920x1080[@60]] [--output-control path] " &
-  "[--input /dev/input/eventN] [--socket path]"
+  "[--input /dev/input/eventN] [--socket path] " &
+  "[--clipboard-manager absolute-path] [--clipboard-arg argument] " &
+  "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start]"
 
-var stopping, reloadRequested: Sig_atomic
+let SIGUSR1 {.importc, header: "<signal.h>".}: cint
+
+var stopping, reloadRequested, lockRequested: Sig_atomic
 proc stop(sig: cint) {.noconv.} =
   volatileStore(addr stopping, Sig_atomic(1))
 
 proc reload(sig: cint) {.noconv.} =
   volatileStore(addr reloadRequested, Sig_atomic(1))
+
+proc requestLock(sig: cint) {.noconv.} =
+  volatileStore(addr lockRequested, Sig_atomic(1))
 
 proc configuration(): Configuration {.lameRaises.} =
   result = Configuration()
@@ -157,6 +167,10 @@ proc configuration(): Configuration {.lameRaises.} =
     let option = paramStr(i)
     if option == "--help" or option == "-h":
       quit usage, 0
+    if option == "--lock-on-start":
+      result.lockOnStart = true
+      inc i
+      continue
     inc i
     if i > paramCount():
       failWire(usage)
@@ -178,6 +192,18 @@ proc configuration(): Configuration {.lameRaises.} =
       if result.outputControl.len != 0 or value.len == 0 or '\0' in value:
         failWire("Specify one output control file.")
       result.outputControl = value
+    of "--clipboard-manager":
+      if result.clipboardManager.len != 0 or value.len == 0 or value[0] != '/':
+        failWire("Specify one absolute clipboard manager executable path.")
+      result.clipboardManager = value
+    of "--clipboard-arg":
+      result.clipboardArgs.add(value)
+    of "--session-locker":
+      if result.sessionLocker.len != 0 or value.len == 0 or value[0] != '/':
+        failWire("Specify one absolute session locker executable path.")
+      result.sessionLocker = value
+    of "--locker-arg":
+      result.lockerArgs.add(value)
     of "--input":
       for existing in result.devices:
         if existing == value:
@@ -193,6 +219,12 @@ proc configuration(): Configuration {.lameRaises.} =
 
   if result.card.len == 0:
     failWire(usage)
+  if result.clipboardManager.len == 0 and result.clipboardArgs.len != 0:
+    failWire("Clipboard arguments require a clipboard manager.")
+  if result.sessionLocker.len == 0 and (
+    result.lockerArgs.len != 0 or result.lockOnStart
+  ):
+    failWire("Locker arguments and --lock-on-start require a session locker.")
   if result.socket.len == 0:
     let runtime = getEnv("XDG_RUNTIME_DIR")
     if runtime.len == 0:
@@ -412,6 +444,20 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   var refreshMilliHz = 0'u32
   session.outputMode(outputWidth, outputHeight, refreshMilliHz)
   display.applyOutputMode(outputWidth, outputHeight, refreshMilliHz)
+  var clipboardManager = WaylandHelper()
+  defer:
+    clipboardManager.terminate()
+  if config.clipboardManager.len != 0:
+    display.attachClipboardManager(
+      clipboardManager.launch(config.clipboardManager, socketPath, config.clipboardArgs)
+    )
+  var locker = WaylandHelper()
+  defer:
+    locker.terminate()
+  if config.lockOnStart:
+    display.attachSessionLocker(
+      locker.launch(config.sessionLocker, socketPath, config.lockerArgs)
+    )
   echo "WAYLAND_DISPLAY=", socketPath
   stdout.flushFile()
   let start = getMonoTime()
@@ -425,6 +471,20 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   var input = InputState()
   var sessionGeneration = session.generation()
   while volatileLoad(addr stopping) == Sig_atomic(0):
+    if clipboardManager.reap():
+      stderr.writeLine("Clipboard manager exited")
+    if locker.reap():
+      stderr.writeLine("Session locker exited")
+    if volatileLoad(addr lockRequested) != Sig_atomic(0):
+      volatileStore(addr lockRequested, Sig_atomic(0))
+      if not locker.running():
+        try:
+          display.attachSessionLocker(
+            locker.launch(config.sessionLocker, socketPath, config.lockerArgs)
+          )
+        except LameError as err:
+          locker.terminate()
+          stderr.writeLine(err.msg)
     if volatileLoad(addr reloadRequested) != Sig_atomic(0):
       volatileStore(addr reloadRequested, Sig_atomic(0))
       session.reloadOutput(config.outputControl)
@@ -544,6 +604,8 @@ proc run() {.lameRaises.} =
   discard signal(SIGTERM, stop)
   if config.outputControl.len != 0:
     discard signal(SIGHUP, reload)
+  if config.sessionLocker.len != 0:
+    discard signal(SIGUSR1, requestLock)
   let session = createSession(
     config.card.toCString, config.connector.toCString, config.mode.toCString
   )

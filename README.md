@@ -159,6 +159,26 @@ build/lame-standalone --drm /dev/dri/card0 \
 WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-standalone" build/simple-shm
 ```
 
+Pass `--clipboard-manager` with the absolute path to a foreground clipboard
+manager that supports `ext-data-control-v1`. Each `--clipboard-arg` supplies one
+argument. For example, with `wl-clip-persist` 0.5.0 installed at this path, add
+`--clipboard-manager /usr/local/bin/wl-clip-persist --clipboard-arg --clipboard --clipboard-arg both`
+to keep both selections available after their original sources exit.
+LAME gives the manager a private Wayland connection with selection access
+independent of focus. [wl-clip-persist](https://github.com/Linus789/wl-clip-persist/tree/v0.5.0)
+
+Pass `--session-locker` with the absolute path to a foreground
+`ext-session-lock-v1` locker that authenticates the user. Each `--locker-arg`
+supplies one argument. Signal the compositor with `kill -USR1 "$lame_pid"`
+to launch the locker or to replace an exited locker after a crash. Add
+`--lock-on-start` to launch it during startup. The compositor locks once it
+accepts the locker’s request and acknowledges the lock after safe presentation.
+The private connection grants this process permission to unlock the session.
+
+Both helper executables receive their private connection through `WAYLAND_SOCKET`.
+This requires a native FreeBSD build or Linux with glibc 2.34 or later.
+LAME stops and reaps any configured helpers when it shuts down.
+
 Pass `--connector` to select a specific connected output, such as `DP-3`. LAME keeps the mode already active on that connector when it starts. Use `--mode NAME[@HZ]` to select an advertised mode explicitly. On FreeBSD, the text console can be using a different mode from the desktop on another virtual terminal.
 
 ```sh
