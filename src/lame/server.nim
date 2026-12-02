@@ -144,15 +144,23 @@ proc sendTextInput*(server: DisplayServer, batch: TextInputBatch) {.lameRaises.}
 
 proc updateInputMethod(server: DisplayServer) =
   let seat = server.seat
+  let input = seat.activeTextInput(server.scene)
   if seat.inputMethodClient != 0:
-    let input = seat.activeTextInput(server.scene)
     for i in 0 ..< server.clients.len:
       if server.clients[i].connected(seat.inputMethodClient):
         server.clients[i].syncInputMethod(input)
         break
-  let edits = move(seat.inputMethodEdits)
-  for i in 0 ..< edits.len:
-    server.deliverTextInput(edits[i])
+  if seat.virtualKeyboardGrabSerial != 0 and (
+    seat.inputMethodGrabGeneration == 0 or
+    seat.virtualKeyboardGrabSerial != seat.inputMethodGrabSerial
+  ):
+    server.scene.clearVirtualKeyboard(seat, server.clients)
+  let events = move(seat.inputMethodEvents)
+  for i in 0 ..< events.len:
+    if events[i].kind == inputMethodEdit:
+      server.deliverTextInput(events[i].batch)
+    else:
+      server.scene.deliverVirtualKeyboard(seat, server.clients, events[i])
 
 proc close*(server: DisplayServer) =
   ## Disconnects clients and removes the listening socket. Safe to call again.
@@ -209,6 +217,8 @@ proc attachOutputCapturePeer*(server: DisplayServer, fd: cint) {.lameRaises.} =
 
 proc attachInputMethod*(server: DisplayServer, fd: cint) {.lameRaises.} =
   ## Attaches a trusted input method to the seat using a connected Unix stream.
+  ## The connection can read field state, grab hardware keys, and send edits
+  ## or keyboard fallback to the active text field while the session is unlocked.
   ## The display takes ownership of fd, including on failure.
   server.attachClient(fd, {inputMethodCapability})
 

@@ -122,6 +122,8 @@ type
     inputMethod = "zwp_input_method_v2"
     inputMethodKeyboardGrab = "zwp_input_method_keyboard_grab_v2"
     inputMethodPopupSurface = "zwp_input_popup_surface_v2"
+    virtualKeyboardManager = "zwp_virtual_keyboard_manager_v1"
+    virtualKeyboard = "zwp_virtual_keyboard_v1"
 
   SurfaceRole = enum
     noRole
@@ -168,6 +170,9 @@ type
       inputMethodSerial: uint32
       inputMethodSerials: TextInputSerials
       inputMethodPending: TextInputBatch
+    of virtualKeyboard:
+      virtualKeymapProvided: bool
+      virtualKeymapRevision: uint64
     of relativePointer:
       relativePointerBase: Resource
     of swipeGesture, pinchGesture, holdGesture:
@@ -317,7 +322,7 @@ type
     bufferedWork*, closing*: bool
     capabilities: set[ClientCapability]
     activeLock: Resource
-    activeInputMethod: Resource
+    activeInputMethod, inputMethodGrab, inputMethodVirtualKeyboard: Resource
     captureSyncEpoch: uint64
     eof, experimentalXdgShell, idleInhibitAdvertised: bool
     mappedSurfaces, popupStack, desktopRoles: seq[Resource]
@@ -360,6 +365,7 @@ const
     pointerConstraints, xdgExporter, xdgImporter, layerShell, pointerGestures,
     textInputManager, sessionLockManager, dataControlManager,
     outputCaptureSourceManager, imageCopyCaptureManager, inputMethodManager,
+    virtualKeyboardManager,
   ]
   LockInvalidDestroy = 0'u32
   LockInvalidUnlock = 1'u32
@@ -615,7 +621,7 @@ func advertises(c: Client, kind: Kind): bool =
     c.seat != nil and dataControlCapability in c.capabilities
   of outputCaptureSourceManager, imageCopyCaptureManager:
     outputCaptureCapability in c.capabilities
-  of inputMethodManager:
+  of inputMethodManager, virtualKeyboardManager:
     c.seat != nil and inputMethodCapability in c.capabilities
   of dmaBufGlobal:
     c.scene.renderer.dmaBuf.formats.len > 0
@@ -2291,7 +2297,8 @@ proc clearOwnedResources(c: Client) =
   if c.seat != nil:
     if c.seat.inputMethodClient == c.id:
       c.seat.inputMethodClient = 0
-      c.seat.inputMethodEdits.setLen(0)
+      c.seat.inputMethodGrabGeneration = 0
+      c.seat.inputMethodEvents.setLen(0)
     if c.seat.textInputActive != nil and c.seat.textInputActive.clientId == c.id:
       c.seat.textInputActive = nil
     if c.seat.constraint != nil and c.seat.constraint.clientId == c.id:
@@ -2467,6 +2474,47 @@ proc deliverTextInput*(c: Client, batch: TextInputBatch) =
   except LameError:
     c.dropClient()
 
+proc endInputMethodGrab(c: Client) =
+  c.inputMethodGrab = nil
+  c.inputMethodVirtualKeyboard = nil
+  c.seat.inputMethodGrabGeneration = 0
+
+proc sendInputMethodKeyboard(c: Client, event: InputEvent) {.lameRaises.} =
+  let grab = c.inputMethodGrab.id
+  case event.kind
+  of keyboardKeymap:
+    c.send encodeZwpInputMethodKeyboardGrabV2Keymap(
+      grab, event.format, event.fd, event.size
+    )
+  of keyboardKey:
+    c.send encodeZwpInputMethodKeyboardGrabV2Key(
+      grab, c.seat.nextSerial(), event.time, event.code, event.state
+    )
+  of keyboardModifiers:
+    c.send encodeZwpInputMethodKeyboardGrabV2Modifiers(
+      grab,
+      c.seat.nextSerial(),
+      event.depressed,
+      event.latched,
+      event.locked,
+      event.group,
+    )
+  else:
+    discard
+
+proc grabInputMethodKeyboard*(c: Client, event: InputEvent): bool =
+  if c.closing or c.inputMethodGrab == nil:
+    return false
+  let input = c.seat.activeTextInput(c.scene)
+  if input == nil or input.update.generation != c.seat.inputMethodGrabGeneration:
+    return false
+  try:
+    c.sendInputMethodKeyboard(event)
+    true
+  except LameError:
+    c.dropClient()
+    false
+
 proc syncInputMethod*(c: Client, input: TextInputObject) =
   let ime = c.activeInputMethod
   if c.closing or ime == nil:
@@ -2478,6 +2526,7 @@ proc syncInputMethod*(c: Client, input: TextInputObject) =
       else:
         input.update
     if ime.inputMethodGeneration != 0 and ime.inputMethodGeneration != update.generation:
+      c.endInputMethodGrab()
       ime.inputMethodGeneration = 0
       ime.inputMethodSerials.forgetPending()
       ime.inputMethodPending = TextInputBatch()
@@ -3912,7 +3961,7 @@ proc handleTextInputManager(
   else:
     let req = packet.decode(decodeZwpTextInputManagerV3GetTextInput)
     discard c.nullable(req.seat, inputSeat)
-    let bound = c.register(req.id, textInput)
+    let bound = c.register(req.id, Kind.textInput)
     let input = TextInputObject(clientId: c.id, id: bound.id)
     bound.textInputObject = input
     c.textInputs.add(input)
@@ -3975,20 +4024,103 @@ proc handleInputMethod(
       let input = c.seat.activeTextInput(c.scene)
       if input != nil and ime.inputMethodSerials.resolve(req.serial, batch) and
           batch.generation == input.update.generation:
-        c.seat.inputMethodEdits.add(move(batch))
+        c.seat.inputMethodEvents.add(
+          InputMethodEvent(kind: inputMethodEdit, batch: move(batch))
+        )
   of "get_input_popup_surface":
     let req = packet.decode(decodeZwpInputMethodV2GetInputPopupSurface)
     discard c.register(req.id, inputMethodPopupSurface)
   of "grab_keyboard":
     let req = packet.decode(decodeZwpInputMethodV2GrabKeyboard)
-    discard c.register(req.keyboard, inputMethodKeyboardGrab)
+    let grab = c.register(req.keyboard, inputMethodKeyboardGrab)
+    let input = c.seat.activeTextInput(c.scene)
+    let keymap = c.seat.keymap()
+    if keymap.fd >= 0 and owned and input != nil and
+        input.update.generation == ime.inputMethodGeneration and c.inputMethodGrab == nil:
+      c.inputMethodGrab = grab
+      c.seat.inputMethodGrabGeneration = input.update.generation
+      inc c.seat.inputMethodGrabSerial
+      c.send encodeZwpInputMethodKeyboardGrabV2RepeatInfo(grab.id, 25, 600)
+      c.sendInputMethodKeyboard(keymap)
+      c.sendInputMethodKeyboard(c.seat.modifiers)
   else:
     discard packet.decode(decodeZwpInputMethodV2Destroy)
     if owned:
       c.seat.inputMethodClient = 0
-      c.seat.inputMethodEdits.setLen(0)
+      c.endInputMethodGrab()
+      c.seat.inputMethodEvents.setLen(0)
       c.activeInputMethod = nil
     c.retire(ime.id)
+
+proc notifyVirtualKeyboard(
+    c: Client, keyboard: Resource, event = InputEvent(), reset = false
+) =
+  let seat = c.seat
+  let input = seat.activeTextInput(c.scene)
+  if c.activeInputMethod == nil or seat.inputMethodGrabGeneration == 0 or input == nil or
+      seat.inputMethodGrabGeneration != input.update.generation or
+      keyboard.virtualKeymapRevision != seat.keymapRevision:
+    return
+  let current = c.inputMethodVirtualKeyboard
+  if reset:
+    if current != keyboard:
+      return
+    c.inputMethodVirtualKeyboard = nil
+  else:
+    if current != nil and current != keyboard and
+        current.virtualKeymapRevision == seat.keymapRevision:
+      return
+    c.inputMethodVirtualKeyboard = keyboard
+  seat.inputMethodEvents.add InputMethodEvent(
+    kind: inputMethodKeyboard,
+    grabSerial: seat.inputMethodGrabSerial,
+    keymapRevision: seat.keymapRevision,
+    reset: reset,
+    keyEvent: event,
+  )
+
+proc handleVirtualKeyboard(
+    c: Client, keyboard: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "keymap":
+    let req = packet.decode(decodeZwpVirtualKeyboardV1Keymap)
+    let revision =
+      if c.seat.matchesKeymap(req.format, req.size, req.fd):
+        c.seat.keymapRevision
+      else:
+        0'u64
+    if keyboard.virtualKeymapProvided and keyboard.virtualKeymapRevision != revision:
+      c.notifyVirtualKeyboard(keyboard, reset = true)
+    keyboard.virtualKeymapProvided = true
+    keyboard.virtualKeymapRevision = revision
+  of "key":
+    let req = packet.decode(decodeZwpVirtualKeyboardV1Key)
+    if not keyboard.virtualKeymapProvided:
+      fail(keyboard.id, 0, "virtual keyboard needs a keymap before key events")
+    if req.key <= 0x2ff and req.state <= 1:
+      c.notifyVirtualKeyboard(
+        keyboard,
+        InputEvent(kind: keyboardKey, time: req.time, code: req.key, state: req.state),
+      )
+  of "modifiers":
+    let req = packet.decode(decodeZwpVirtualKeyboardV1Modifiers)
+    if not keyboard.virtualKeymapProvided:
+      fail(keyboard.id, 0, "virtual keyboard needs a keymap before modifiers")
+    c.notifyVirtualKeyboard(
+      keyboard,
+      InputEvent(
+        kind: keyboardModifiers,
+        depressed: req.modsDepressed,
+        latched: req.modsLatched,
+        locked: req.modsLocked,
+        group: req.group,
+      ),
+    )
+  else:
+    discard packet.decode(decodeZwpVirtualKeyboardV1Destroy)
+    c.notifyVirtualKeyboard(keyboard, reset = true)
+    c.retire(keyboard.id)
 
 proc commitTextInput(c: Client, input: TextInputObject) =
   input.update.serial = nextTextInputSerial(input.update.serial)
@@ -4714,7 +4846,7 @@ proc handleSessionLockManager(
       c.scene.sessionLocked = true
       if c.seat != nil:
         c.seat.textInputActive = nil
-        c.seat.inputMethodEdits.setLen(0)
+        c.seat.inputMethodEvents.setLen(0)
       c.scene.lockClient = c.id
       c.scene.invalidateLockFrame()
       c.scene.sessionLockChanged()
@@ -5131,10 +5263,19 @@ proc dispatch(
     c.handleInputMethod(resource, name, packet)
   of inputMethodKeyboardGrab:
     discard packet.decode(decodeZwpInputMethodKeyboardGrabV2Release)
+    if c.inputMethodGrab == resource:
+      c.endInputMethodGrab()
     c.retire(resource.id)
   of inputMethodPopupSurface:
     discard packet.decode(decodeZwpInputPopupSurfaceV2Destroy)
     c.retire(resource.id)
+  of virtualKeyboardManager:
+    let req = packet.decode(decodeZwpVirtualKeyboardManagerV1CreateVirtualKeyboard)
+    if c.nullable(req.seat, inputSeat) == nil:
+      fail(resource.id, 0, "virtual keyboard requires a seat")
+    discard c.register(req.id, virtualKeyboard)
+  of virtualKeyboard:
+    c.handleVirtualKeyboard(resource, name, packet)
   of relativePointerManager:
     if name == "destroy":
       discard packet.decode(decodeZwpRelativePointerManagerV1Destroy)

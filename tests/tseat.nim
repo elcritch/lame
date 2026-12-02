@@ -5,6 +5,7 @@ when defined(nimony):
   import ./fixtures/nimonyposix as posix
 else:
   import std/[posix, tempfiles, unittest]
+  from lame/private/errors import failWire
   {.pragma: untypedTemplate.}
   {.pragma: lameRaises.}
 
@@ -3342,6 +3343,7 @@ suite "Wayland drag-and-drop":
 
 const
   imeManagerName = "zwp_input_method_manager_v2"
+  virtualKeyboardName = "zwp_virtual_keyboard_manager_v1"
   imeSeat = 3'u32
   imeManager = 4'u32
   imeObject = 5'u32
@@ -3387,16 +3389,15 @@ suite "Trusted Wayland input method":
       check "zwp_text_input_manager_v3" notin trusted
       check "ext_data_control_manager_v1" notin trusted
       check "ext_session_lock_manager_v1" notin trusted
-      let public = connectClient(path)
-      defer:
-        public.close()
-      check imeManagerName notin public.discover(display)
-      public.bindGlobal(trusted.globalId(imeManagerName), imeManagerName, 3)
-      public.exchange(display)
-      let denial = public.event(1, 0)
+      for manager in [imeManagerName, virtualKeyboardName]:
+        let public = connectClient(path)
+        defer:
+          public.close()
+        check manager notin public.discover(display)
+        public.bindGlobal(trusted.globalId(manager), manager, 3)
+        public.exchange(display)
+        public.expectDisplayError(2, 0)
       var pos = HeaderSize
-      check denial.readUint(pos) == 2
-      check denial.readUint(pos) == 0
       ime.bindInputMethod(display, trusted)
       let notice = ime.event(2, 0)
       pos = HeaderSize
@@ -3527,3 +3528,253 @@ suite "Trusted Wayland input method":
       upper.exchange(display)
       discard upper.takeTextEvent(1)
       check display.textInputUpdate().generation == 0
+
+const
+  imeGrab = 6'u32
+  virtualManager = 7'u32
+  virtualObject = 8'u32
+
+proc expectKey(
+    peer: Transport, objectId: uint32, opcode: uint16, time, key, state: uint32
+) {.lameRaises.} =
+  let bytes = peer.event(objectId, opcode)
+  var pos = HeaderSize
+  check bytes.readUint(pos) != 0
+  check bytes.readUint(pos) == time
+  check bytes.readUint(pos) == key
+  check bytes.readUint(pos) == state
+
+proc copyGrabKeymap(
+    ime: Transport, display: DisplayServer, grab: uint32
+) {.lameRaises.} =
+  let repeat = ime.event(grab, 3)
+  var pos = HeaderSize
+  check repeat.readUint(pos) == 25
+  check repeat.readUint(pos) == 600
+  let keymap = ime.popMessage(1).get()
+  defer:
+    keymap.closeFds()
+  let header = keymap.bytes.peekHeader().get()
+  check header.objectId == grab and header.opcode == 0
+  pos = HeaderSize
+  check keymap.bytes.readUint(pos) == 1
+  check keymap.bytes.readUint(pos) == 4
+  discard ime.event(grab, 2)
+  ime.request(virtualObject, 0, [1'u32, 4], [keymap.fds()[0]])
+  ime.exchange(display)
+
+template withMethodKeyboard(
+    display, path, ime, app, body: untyped
+) {.untypedTemplate.} =
+  withSeatOutput(display, path, 240, 180, true):
+    let caps = SeatPointer or SeatKeyboard
+    display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
+    let ime = display.connectInputMethod()
+    defer:
+      ime.close()
+    let globals = ime.discover(display)
+    ime.bindInputMethod(display, globals)
+    discard ime.event(2, 0)
+    let app = connectClient(path)
+    defer:
+      app.close()
+    display.installKeymap()
+    app.mapWindow(display, 120, caps, 100, bindTextInput = true)
+    app.readKeymap()
+    display.sendInput(point(pointerEnter, 10, 10))
+    display.sendInput(InputEvent(kind: keyboardEnter))
+    app.receive(display)
+    discard app.takeTextEvent(0)
+    app.request(16, 1)
+    app.request(16, 7)
+    app.exchange(display)
+    ime.receive(display)
+    discard ime.event(imeObject, 0)
+    discard ime.event(imeObject, 3)
+    discard ime.event(imeObject, 5)
+    ime.request(imeObject, 5, [imeGrab])
+    ime.bindGlobal(
+      globals.globalId(virtualKeyboardName), virtualKeyboardName, virtualManager
+    )
+    ime.request(virtualManager, 0, [imeSeat, virtualObject])
+    ime.exchange(display)
+    ime.copyGrabKeymap(display, imeGrab)
+    body
+
+suite "Trusted Wayland input method keyboard":
+  test "grabs hardware keys and sends virtual fallback only to the focused application":
+    withMethodKeyboard(display, path, ime, app):
+      display.sendInput(InputEvent(kind: keyboardKey, time: 23, code: 30, state: 1))
+      ime.receive(display)
+      ime.expectKey(imeGrab, 1, 23, 30, 1)
+      app.receive(display)
+      check app.peekHeader().isNone
+      ime.request(virtualObject, 1, [23'u32, 30, 1])
+      ime.exchange(display)
+      app.receive(display)
+      app.expectKey(keyboardId, 3, 23, 30, 1)
+      check ime.peekHeader().isNone
+      display.sendInput(InputEvent(kind: keyboardKey, time: 24, code: 30, state: 0))
+      ime.receive(display)
+      ime.expectKey(imeGrab, 1, 24, 30, 0)
+      ime.request(virtualObject, 1, [24'u32, 30, 0])
+      ime.exchange(display)
+      app.receive(display)
+      app.expectKey(keyboardId, 3, 24, 30, 0)
+      check ime.peekHeader().isNone
+
+      ime.request(virtualObject, 2, [1'u32, 0, 0, 0])
+      ime.request(virtualObject, 1, [25'u32, 31, 1])
+      ime.exchange(display)
+      app.receive(display)
+      discard app.event(keyboardId, 4)
+      app.expectKey(keyboardId, 3, 25, 31, 1)
+      app.request(16, 2)
+      app.request(16, 7)
+      app.exchange(display)
+      ime.receive(display)
+      discard ime.event(imeObject, 1)
+      discard ime.event(imeObject, 5)
+      app.expectKey(keyboardId, 3, 25, 31, 0)
+      let modifiers = app.event(keyboardId, 4)
+      var pos = HeaderSize + 4
+      check modifiers.readUint(pos) == 0
+
+      ime.request(virtualObject, 1, [26'u32, 32, 1])
+      ime.exchange(display)
+      app.receive(display)
+      check app.peekHeader().isNone
+      display.sendInput(InputEvent(kind: keyboardKey, time: 27, code: 33, state: 1))
+      app.receive(display)
+      app.expectKey(keyboardId, 3, 27, 33, 1)
+      ime.receive(display)
+      check ime.peekHeader().isNone
+
+  test "releases held virtual keys and invalidates queued fallback when a grab is replaced":
+    withMethodKeyboard(display, path, ime, app):
+      ime.request(virtualObject, 1, [23'u32, 30, 1])
+      ime.exchange(display)
+      app.receive(display)
+      app.expectKey(keyboardId, 3, 23, 30, 1)
+
+      const newGrab = 9'u32
+      ime.request(virtualObject, 1, [24'u32, 31, 1])
+      ime.request(imeGrab, 0)
+      ime.request(imeObject, 5, [newGrab])
+      ime.exchange(display)
+      check ime.expectWord(1, 1) == imeGrab
+      ime.copyGrabKeymap(display, newGrab)
+      app.receive(display)
+      app.expectKey(keyboardId, 3, 23, 30, 0)
+      check app.peekHeader().isNone
+      ime.request(virtualObject, 1, [25'u32, 32, 1])
+      ime.exchange(display)
+      app.receive(display)
+      app.expectKey(keyboardId, 3, 25, 32, 1)
+
+  test "releases virtual keys when the helper supplies a mismatched keymap":
+    withMethodKeyboard(display, path, ime, app):
+      ime.request(virtualObject, 1, [23'u32, 30, 1])
+      ime.exchange(display)
+      app.receive(display)
+      app.expectKey(keyboardId, 3, 23, 30, 1)
+
+      let (file, keymapPath) = createTempFile("lame-virtual-keymap-", ".bin")
+      defer:
+        file.close()
+      removeFile(keymapPath)
+      let invalid = ['b', 'a', 'd', char(0)]
+      require file.writeBuffer(addr invalid[0], invalid.len) == invalid.len
+      file.flushFile()
+      ime.request(virtualObject, 0, [1'u32, 4], [getFileHandle(file)])
+      ime.request(virtualObject, 1, [24'u32, 31, 1])
+      ime.exchange(display)
+      app.receive(display)
+      app.expectKey(keyboardId, 3, 23, 30, 0)
+      check app.peekHeader().isNone
+
+  test "retains physical window switching while an input method grabs the keyboard":
+    withMethodKeyboard(display, path, ime, app):
+      let other = connectClient(path)
+      defer:
+        other.close()
+      other.mapWindow(
+        display, 120, SeatPointer or SeatKeyboard, 100, bindKeyboard = true
+      )
+      other.readKeymap()
+      app.receive(display)
+      check app.seatEvents().keyboardLeave == 0
+      display.sendInput(InputEvent(kind: keyboardKey, time: 23, code: 56, state: 1))
+      ime.receive(display)
+      ime.expectKey(imeGrab, 1, 23, 56, 1)
+      display.sendInput(InputEvent(kind: keyboardKey, time: 24, code: 15, state: 1))
+      app.receive(display)
+      check app.seatEvents().keyboardLeave == core
+      other.receive(display)
+      check other.seatEvents().keyboardEnter == core
+      ime.receive(display)
+      discard ime.event(imeObject, 1)
+      discard ime.event(imeObject, 5)
+      check ime.peekHeader().isNone
+
+  test "ends the grab and ignores commit and keyboard requests on session lock":
+    withMethodKeyboard(display, path, ime, app):
+      ime.request(virtualObject, 1, [23'u32, 30, 1])
+      ime.exchange(display)
+      app.receive(display)
+      app.expectKey(keyboardId, 3, 23, 30, 1)
+
+      var pair = default(array[2, cint])
+      require socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0
+      display.attachSessionLocker(pair[0])
+      let locker = newTransport(pair[1])
+      defer:
+        locker.close()
+      const lockInterface = "ext_session_lock_manager_v1"
+      let lockerGlobals = locker.discover(display)
+      locker.bindGlobal(lockerGlobals.globalId(lockInterface), lockInterface, 3)
+      locker.request(3, 1, [4'u32])
+      locker.exchange(display)
+      check display.sessionLocked()
+      ime.receive(display)
+      discard ime.event(imeObject, 1)
+      discard ime.event(imeObject, 5)
+      app.receive(display)
+      let events = app.seatEvents()
+      check events.keyboardLeave == core
+      check events.keys == 0
+
+      display.sendInput(InputEvent(kind: keyboardKey, time: 24, code: 31, state: 1))
+      ime.request(virtualObject, 1, [24'u32, 30, 0])
+      ime.request(virtualObject, 1, [24'u32, 31, 1])
+      ime.methodString(0, "locked")
+      ime.request(imeObject, 3, [1'u32])
+      ime.exchange(display)
+      check ime.peekHeader().isNone
+      app.receive(display)
+      check app.peekHeader().isNone
+
+      display.confirmSessionLock(display.sessionLockFrame())
+      locker.exchange(display)
+      discard locker.event(4, 0)
+      locker.request(4, 2)
+      locker.exchange(display)
+      check not display.sessionLocked()
+      app.receive(display)
+      discard app.takeTextEvent(0)
+      app.request(16, 1)
+      app.request(16, 7)
+      app.exchange(display)
+      ime.receive(display)
+      discard ime.event(imeObject, 0)
+      discard ime.event(imeObject, 3)
+      discard ime.event(imeObject, 5)
+      ime.request(virtualObject, 1, [25'u32, 32, 1])
+      ime.exchange(display)
+      app.receive(display)
+      check app.peekHeader().isNone
+      display.sendInput(InputEvent(kind: keyboardKey, time: 26, code: 33, state: 1))
+      app.receive(display)
+      app.expectKey(keyboardId, 3, 26, 33, 1)
+      ime.receive(display)
+      check ime.peekHeader().isNone
