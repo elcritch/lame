@@ -24,6 +24,7 @@ type
     anchorRight*, anchorBottom*: bool
     right*, bottom*: int64
     positionGeneration*: uint32
+    outputId*: uint32
     popupBounds*: Rect
 
   Configure = object

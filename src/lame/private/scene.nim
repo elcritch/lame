@@ -55,6 +55,7 @@ type
     originX*, originY*: int64
     bounds*: Rect
     positionGeneration*: uint32
+    fixedOutputId*: OutputId
     windowMode*: WindowMode
     band*: LayerBand = windowBand
     keyboard*: LayerKeyboard
@@ -73,14 +74,13 @@ type
   DesktopSurface* = ref object
     initialized*: bool
     state*: LayerShellState
+    output*: DisplayOutput
     layer*: Layer
     placement*: LayerPlacement
 
   Scene* = ref object
     desktopDirty*: bool
     desktopSurfaces: seq[DesktopSurface]
-    arrangedWorkArea: Rect
-    hasWorkArea: bool
     cursorManaged: bool
     cursorShapeVersion*, cursorShape*: uint32
     cursorVisible*: bool
@@ -264,14 +264,39 @@ func outputAt*(scene: Scene, x, y: int64): DisplayOutput =
       return output
   nil
 
-func outputBounds(scene: Scene): Rect =
-  Rect(width: scene.width, height: scene.height)
+func outputFor*(scene: Scene, bounds: Rect): DisplayOutput =
+  let centerX = bounds.x + bounds.width div 2
+  let centerY = bounds.y + bounds.height div 2
+  var largest = -1'i64
+  var nearest = high(int64)
+  result = nil
+  for i in 0 ..< scene.outputs.len:
+    let output = scene.outputs[i]
+    let area = output.bounds()
+    let overlap = intersect(area, bounds)
+    let coverage = overlap.width * overlap.height
+    let distance =
+      abs(centerX - clamp(centerX, area.x, area.x + area.width - 1)) +
+      abs(centerY - clamp(centerY, area.y, area.y + area.height - 1))
+    if coverage > largest or (coverage == largest and distance < nearest):
+      result = output
+      largest = coverage
+      nearest = distance
+
+func outputBounds*(scene: Scene, output: DisplayOutput): Rect =
+  if output == nil:
+    Rect(width: scene.width, height: scene.height)
+  else:
+    output.bounds()
+
+func workArea*(scene: Scene, output: DisplayOutput): Rect =
+  if output == nil:
+    scene.outputBounds(output)
+  else:
+    output.workArea
 
 func workArea*(scene: Scene): Rect =
-  if scene.hasWorkArea:
-    scene.arrangedWorkArea
-  else:
-    scene.outputBounds()
+  scene.workArea(scene.primaryOutput())
 
 func bandEnd(layers: openArray[Layer], band: LayerBand): int =
   for i in 0 ..< layers.len:
@@ -443,7 +468,8 @@ proc restore*(scene: Scene, layer: Layer) =
     window = window.transientFor
 
 proc positionWindow*(scene: Scene, root: Layer, x, y: int64) =
-  let area = scene.workArea()
+  let bounds = Rect(x: x, y: y, width: root.bounds.width, height: root.bounds.height)
+  let area = scene.workArea(scene.outputFor(bounds))
   let visibleX = min(32'i64, min(root.bounds.width, area.width))
   let visibleY = min(24'i64, min(root.bounds.height, area.height))
   let left =
@@ -451,6 +477,14 @@ proc positionWindow*(scene: Scene, root: Layer, x, y: int64) =
   let top = clamp(y, area.y, area.y + area.height - visibleY)
   if left != root.bounds.x or top != root.bounds.y:
     scene.moveWindow(root, left, top)
+
+proc repositionWindows*(scene: Scene) =
+  if scene.manageWindows and scene.outputs.len > 0:
+    for i in 0 ..< scene.layers.len:
+      let layer = scene.layers[i]
+      if layer == layer.rootLayer() and layer.band == windowBand and
+          layer.windowMode == windowed:
+        scene.positionWindow(layer, layer.bounds.x, layer.bounds.y)
 
 func canFocusKeyboard*(layer: Layer): bool =
   layer.visible() and
@@ -484,38 +518,45 @@ proc arrangeDesktopLayer(scene: Scene, desktop: DesktopSurface, area: Rect) =
   if layer != nil and layer.mapped:
     scene.setLayerBand(layer, desktop.state.band)
     layer.keyboard = desktop.state.keyboard
+    layer.fixedOutputId = desktop.output.id
     let bounds = desktop.placement.bounds
     scene.moveWindow(layer, bounds.x, bounds.y)
     layer.bounds = bounds
 
-proc arrangeDesktop*(scene: Scene): bool =
-  scene.desktopDirty = false
-  let previous = scene.workArea()
-  let output = scene.outputBounds()
-  var available = output
+proc arrangeDesktopOutput(scene: Scene, output: DisplayOutput): bool =
+  let bounds = output.bounds()
+  var available = bounds
   for band in countdown(overlayBand, backgroundBand):
     for i in 0 ..< scene.desktopSurfaces.len:
       let desktop = scene.desktopSurfaces[i]
-      if desktop.initialized and desktop.state.band == band and desktop.layer != nil:
+      if desktop.output == output and desktop.initialized and desktop.state.band == band and
+          desktop.layer != nil:
         let edge = desktop.state.reservationEdge()
         if edge != 0:
           scene.arrangeDesktopLayer(desktop, available)
           available.reserve(desktop.state, edge)
   for i in 0 ..< scene.desktopSurfaces.len:
     let desktop = scene.desktopSurfaces[i]
-    if desktop.initialized and
+    if desktop.output == output and desktop.initialized and
         (desktop.layer == nil or desktop.state.reservationEdge() == 0):
-      let area = if desktop.state.exclusiveZone < 0: output else: available
+      let area = if desktop.state.exclusiveZone < 0: bounds else: available
       scene.arrangeDesktopLayer(desktop, area)
-  scene.arrangedWorkArea = available
-  scene.hasWorkArea = true
-  result = available != previous
-  if result and scene.manageWindows:
-    for i in 0 ..< scene.layers.len:
-      let layer = scene.layers[i]
-      if layer == layer.rootLayer() and layer.band == windowBand and
-          layer.windowMode == windowed:
-        scene.positionWindow(layer, layer.bounds.x, layer.bounds.y)
+  result = available != output.workArea
+  output.workArea = available
+
+proc arrangeDesktop*(scene: Scene): bool =
+  scene.desktopDirty = false
+  let primary = scene.primaryOutput()
+  for i in 0 ..< scene.desktopSurfaces.len:
+    let desktop = scene.desktopSurfaces[i]
+    if desktop.output == nil:
+      desktop.output = primary
+  result = false
+  for i in 0 ..< scene.outputs.len:
+    if scene.arrangeDesktopOutput(scene.outputs[i]):
+      result = true
+  if result:
+    scene.repositionWindows()
 
 proc setModal*(scene: Scene, layer: Layer, modal: bool) =
   if layer != nil and layer.mapped and layer.modal != modal:
@@ -557,9 +598,6 @@ proc setMode*(scene: Scene, geometry: OutputGeometry) =
     resized or geometry.modeWidth != scene.output.modeWidth or
     geometry.modeHeight != scene.output.modeHeight or
     geometry.scale != scene.output.scale
-  if resized and not scene.hasWorkArea:
-    scene.arrangedWorkArea = scene.outputBounds()
-    scene.hasWorkArea = true
   scene.output = geometry
   if redraw:
     scene.markChanged()
@@ -697,8 +735,14 @@ func accepts*(region: InputRegion, x, y: int64): bool =
       return region.operations[i].add
   false
 
-func intersectsOutput*(layer: Layer, output: DisplayOutput): bool =
+func canShowOnOutput(layer: Layer, output: DisplayOutput): bool =
   if output == nil or not output.active or not layer.visible():
+    return false
+  let target = layer.rootLayer().fixedOutputId
+  target == 0 or target == output.id
+
+func intersectsOutput*(layer: Layer, output: DisplayOutput): bool =
+  if not layer.canShowOnOutput(output):
     return false
   let (width, height) = layer.surfaceDimensions()
   let area = output.bounds()
@@ -712,7 +756,7 @@ func compositionStart*(
   for i in countdown(scene.layers.high, 0):
     let layer = scene.layers[i]
     if layer == layer.rootLayer() and layer.windowMode == fullscreen and
-        layer.intersectsOutput(output):
+        layer.fixedOutputId == output.id and layer.visible():
       var first = i
       while first > 0 and scene.layers[first - 1].rootLayer() == layer:
         dec first
@@ -756,7 +800,7 @@ func hitTest*(scene: Scene, x, y: WireFixed): Layer =
   let (first, _) = scene.compositionStart(output)
   for i in countdown(scene.layers.high, first):
     let layer = scene.layers[i]
-    if not layer.visible():
+    if not layer.canShowOnOutput(output):
       continue
     let (width, height) = layer.surfaceDimensions()
     if pixelX >= layer.x and pixelY >= layer.y and pixelX < layer.x + width and

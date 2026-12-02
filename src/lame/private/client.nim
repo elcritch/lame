@@ -213,6 +213,7 @@ type
     of layerSurface:
       desktopCore: Resource
       desktop: DesktopSurface
+      desktopClosed: bool
       initialBand: LayerBand
       pendingLayerState: LayerShellState
       configureWidth, configureHeight: uint32
@@ -227,6 +228,7 @@ type
       window: WindowConfigure
       normalBounds: Rect
       wantsMaximized, wantsFullscreen, suspended: bool
+      fullscreenOutput: DisplayOutput
       boundsWidth, boundsHeight: int32
       decorationId, dialogId: uint32
       modal: bool
@@ -238,7 +240,7 @@ type
       popupParent, popupRoot: Resource
       popupRules: XdgPositioner
       popupConfigured, popupParentBounds: Rect
-      popupOutputWidth, popupOutputHeight: int32
+      popupOutputBounds: Rect
       dismissed: bool
       grabSerial: uint32
     of xdgDecoration:
@@ -745,15 +747,18 @@ proc applyGeometry(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
     let layer = core.layer
     if configured.acknowledged and
         configured.positionGeneration == layer.positionGeneration:
-      if layer.windowMode != configured.mode:
+      let fixedOutput =
+        if configured.mode == fullscreen: configured.outputId else: 0'u32
+      if layer.windowMode != configured.mode or layer.fixedOutputId != fixedOutput:
         c.scene.markChanged()
       layer.windowMode = configured.mode
+      layer.fixedOutputId = fixedOutput
       if configured.place:
         var x = configured.x
         var y = configured.y
         if configured.mode == fullscreen:
-          x = (int64(c.scene.width) - bounds.width) div 2
-          y = (int64(c.scene.height) - bounds.height) div 2
+          x += (int64(configured.width) - bounds.width) div 2
+          y += (int64(configured.height) - bounds.height) div 2
         c.scene.moveWindow(layer, x, y)
         if configured.mode != windowed:
           c.scene.raiseWindow(layer)
@@ -815,7 +820,13 @@ proc showSurface(
       band = band,
     )
     c.mappedSurfaces.add(core)
-    if core.role == toplevelRole:
+    if core.role == layerShellRole:
+      let desktop = c.objects.getOrDefault(core.roleId).desktop
+      if desktop.output != nil:
+        core.layer.fixedOutputId = desktop.output.id
+        let bounds = desktop.placement.bounds
+        c.scene.moveWindow(core.layer, bounds.x, bounds.y)
+    elif core.role == toplevelRole:
       let role = c.objects.getOrDefault(core.roleId)
       c.scene.setModal(core.layer, role.modal)
       if role.transientParent != nil:
@@ -1329,6 +1340,18 @@ proc sendLayerConfigure(c: Client, role: Resource) {.lameRaises.} =
   )
   core.mapping.sentConfigure(serial)
 
+proc syncSurfaceScale(c: Client, core: Resource) {.lameRaises.}
+
+func windowOutput(c: Client, role: Resource): DisplayOutput =
+  let assigned = role.fullscreenOutput
+  if role.wantsFullscreen and assigned != nil and assigned.active:
+    return assigned
+  let layer = role.shellSurface.coreSurface.layer
+  if layer == nil:
+    c.scene.primaryOutput()
+  else:
+    c.scene.outputFor(layer.bounds)
+
 proc sendToplevelConfigure(
     c: Client, role: Resource, configureDecoration = false
 ) {.lameRaises.} =
@@ -1346,7 +1369,7 @@ proc sendToplevelConfigure(
     var bytes = default(array[12, byte])
     copyMem(addr bytes[0], addr capabilities[0], count * sizeof(uint32))
     c.send encodeXdgToplevelWmCapabilities(role.id, bytes.toOpenArray(0, count * 4 - 1))
-  let area = c.scene.workArea()
+  let area = c.scene.workArea(c.windowOutput(role))
   if role.version >= 4 and
       (role.boundsWidth != int32(area.width) or role.boundsHeight != int32(area.height)):
     role.boundsWidth = int32(area.width)
@@ -1386,6 +1409,12 @@ proc sendToplevelConfigure(
   )
   c.sendSurfaceConfigure(core, window)
 
+proc updateWindowedBounds(c: Client, role: Resource) {.lameRaises.} =
+  if role.version >= 4:
+    let area = c.scene.workArea(c.windowOutput(role))
+    if role.boundsWidth != int32(area.width) or role.boundsHeight != int32(area.height):
+      c.sendToplevelConfigure(role)
+
 proc syncSuspension(c: Client) {.lameRaises.} =
   for i in 0 ..< c.mappedSurfaces.len:
     let core = c.mappedSurfaces[i]
@@ -1397,7 +1426,9 @@ proc syncSuspension(c: Client) {.lameRaises.} =
           role.suspended = suspended
           c.sendToplevelConfigure(role)
 
-proc configureWindowMode(c: Client, role: Resource) {.lameRaises.} =
+proc configureWindowMode(
+    c: Client, role: Resource, notifyUnchanged = true
+) {.lameRaises.} =
   let core = role.shellSurface.coreSurface
   let layer = core.layer
   let mode =
@@ -1408,41 +1439,57 @@ proc configureWindowMode(c: Client, role: Resource) {.lameRaises.} =
     else:
       windowed
   let prior = role.window
-  let changed = mode != prior.mode
-  if changed and prior.mode == windowed and layer != nil and layer.windowMode == windowed:
+  let modeChanged = mode != prior.mode
+  if modeChanged and prior.mode == windowed and layer != nil and
+      layer.windowMode == windowed:
     role.normalBounds = layer.bounds
   var window = WindowConfigure(mode: mode, activated: prior.activated)
-  if layer != nil:
-    if changed:
-      inc layer.positionGeneration
-      if c.seat != nil and c.seat.windowGrab.target == layer:
-        c.seat.windowGrab = WindowGrab()
-        c.seat.buttons.setLen(0)
-        c.seat.buttonSerial = 0
-    window.positionGeneration = layer.positionGeneration
-  if mode == fullscreen:
-    window.width = c.scene.width
-    window.height = c.scene.height
-    window.place = true
-  elif mode == maximized:
-    let area = c.scene.workArea()
+  let target = c.windowOutput(role)
+  let workArea = c.scene.workArea(target)
+  if mode != windowed:
+    let area =
+      if mode == fullscreen:
+        c.scene.outputBounds(target)
+      else:
+        workArea
     window.width = int32(area.width)
     window.height = int32(area.height)
     window.x = area.x
     window.y = area.y
+    if target != nil:
+      window.outputId = target.id
     window.place = true
-  elif role.normalBounds.width > 0 and (changed or prior.place):
+  elif role.normalBounds.width > 0 and (modeChanged or prior.place):
     let normal = role.normalBounds
     window.width = int32(normal.width)
     window.height = int32(normal.height)
     window.x = normal.x
     window.y = normal.y
     window.place = true
+  if layer != nil:
+    let placementChanged =
+      mode != windowed and (
+        window.outputId != prior.outputId or window.x != prior.x or window.y != prior.y or
+        window.width != prior.width or window.height != prior.height
+      )
+    if modeChanged or placementChanged:
+      inc layer.positionGeneration
+      if c.seat != nil and c.seat.windowGrab.target == layer:
+        c.seat.windowGrab = WindowGrab()
+        c.seat.buttons.setLen(0)
+        c.seat.buttonSerial = 0
+    window.positionGeneration = layer.positionGeneration
   role.window = window
-  if not core.mapping.needsConfigure:
+  let boundsChanged =
+    role.version >= 4 and (
+      role.boundsWidth != int32(workArea.width) or
+      role.boundsHeight != int32(workArea.height)
+    )
+  if not core.mapping.needsConfigure and
+      (notifyUnchanged or window != prior or boundsChanged):
     c.sendToplevelConfigure(role)
 
-func upcomingParentBounds(parent: Resource, rules: XdgPositioner, scene: Scene): Rect =
+func upcomingParentBounds(parent: Resource, rules: XdgPositioner): Rect =
   result = parent.layer.bounds
   let configured = parent.mapping.upcomingConfigure(rules.parentSerial)
   if configured.popupBounds.width > 0:
@@ -1462,12 +1509,21 @@ func upcomingParentBounds(parent: Resource, rules: XdgPositioner, scene: Scene):
       result.x = configured.x
       result.y = configured.y
       if configured.mode == fullscreen:
-        result.x = (int64(scene.width) - result.width) div 2
-        result.y = (int64(scene.height) - result.height) div 2
+        result.x += (int64(configured.width) - result.width) div 2
+        result.y += (int64(configured.height) - result.height) div 2
     if configured.anchorRight:
       result.x = configured.right - result.width
     if configured.anchorBottom:
       result.y = configured.bottom - result.height
+
+func popupOutputBounds(scene: Scene, parent: Resource, bounds: Rect): Rect =
+  let assigned = scene.findOutput(parent.layer.rootLayer().fixedOutputId)
+  scene.outputBounds(
+    if assigned != nil:
+      assigned
+    else:
+      scene.outputFor(bounds)
+  )
 
 proc sendPopupConfigure(
     c: Client, popup: Resource, token = default(Option[uint32]), reactive = false
@@ -1484,15 +1540,19 @@ proc sendPopupConfigure(
   if reactive:
     rules.clampAnchor(bounds)
   else:
-    bounds = parent.upcomingParentBounds(rules, c.scene)
+    bounds = parent.upcomingParentBounds(rules)
     if not rules.anchorFits(bounds):
       fail(
         wmId, XdgInvalidPositioner, "popup anchor rectangle falls outside its parent"
       )
-  let rect = rules.constrainPopup(bounds, c.scene.width, c.scene.height)
+  let outputBounds = c.scene.popupOutputBounds(parent, bounds)
+  var local = bounds
+  local.x -= outputBounds.x
+  local.y -= outputBounds.y
+  let rect =
+    rules.constrainPopup(local, int32(outputBounds.width), int32(outputBounds.height))
   popup.popupParentBounds = parent.layer.bounds
-  popup.popupOutputWidth = c.scene.width
-  popup.popupOutputHeight = c.scene.height
+  popup.popupOutputBounds = outputBounds
   if not rect.adjacent(bounds) or rect.x < int64(low(int32)) or
       rect.x > int64(high(int32)) or rect.y < int64(low(int32)) or
       rect.y > int64(high(int32)):
@@ -1518,10 +1578,9 @@ proc updatePopups(c: Client) {.lameRaises.} =
     if core.mapping.isMapped and not popup.dismissed:
       let bounds = popup.popupParent.layer.bounds
       c.scene.moveWindow(core.layer, bounds.x + core.popupX, bounds.y + core.popupY)
-      if popup.popupRules.reactive and (
-        bounds != popup.popupParentBounds or c.scene.width != popup.popupOutputWidth or
-        c.scene.height != popup.popupOutputHeight
-      ):
+      let outputBounds = c.scene.popupOutputBounds(popup.popupParent, bounds)
+      if popup.popupRules.reactive and
+          (bounds != popup.popupParentBounds or outputBounds != popup.popupOutputBounds):
         c.sendPopupConfigure(popup, reactive = true)
 
 proc commitSizeLimits(role: Resource) {.lameRaises.} =
@@ -1556,9 +1615,19 @@ proc commitLayerState(c: Client, core, role: Resource) {.lameRaises.} =
       core.mapping.commitBuffer(true)
   c.scene.desktopDirty = true
 
+proc retireFrameCallbacks(c: Client, core: Resource) {.lameRaises.}
+
 proc commitSurface(
     c: Client, resource: Resource, onCommit: CommitHandler
 ) {.lameRaises.} =
+  if resource.role == layerShellRole and resource.roleId != 0 and
+      c.objects.getOrDefault(resource.roleId).desktopClosed:
+    c.releaseBuffer(resource.pendingBuffer)
+    resource.pendingBuffer = nil
+    resource.attaching = false
+    c.retireFrameCallbacks(resource)
+    c.discardFeedback(resource.pendingFeedback)
+    return
   resource.validateSurfaceSize()
   if c.isSynchronized(resource):
     c.cacheSurface(resource)
@@ -1594,6 +1663,7 @@ proc commitSurface(
               role.normalBounds = Rect()
               role.wantsMaximized = false
               role.wantsFullscreen = false
+              role.fullscreenOutput = nil
               role.suspended = false
               role.boundsWidth = 0
               role.boundsHeight = 0
@@ -1638,6 +1708,23 @@ proc retireFrameCallbacks(c: Client, core: Resource) {.lameRaises.} =
   core.committedFrames.setLen(0)
   core.pendingFrames.setLen(0)
   core.cachedState.frames.setLen(0)
+
+proc closeLayerSurface(c: Client, role: Resource) {.lameRaises.} =
+  role.desktopClosed = true
+  let core = role.desktopCore
+  c.dismissChildren(core)
+  c.unmap(core)
+  c.scene.removeDesktopSurface(role.desktop)
+  role.desktop.layer = nil
+  role.desktop.initialized = false
+  core.mapping = XdgMapping()
+  core.hasBuffer = false
+  c.releaseBuffer(core.pendingBuffer)
+  core.pendingBuffer = nil
+  core.attaching = false
+  c.retireFrameCallbacks(core)
+  c.discardFeedback(core.pendingFeedback)
+  c.send encodeZwlrLayerSurfaceV1Closed(role.id)
 
 proc handleXdgWmBase(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
@@ -1959,12 +2046,16 @@ proc handleXdgToplevel(
     c.configureWindowMode(resource)
   of "set_fullscreen":
     let req = packet.decode(decodeXdgToplevelSetFullscreen)
-    discard c.nullable(req.output, output)
+    let target = c.nullable(req.output, output)
+    resource.fullscreenOutput = if target == nil: nil else: target.attachedOutput
     resource.wantsFullscreen = true
+    c.syncSurfaceScale(resource.shellSurface.coreSurface)
     c.configureWindowMode(resource)
   of "unset_fullscreen":
     discard packet.decode(decodeXdgToplevelUnsetFullscreen)
     resource.wantsFullscreen = false
+    resource.fullscreenOutput = nil
+    c.syncSurfaceScale(resource.shellSurface.coreSurface)
     c.configureWindowMode(resource)
   of "set_minimized":
     discard packet.decode(decodeXdgToplevelSetMinimized)
@@ -2301,6 +2392,10 @@ proc outputRemoved*(c: Client, removed: DisplayOutput) =
       for i in countdown(c.xdgOutputs.high, 0):
         if c.xdgOutputs[i].outputBase.attachedOutput == removed:
           c.xdgOutputs.delete(i)
+      for i in 0 ..< c.desktopRoles.len:
+        let role = c.desktopRoles[i]
+        if not role.desktopClosed and role.desktop.output == removed:
+          c.closeLayerSurface(role)
       for i in 0 ..< c.registries.len:
         c.send encodeWlRegistryGlobalRemove(c.registries[i], removed.id)
     except LameError:
@@ -2312,7 +2407,20 @@ func surfaceOutputScale(c: Client, core: Resource): uint32 =
     let output = c.scene.outputs[i]
     if core.layer.intersectsOutput(output):
       preferred = max(preferred, output.geometry.scale)
-  if preferred == 0: c.scene.output.scale else: preferred
+  if preferred != 0:
+    return preferred
+  if core.roleId != 0:
+    let role = c.objects.getOrDefault(core.roleId)
+    let assigned =
+      if core.role == layerShellRole and not role.desktopClosed:
+        role.desktop.output
+      elif core.role == toplevelRole and role.wantsFullscreen:
+        c.windowOutput(role)
+      else:
+        nil
+    if assigned != nil and assigned.active:
+      return assigned.geometry.scale
+  c.scene.output.scale
 
 proc syncSurfaceScale(c: Client, core: Resource) {.lameRaises.} =
   let scale = c.surfaceOutputScale(core)
@@ -2544,16 +2652,24 @@ proc outputModeChanged*(c: Client, changed: DisplayOutput, previous: DisplayOutp
           if modeChanged:
             c.sendOutputMode(bound)
           c.sendOutputDone(bound)
-      if resized and changed == c.scene.primaryOutput():
-        let objects = c.objects
-        for _, bound in objects:
-          if bound.kind == xdgToplevel and
-              not bound.shellSurface.coreSurface.mapping.needsConfigure:
-            if bound.window.mode != windowed:
-              c.configureWindowMode(bound)
-            elif bound.version >= 4:
-              c.sendToplevelConfigure(bound)
-        c.updatePopups()
+    except LameError:
+      c.dropClient()
+
+proc updateOutputConstraints(c: Client) {.lameRaises.} =
+  let objects = c.objects
+  for _, role in objects:
+    if role.kind == xdgToplevel and
+        not role.shellSurface.coreSurface.mapping.needsConfigure:
+      if role.window.mode == windowed:
+        c.updateWindowedBounds(role)
+      else:
+        c.configureWindowMode(role, notifyUnchanged = false)
+
+proc outputConstraintsChanged*(c: Client) =
+  if not c.closing:
+    try:
+      c.updateOutputConstraints()
+      c.updatePopups()
     except LameError:
       c.dropClient()
 
@@ -2563,17 +2679,10 @@ proc desktopLayoutChanged*(c: Client, workAreaChanged: bool) =
   try:
     for i in 0 ..< c.desktopRoles.len:
       let role = c.desktopRoles[i]
-      if role.desktop.initialized:
+      if role.desktop.initialized and role.desktop.output != nil:
         c.sendLayerConfigure(role)
     if workAreaChanged:
-      let objects = c.objects
-      for _, role in objects:
-        if role.kind == xdgToplevel and
-            not role.shellSurface.coreSurface.mapping.needsConfigure:
-          if role.window.mode == maximized:
-            c.configureWindowMode(role)
-          elif role.version >= 4 and role.window.mode == windowed:
-            c.sendToplevelConfigure(role)
+      c.updateOutputConstraints()
     c.updatePopups()
     if c.transport.wantsWrite:
       c.transport.flush()
@@ -2615,6 +2724,7 @@ proc updateWindowGrab*(c: Client, grab: WindowGrab, x, y: WireFixed, done: bool)
   if grab.edges == 0:
     c.scene.positionWindow(layer, grab.bounds.x + dx, grab.bounds.y + dy)
     try:
+      c.updateWindowedBounds(role)
       c.updatePopups()
     except LameError:
       c.dropClient()
@@ -2630,14 +2740,15 @@ proc updateWindowGrab*(c: Client, grab: WindowGrab, x, y: WireFixed, done: bool)
   elif (grab.edges and 2) != 0:
     height += dy
   let bounds = role.limits
+  let area = c.scene.outputBounds(c.scene.outputFor(grab.bounds))
   let w =
     if (grab.edges and 12) != 0:
-      resizeDimension(width, bounds.minWidth, bounds.maxWidth, c.scene.width)
+      resizeDimension(width, bounds.minWidth, bounds.maxWidth, int32(area.width))
     else:
       int32(width)
   let h =
     if (grab.edges and 3) != 0:
-      resizeDimension(height, bounds.minHeight, bounds.maxHeight, c.scene.height)
+      resizeDimension(height, bounds.minHeight, bounds.maxHeight, int32(area.height))
     else:
       int32(height)
   if not done and role.window.width == w and role.window.height == h:
@@ -4252,7 +4363,12 @@ proc handleLayerShell(
   else:
     let req = packet.decode(decodeZwlrLayerShellV1GetLayerSurface)
     let core = c.nullable(req.surface, surface)
-    discard c.nullable(req.output, output)
+    let requested = c.nullable(req.output, output)
+    let target =
+      if requested == nil:
+        c.scene.primaryOutput()
+      else:
+        requested.attachedOutput
     if req.layer > 3:
       fail(resource.id, LayerInvalidBand, "unknown layer shell band")
     if core.xdgSurfaceId != 0 or core.roleId != 0 or
@@ -4265,15 +4381,21 @@ proc handleLayerShell(
     role.desktopCore = core
     role.initialBand = band
     role.pendingLayerState = LayerShellState(band: band)
-    role.desktop = DesktopSurface(state: role.pendingLayerState)
+    role.desktop = DesktopSurface(state: role.pendingLayerState, output: target)
     core.role = layerShellRole
     core.roleId = role.id
     c.desktopRoles.add(role)
-    c.scene.addDesktopSurface(role.desktop)
+    if requested != nil and (target == nil or not target.active):
+      c.closeLayerSurface(role)
+    else:
+      c.scene.addDesktopSurface(role.desktop)
+      c.syncSurfaceScale(core)
 
 proc handleLayerSurface(
     c: Client, role: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
+  if role.desktopClosed and name != "destroy":
+    return
   let core = role.desktopCore
   case name
   of "set_size":

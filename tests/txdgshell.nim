@@ -714,6 +714,34 @@ suite "xdg popups and framebuffer composition":
     check rect.adjacent(parent)
 
 suite "xdg-shell version 3 popup positioning":
+  test "a popup constrains against the offset output containing its parent":
+    withToplevelVersion(peer, display, 3'u32):
+      let output = display.addOutput(6, 4, x = 6, y = 1)
+      peer.exchange(display)
+      discard peer.event(2, 0)
+      peer.bindGlobal(output, "wl_output", 10)
+      peer.request(toplevel, 11, [10'u32])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(10, 0)
+      discard peer.event(10, 1)
+      let configure = peer.event(toplevel, 0)
+      var pos = HeaderSize
+      check configure.readUint(pos) == 6
+      check configure.readUint(pos) == 4
+      let serial = peer.event(shell, 0)
+      pos = HeaderSize
+      peer.request(shell, 4, [serial.readUint(pos)])
+      peer.createBuffer(11, 12, 6, 4)
+      peer.request(core, 1, [12'u32, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(12, 0)
+      discard peer.event(core, 0)
+      peer.requestPopup(13, shell, 5, 0, 2, 2, reactive = true)
+      peer.exchange(display)
+      peer.ackPopup(13, 4, 0, 2, 2)
+
   test "multiple reposition events preserve geometry until each acknowledged commit":
     withToplevelVersion(peer, display, 3'u32):
       peer.mapParent(display)

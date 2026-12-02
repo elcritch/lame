@@ -203,6 +203,72 @@ proc expectKeyboardFocus(
   discard peer.event(keyboard, 4)
 
 suite "wlr-layer-shell desktop surfaces":
+  test "an assigned panel reserves only its output and closes when that output is removed":
+    withHost(peer, host):
+      peer.bindLayerHost(host)
+      let primary = host.outputIds()[0]
+      let second = host.addOutput(6, 5, x = 12, y = 3)
+      peer.exchange(host)
+      check peer.eventWord(2, 0) == second
+      peer.bindGlobal(second, "wl_output", first, 3)
+      peer.request(compositor, 0, [9'u32])
+      peer.getLayer(9, 10, 2, outputId = first)
+      peer.request(10, 0, [0'u32, 1])
+      peer.request(10, 1, [top or left or right])
+      peer.request(10, 2, [1'u32])
+      peer.exchange(host)
+      discard peer.event(first, 0)
+      discard peer.event(first, 3)
+      discard peer.event(first, 1)
+      discard peer.event(first, 2)
+      peer.mapLayer(host, 9, 10, 11, 12, 6, 1, blue)
+      check peer.eventWord(9, 0) == first
+      check host.compose(second).pixelAt(0, 0) == blue
+      check host.compose(primary).pixelAt(0, 0) == 0
+
+      peer.request(compositor, 0, [13'u32])
+      peer.request(wmBase, 2, [14'u32, 13])
+      peer.request(14, 1, [15'u32])
+      peer.request(15, 11, [first])
+      peer.request(13, 6)
+      peer.exchange(host)
+      peer.configureWindow(14, 15, 6, 5)
+      peer.createBuffer(16, 17, 6, 5, green)
+      peer.attach(13, 17)
+      peer.exchange(host)
+      discard peer.event(17, 0)
+      check peer.eventWord(13, 0) == first
+      check host.compose(second).pixelAt(0, 4) == green
+      check host.compose(primary).pixelAt(0, 4) == 0
+
+      peer.request(15, 12)
+      peer.exchange(host)
+      peer.configureWindow(14, 15, 0, 0)
+      peer.request(13, 6)
+      peer.request(15, 9)
+      peer.exchange(host)
+      peer.configureWindow(14, 15, 6, 4)
+      peer.createBuffer(18, 19, 6, 4, red)
+      peer.attach(13, 19)
+      peer.exchange(host)
+      discard peer.event(19, 0)
+      check host.compose(second).pixelAt(0, 0) == blue
+      check host.compose(second).pixelAt(0, 1) == red
+      check host.compose(primary).pixelAt(0, 1) == 0
+
+      host.removeOutput(second)
+      peer.exchange(host)
+      check peer.eventWord(9, 1) == first
+      check peer.eventWord(13, 1) == first
+      discard peer.event(10, 1) # The layer surface has closed.
+      check peer.eventWord(2, 1) == second
+      peer.configureWindow(14, 15, 12, 8)
+      peer.request(10, 6, [0'u32]) # Requests to the closed role are ignored.
+      peer.request(10, 7)
+      peer.exchange(host)
+      check peer.eventWord(1, 1) == 10
+      check peer.peekHeader().isNone
+
   test "configure omitted sizes and center smaller buffers between opposite anchors":
     withHost(peer, host):
       peer.bindLayerHost(host)
