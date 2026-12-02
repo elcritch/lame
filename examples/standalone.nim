@@ -18,11 +18,15 @@ import
 from std/posix/posix import O_RDONLY
 import lame/[server, shm, wire]
 import lame/private/[oscompat, posixcompat]
+from lame/private/rendering import Renderer
 from lame/private/scene import addDamage
 import ./kms/[cursortheme, renderer]
 import ./waylandhelper
 when defined(lameScreenshotPortal):
   import ./portal/screenshotportal
+  type PortalSelector = ScreenshotSelector
+else:
+  type PortalSelector = object
 include ../src/lame/private/errorpragmas
 
 type
@@ -283,7 +287,7 @@ proc configuration(): Configuration {.lameRaises.} =
         result.portalGrim = value
       else:
         failWire(
-          "Build with -d:lameScreenshotPortal and gio-2.0 to enable the screenshot portal."
+          "Build with -d:lameScreenshotPortal, Gio, and Cairo to enable the screenshot portal."
         )
     of "--input":
       for existing in result.devices:
@@ -376,7 +380,15 @@ proc dispatchInput(
     display: DisplayServer,
     geometry: OutputGeometry,
     input: var InputState,
+    selector: nil ptr PortalSelector = nil,
 ): bool {.lameRaises.} =
+  template route(event: InputEvent) =
+    let forwarded = event
+    display.sendInput(forwarded)
+    when defined(lameScreenshotPortal):
+      if selector != nil:
+        selector[].observe(forwarded)
+
   result = false
   for i in 0 ..< 64:
     var event = default(DeviceEvent)
@@ -410,7 +422,7 @@ proc dispatchInput(
     elif event.kind == motionEvent:
       (input.physicalX, input.physicalY) = (event.x, event.y)
       (input.x, input.y) = geometry.logicalPointer(event.x, event.y)
-      display.sendInput(
+      route(
         InputEvent(kind: pointerMotion, motionTime: event.time, x: input.x, y: input.y)
       )
       session.syncPointerPosition(display, geometry, input)
@@ -427,7 +439,7 @@ proc dispatchInput(
           dyUnaccel: dyUnaccel,
         )
     elif event.kind == buttonEvent:
-      display.sendInput(
+      route(
         InputEvent(
           kind: pointerButton, time: event.time, code: event.code, state: event.state
         )
@@ -445,7 +457,7 @@ proc dispatchInput(
     elif event.kind == gestureEvent:
       display.sendGesture(geometry, event)
     elif event.kind == keyEvent:
-      display.sendInput(
+      route(
         InputEvent(
           kind: keyboardKey, time: event.time, code: event.code, state: event.state
         )
@@ -554,8 +566,10 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     display.setPresentationClock(uint32(clock))
 
   let nativeRenderer = session.getRenderer()
+  var renderBackend = Renderer()
   if nativeRenderer != nil:
-    display.setRenderer(nativeRenderer.backend())
+    renderBackend = nativeRenderer.backend()
+    display.setRenderer(renderBackend)
   display.setCursorTheme(loadCursorTheme(useBuiltIn = config.scale != OutputScaleUnit))
 
   var refreshMilliHz = 0'u32
@@ -594,10 +608,12 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     )
   when defined(lameScreenshotPortal):
     var portal = ScreenshotPortal()
+    var lastSelectorRevision = 0'u64
+    var submittedSelectorPrompt = 0'u64
     defer:
       portal.close()
     if config.portalGrim.len > 0:
-      portal.start(config.portalGrim, socketPath)
+      portal.start(config.portalGrim, socketPath, interactive = true)
   echo "WAYLAND_DISPLAY=", socketPath
   stdout.flushFile()
   let start = getMonoTime()
@@ -641,6 +657,10 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       session.reloadOutput(config.outputControl)
     let presented = session.stepSession()
     presented.check(session)
+    when defined(lameScreenshotPortal):
+      if presented > 0 and submittedSelectorPrompt != 0:
+        portal.selector.markPresented(submittedSelectorPrompt)
+        submittedSelectorPrompt = 0
     var sample = default(Option[PresentationSample])
     if clock >= 0 or captureConfigured:
       var nativeSample = NativePresentation()
@@ -682,7 +702,11 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           )
         )
     let geometry = display.outputGeometry()
-    let inputActivity = session.dispatchInput(display, geometry, input)
+    let inputActivity =
+      when defined(lameScreenshotPortal):
+        session.dispatchInput(display, geometry, input, addr portal.selector)
+      else:
+        session.dispatchInput(display, geometry, input)
     if presented > 0:
       lastFrame = getMonoTime()
       let time = (lastFrame - start).inMilliseconds and int64(high(uint32))
@@ -754,17 +778,24 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           -1.cint
       let revision = display.sceneRevision()
       let cursorRevision = display.cursorRevision()
+      when defined(lameScreenshotPortal):
+        let showSelector = portal.selector.active()
+        let selectorChanged = portal.selector.revision != lastSelectorRevision
+        var drawnPrompt = 0'u64
+      else:
+        const showSelector = false
+        const selectorChanged = false
       let native = display.usesNativeCursor()
       let nativeX = if native: x else: -1.cint
       let nativeY = if native: y else: -1.cint
       let capture =
-        if captureConfigured:
+        if captureConfigured and not showSelector:
           display.prepareOutputCapture()
         else:
           OutputCaptureRequest()
       let capturePending = capture.captures() or capture.captures(true)
       if revision != lastRevision or cursorRevision != lastCursorRevision or
-          epoch != lastEpoch or x != lastX or y != lastY or
+          epoch != lastEpoch or x != lastX or y != lastY or selectorChanged or
           display.hasPendingPresentation() or capturePending:
         var withoutCursor = ShmFrame()
         if nativeRenderer != nil:
@@ -775,7 +806,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
             damage.addDamage(bounds)
             lastCursorBounds = bounds
           damage = geometry.physicalDamage(damage)
-          if epoch != lastEpoch or capture.captures():
+          if epoch != lastEpoch or capture.captures() or selectorChanged:
             damage = Rect(width: int64(outputWidth), height: int64(outputHeight))
           var nativeDamage = NativeDamage(
             x: int32(damage.x),
@@ -790,6 +821,12 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
               withoutCursor =
                 session.captureFrame(outputWidth, outputHeight, drawing = true)
               display.drawCursorTexture()
+            elif showSelector:
+              when defined(lameScreenshotPortal):
+                display.drawTextures(includeCursor = false)
+                if portal.selector.draw(renderBackend):
+                  drawnPrompt = portal.selector.prompt
+                display.drawCursorTexture()
             else:
               display.drawTextures()
           session.presentGpu().check(session)
@@ -818,10 +855,18 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
               width: int32(frame.width),
               height: int32(frame.height),
             )
-          session.present(addr cachedFrame.pixels[0], nativeX, nativeY, cursor).check(
-            session
-          )
+          var pixels = addr cachedFrame.pixels[0]
+          when defined(lameScreenshotPortal):
+            var withSelector = ShmFrame()
+            if showSelector:
+              withSelector = display.compose()
+              portal.selector.paint(withSelector)
+              pixels = addr withSelector.pixels[0]
+              drawnPrompt = portal.selector.prompt
+          session.present(pixels, nativeX, nativeY, cursor).check(session)
         if session.presentationPending() != 0:
+          when defined(lameScreenshotPortal):
+            submittedSelectorPrompt = drawnPrompt
           if clock >= 0:
             display.submitPresentation()
           if capture.captures() and withoutCursor.pixels.len == 0:
@@ -831,6 +876,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
               request: capture, withoutCursor: withoutCursor, epoch: epoch
             )
         lastRevision = revision
+        when defined(lameScreenshotPortal):
+          lastSelectorRevision = portal.selector.revision
         lastCursorRevision = cursorRevision
         lastEpoch = epoch
         lastX = x

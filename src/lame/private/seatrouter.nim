@@ -174,7 +174,8 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
     seat.buttons.setLen(0)
     seat.buttonSerial = 0
   var target =
-    if seat.pointerInside and seat.windowGrab.target == nil and seat.drag == nil:
+    if not seat.hostGrab and seat.pointerInside and seat.windowGrab.target == nil and
+        seat.drag == nil:
       if seat.buttons.len > 0 and previousActive and not seat.discardDragButtons:
         previous
       else:
@@ -230,7 +231,7 @@ proc clearVirtualKeyboard*(scene: Scene, seat: Seat, clients: openArray[Client])
   seat.virtualKeyboardGrabSerial = 0
 
 proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
-  let active = seat.keyboardInside and seat.keymap().fd >= 0
+  let active = not seat.hostGrab and seat.keyboardInside and seat.keymap().fd >= 0
   if active and not scene.sessionLocked and not seat.selected.canFocusKeyboard():
     let pointer = seat.pointerFocus.keyboardLayer()
     if pointer.canFocusKeyboard() and pointer.rootLayer().band == windowBand:
@@ -470,12 +471,14 @@ proc routeInput*(
     seat.capabilities = capabilities
     seat.supported = seat.supported or capabilities
     if (capabilities and SeatPointer) == 0:
+      seat.hostGrab = false
       resetPointer(scene, seat, clients)
     if (capabilities and SeatKeyboard) == 0:
       seat.keyboardInside = false
       seat.switchingWindow = false
       seat.keys.setLen(0)
       seat.hardwareKeys.setLen(0)
+      seat.hostKeys.setLen(0)
       seat.modifiers = InputEvent(kind: keyboardModifiers)
       seat.clearKeymap()
       dismissPopups(clients, seat)
@@ -536,9 +539,11 @@ proc routeInput*(
           target.moveDragTarget(seat.drag, event.motionTime)
     refreshKeyboard(scene, seat, clients)
   of pointerLeave:
+    seat.hostGrab = false
     resetPointer(scene, seat, clients)
   of pointerButton:
-    pointerButton(scene, seat, clients, event)
+    if not seat.hostGrab:
+      pointerButton(scene, seat, clients, event)
   of pointerAxis:
     clients.deliver(seat.pointerFocus, event)
   of pointerRelativeMotion:
@@ -562,6 +567,9 @@ proc routeInput*(
         failWire("invalid array of pressed keys")
       seat.keys = event.keys
       seat.hardwareKeys = event.keys
+      if seat.hostGrab:
+        seat.keys = @[]
+        seat.hostKeys = event.keys
       seat.keyboardInside = true
       refreshKeyboard(scene, seat, clients)
   of keyboardLeave:
@@ -570,13 +578,18 @@ proc routeInput*(
     seat.lockSelected = nil
     seat.keys.setLen(0)
     seat.hardwareKeys.setLen(0)
+    seat.hostKeys.setLen(0)
     seat.modifiers = InputEvent(kind: keyboardModifiers)
     dismissPopups(clients, seat)
     refreshPointer(scene, seat, clients)
     refreshKeyboard(scene, seat, clients)
   of keyboardKey:
     if seat.keyboardInside and seat.hardwareKeys.trackKey(event.code, event.state):
-      if seat.drag != nil and event.code == KeyEscape and event.state == 1:
+      if seat.hostGrab:
+        discard seat.hostKeys.trackKey(event.code, event.state)
+      elif event.state == 0 and seat.hostKeys.trackKey(event.code, 0):
+        discard
+      elif seat.drag != nil and event.code == KeyEscape and event.state == 1:
         seat.finishDrag(clients, false)
         refreshPointer(scene, seat, clients)
       elif seat.drag != nil or not switchWindow(scene, seat, clients, event):
@@ -598,6 +611,7 @@ proc refreshInput*(scene: Scene, seat: Seat, clients: openArray[Client]) =
   if seat.sessionLocked != scene.sessionLocked or seat.lockClient != scene.lockClient:
     seat.sessionLocked = scene.sessionLocked
     seat.lockClient = scene.lockClient
+    seat.hostGrab = false
     dismissPopups(clients, seat)
     seat.finishDrag(clients, false)
     clients.updateGrab(seat, true)
@@ -608,6 +622,7 @@ proc refreshInput*(scene: Scene, seat: Seat, clients: openArray[Client]) =
     seat.switchingWindow = false
     seat.keys.setLen(0)
     seat.hardwareKeys.setLen(0)
+    seat.hostKeys.setLen(0)
     seat.modifiers = InputEvent(kind: keyboardModifiers)
     scene.setCursorShape(1)
   if seat.popupGrabs.len > 0 and scene.modalTarget(seat.popupGrabs[0].layer) != nil:

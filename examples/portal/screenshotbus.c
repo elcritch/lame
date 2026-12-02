@@ -38,7 +38,7 @@ struct LameScreenshotBus {
   GDBusMethodInvocation *pending;
   guint backend_id, request_id, watch_id;
   gboolean taken, cancelled, interactive, checked;
-  guint32 target;
+  guint32 target, targets;
   char *image_dir;
 };
 
@@ -78,10 +78,11 @@ static void respond(GDBusMethodInvocation *invocation, guint32 response,
 static GVariant *property(GDBusConnection *connection, const char *sender,
     const char *object_path, const char *interface, const char *name,
     GError **error, void *data) {
-  (void)connection; (void)sender; (void)object_path; (void)error; (void)data;
+  (void)connection; (void)sender; (void)object_path; (void)error;
+  LameScreenshotBus *bus = data;
   if (g_str_equal(interface, REQUEST))
     return g_variant_new_uint32(2);
-  return g_variant_new_uint32(g_str_equal(name, "version") ? 3 : 1);
+  return g_variant_new_uint32(g_str_equal(name, "version") ? 3 : bus->targets);
 }
 
 static void close_request(GDBusConnection *connection, const char *sender,
@@ -124,6 +125,13 @@ static void screenshot(GDBusConnection *connection, const char *sender,
     respond(invocation, 2, NULL);
     return;
   }
+  bus->target = 0;
+  if (g_variant_lookup(options, "target", "u", &bus->target) &&
+      (bus->target == 0 || (bus->target & (bus->target - 1)) != 0 ||
+       (bus->targets & bus->target) == 0)) {
+    respond(invocation, 2, NULL);
+    return;
+  }
   g_main_context_push_thread_default(bus->context);
   bus->request_id = g_dbus_connection_register_object(connection, handle,
       g_dbus_node_info_lookup_interface(bus->protocol, REQUEST),
@@ -135,10 +143,8 @@ static void screenshot(GDBusConnection *connection, const char *sender,
   }
   bus->interactive = FALSE;
   bus->checked = FALSE;
-  bus->target = 1;
   g_variant_lookup(options, "interactive", "b", &bus->interactive);
   g_variant_lookup(options, "permission_store_checked", "b", &bus->checked);
-  g_variant_lookup(options, "target", "u", &bus->target);
   bus->taken = FALSE;
   bus->cancelled = FALSE;
   bus->pending = invocation;
@@ -162,7 +168,8 @@ static void frontend_changed(GDBusConnection *connection, const char *sender,
     bus->cancelled = TRUE;
 }
 
-LameScreenshotBus *lame_screenshot_open(const char *address, const char *runtime) {
+LameScreenshotBus *lame_screenshot_open(const char *address, const char *runtime,
+                                       unsigned int targets) {
   struct stat info;
   if (!address[0] || runtime[0] != '/' || g_stat(runtime, &info) < 0 ||
       !S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 0777) != 0700) {
@@ -171,6 +178,7 @@ LameScreenshotBus *lame_screenshot_open(const char *address, const char *runtime
   }
 
   LameScreenshotBus *bus = g_new0(LameScreenshotBus, 1);
+  bus->targets = targets;
   g_autoptr(GError) error = NULL;
   g_autoptr(GVariant) name = NULL;
   g_autofree char *image_dir = g_build_filename(runtime, "lame-screenshots-XXXXXX", NULL);
@@ -230,6 +238,12 @@ int lame_screenshot_take(LameScreenshotBus *bus, int *interactive, int *checked,
   *checked = bus->checked;
   *target = bus->target;
   return 1;
+}
+
+const char *lame_screenshot_app_id(const LameScreenshotBus *bus) {
+  const char *app_id;
+  g_variant_get_child(g_dbus_method_invocation_get_parameters(bus->pending), 1, "&s", &app_id);
+  return app_id;
 }
 
 int lame_screenshot_cancelled(const LameScreenshotBus *bus) {

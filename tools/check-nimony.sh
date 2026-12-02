@@ -21,11 +21,15 @@ for example in headless nested simple_shm; do
     -o:"$build/$example" "examples/$example.nim"
 done
 
-if pkg-config --exists gio-2.0; then
-  printf '\nBuilding the virtual Screenshot portal host\n'
+portal_packages='gio-2.0 cairo'
+if pkg-config --exists $portal_packages; then
+  printf '\nBuilding the virtual Screenshot portal host and window fixture\n'
   "$nimony" c --path:src --nimcache:"$build/cache" \
-    --passC:"$(pkg-config --cflags gio-2.0)" --passL:"$(pkg-config --libs gio-2.0)" \
+    --passC:"$(pkg-config --cflags $portal_packages)" \
+    --passL:"$(pkg-config --libs $portal_packages)" \
     -o:"$build/portal-host" tests/portal/host.nim
+  "$nimony" c --path:src --nimcache:"$build/cache" \
+    -o:"$build/portal-window" tests/portal/window.nim
 fi
 
 kms_cflags=$(pkg-config --cflags libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor)
@@ -35,11 +39,11 @@ printf '\nBuilding standalone\n'
   --passC:"$kms_cflags" --passL:"$kms_libs" \
   -o:"$build/standalone" examples/standalone.nim
 
-if pkg-config --exists gio-2.0; then
+if pkg-config --exists $portal_packages; then
   printf '\nBuilding standalone with Screenshot portal support\n'
   "$nimony" c -d:release -d:lameScreenshotPortal --path:src --nimcache:"$build/cache" \
-    --passC:"$kms_cflags $(pkg-config --cflags gio-2.0)" \
-    --passL:"$kms_libs $(pkg-config --libs gio-2.0)" \
+    --passC:"$kms_cflags $(pkg-config --cflags $portal_packages)" \
+    --passL:"$kms_libs $(pkg-config --libs $portal_packages)" \
     -o:"$build/standalone-portal" examples/standalone.nim
 fi
 

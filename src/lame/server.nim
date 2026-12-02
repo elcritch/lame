@@ -20,7 +20,7 @@ import
 import ./[input, shm, transport]
 from ./wire import WireFixed
 import ./private/textinput
-from ./private/xdgshell import Rect
+from ./private/xdgshell import Rect, intersect
 
 export
   ManagedWindow, SurfaceCommit, CommitHandler, PresentationSample, CursorImage,
@@ -51,6 +51,17 @@ type
     output: DisplayOutput
     epoch, sequence: uint64
     cursors: set[bool]
+
+  ScreenshotOutput* = object
+    output: DisplayOutput
+    epoch: uint64
+
+  ScreenshotWindow* = object
+    layer: Layer
+    geometry: Rect
+    generation: uint32
+    x, y: int64
+    area*: Rect ## Selected window bounds clipped to the output, in framebuffer pixels.
 
 const
   MaxListeningClients = 64
@@ -410,6 +421,31 @@ proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
       {pointerMotion, pointerRelativeMotion, pointerButton, pointerAxis, keyboardKey} or
       gestureActivity:
     server.updateIdleNotifications(true)
+
+proc grabHostInput*(server: DisplayServer): bool =
+  ## Reserve input for a host modal interface outside the Wayland scene.
+  let seat = server.seat
+  if server.endpoint.fd < 0 or server.stepping or server.scene.sessionLocked or
+      seat == nil or seat.hostGrab or not seat.pointerInside or
+      (seat.capabilities and SeatPointer) == 0 or seat.buttons.len != 0 or
+      seat.hardwareKeys.len != 0 or seat.popupGrabs.len != 0 or seat.drag != nil:
+    return false
+  seat.hostGrab = true
+  refreshInput(server.scene, seat, server.clients)
+  server.updateInputMethod()
+  true
+
+func hostInputGrabbed*(server: DisplayServer): bool =
+  let seat = server.seat
+  seat != nil and seat.hostGrab and seat.pointerInside and not server.scene.sessionLocked and
+    (seat.capabilities and SeatPointer) != 0
+
+proc releaseHostInput*(server: DisplayServer) =
+  let seat = server.seat
+  if seat != nil and seat.hostGrab:
+    seat.hostGrab = false
+    refreshInput(server.scene, seat, server.clients)
+    server.updateInputMethod()
 
 proc layoutDesktop(server: DisplayServer, notifyWindows = true) =
   while server.scene.desktopDirty:
@@ -867,6 +903,90 @@ func captures*(request: OutputCaptureRequest, includeCursor = false): bool =
 
 func matchesOutput(frame: ShmFrame, width, height: int): bool =
   frame.width == width and frame.height == height and frame.pixels.len == width * height
+
+proc screenshotOutput*(server: DisplayServer): ScreenshotOutput =
+  ## Authorize a snapshot of the current primary output geometry.
+  let output = server.scene.primaryOutput()
+  if server.endpoint.fd >= 0 and not server.stepping and not server.scene.sessionLocked and
+      output != nil and output.captureAvailable:
+    ScreenshotOutput(output: output, epoch: output.captureEpoch)
+  else:
+    ScreenshotOutput()
+
+proc screenshotAvailable*(server: DisplayServer, source: ScreenshotOutput): bool =
+  let current = server.screenshotOutput()
+  source.output != nil and source.output == current.output and
+    source.epoch == current.epoch
+
+proc screenshotWindowAt*(
+    server: DisplayServer, source: ScreenshotOutput, x, y: WireFixed
+): ScreenshotWindow =
+  if not server.screenshotAvailable(source):
+    return ScreenshotWindow()
+  let screenX = int64(int32(x)) shr 8
+  let screenY = int64(int32(y)) shr 8
+  let output = source.output
+  if server.scene.outputAt(screenX, screenY) != output:
+    return ScreenshotWindow()
+  let layer = server.scene.screenshotWindowAt(output, screenX, screenY)
+  if layer == nil:
+    return ScreenshotWindow()
+  let bounds = layer.bounds
+  let geometry = output.geometry
+  let physical = geometry.physicalRect(
+    Rect(
+      x: bounds.x - output.x,
+      y: bounds.y - output.y,
+      width: bounds.width,
+      height: bounds.height,
+    )
+  )
+  let area =
+    physical.intersect(Rect(width: geometry.modeWidth, height: geometry.modeHeight))
+  if area.width > 0 and area.height > 0:
+    ScreenshotWindow(
+      layer: layer,
+      geometry: bounds,
+      generation: layer.positionGeneration,
+      area: area,
+      x: screenX,
+      y: screenY,
+    )
+  else:
+    ScreenshotWindow()
+
+proc stillVisible*(
+    server: DisplayServer, source: ScreenshotOutput, window: ScreenshotWindow
+): bool =
+  let layer = window.layer
+  layer != nil and server.screenshotAvailable(source) and layer.bounds == window.geometry and
+    layer.positionGeneration == window.generation and
+    server.scene.screenshotWindowAt(source.output, window.x, window.y) == layer
+
+func sameWindow*(first, second: ScreenshotWindow): bool =
+  first.layer == second.layer and first.geometry == second.geometry and
+    first.generation == second.generation
+
+proc composeScreenshot*(
+    server: DisplayServer,
+    source: ScreenshotOutput,
+    area: Rect,
+    window = ScreenshotWindow(),
+): ShmFrame {.lameRaises.} =
+  ## Snapshot the consented framebuffer rectangle or an isolated window.
+  if not server.screenshotAvailable(source):
+    failWire("screenshot output changed during selection")
+  let output = source.output
+  let geometry = output.geometry
+  if area.x < 0 or area.y < 0 or area.width <= 0 or area.height <= 0 or
+      area.x > int64(geometry.modeWidth) - area.width or
+      area.y > int64(geometry.modeHeight) - area.height or
+      not canCompose(int(area.width), int(area.height)):
+    failWire("invalid screenshot area")
+  if window.layer != nil and
+      (area != window.area or not server.stillVisible(source, window)):
+    failWire("selected screenshot window is no longer available")
+  server.scene.composeScreenshot(output, area, window.layer)
 
 proc finishOutputCapture*(
     server: DisplayServer,

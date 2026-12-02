@@ -74,6 +74,7 @@ type
     mapped*: bool
     dragIcon: bool
     lockOutput*: DisplayOutput
+    xdgToplevel*: bool
 
   CursorTexture = object
     layer: Layer
@@ -1004,6 +1005,19 @@ func hitTest*(scene: Scene, x, y: WireFixed): Layer =
       return layer
   nil
 
+func screenshotWindowAt*(scene: Scene, output: DisplayOutput, x, y: int64): Layer =
+  let (first, _) = scene.compositionStart(output)
+  for i in countdown(scene.layers.high, first):
+    let layer = scene.layers[i]
+    if not scene.visibleOnOutput(layer, output) or not layer.canShowOnOutput(output) or
+        layer.opacity == 0:
+      continue
+    let (width, height) = layer.surfaceDimensions()
+    if x >= layer.x and y >= layer.y and x < layer.x + width and y < layer.y + height:
+      let root = layer.rootLayer()
+      return if root.xdgToplevel: root else: nil
+  nil
+
 func topLayer*(scene: Scene): Layer =
   if scene.sessionLocked:
     return scene.activeLockLayer()
@@ -1198,6 +1212,28 @@ proc compose*(
       cursor.opacity != 0:
     let (x, y) = scene.cursorPosition()
     scene.drawLayer(result, cursor, output.physicalBounds(cursor, x, y), geometry)
+
+proc composeScreenshot*(
+    scene: Scene, output: DisplayOutput, area: Rect, window: Layer
+): ShmFrame {.lameRaises.} =
+  let width = int(area.width)
+  let height = int(area.height)
+  result =
+    ShmFrame(width: width, height: height, pixels: newSeq[uint32](width * height))
+  if window == nil:
+    for i in 0 ..< result.pixels.len:
+      result.pixels[i] = 0xff00_0000'u32
+  # Match the scene's stacking order. For an isolated window include its own
+  # popups and subsurfaces inside the selected window geometry.
+  for layer in scene.compositionLayers(output):
+    if layer.opacity == 0 or (window != nil and layer.rootLayer() != window):
+      continue
+    var bounds = output.physicalBounds(layer, layer.x, layer.y)
+    if bounds.x < area.x + area.width and bounds.y < area.y + area.height and
+        bounds.x + bounds.width > area.x and bounds.y + bounds.height > area.y:
+      bounds.x -= area.x
+      bounds.y -= area.y
+      scene.drawLayer(result, layer, bounds, output.geometry)
 
 proc composeCursor*(scene: Scene, output: DisplayOutput): CursorOverlay {.lameRaises.} =
   let layer = scene.cursorLayer
