@@ -579,8 +579,7 @@ revokes captures for that output, and session lock revokes them across all outpu
 The standalone KMS host can serve screen, region, and window PNGs through the
 desktop session's XDG Screenshot portal. Build with Nimony,
 `-d:lameScreenshotPortal`, Gio, PangoFT2, libpng, and an installed sans-serif font.
-Pass an absolute path to a trusted `grim` with `ext-image-copy-capture-v1`
-support, such as grim 1.5.0. The host needs
+Enable it with `--screenshot-portal-native`. The host needs
 `DBUS_SESSION_BUS_ADDRESS` and a user-owned, mode-0700 `XDG_RUNTIME_DIR`.
 
 ```sh
@@ -591,7 +590,7 @@ nimony c -d:lameScreenshotPortal --path:src --nimcache:build/nimony-cache \
   --passL:"$(pkg-config --libs $kms_packages $portal_packages)" \
   -o:build/lame-standalone examples/standalone.nim
 build/lame-standalone --drm /dev/dri/card0 --input /dev/input/eventN \
-  --screenshot-portal /usr/local/bin/grim
+  --screenshot-portal-native
 ```
 
 Make `examples/portal/lame.portal` available in the frontend's backend directory
@@ -602,12 +601,18 @@ the user to grant screenshot permission. Start Lame before the frontend.
 `examples/portal/lame-portals.conf` shows the Screenshot mapping.
 
 Other Nimony hosts can import `examples/portal/screenshotportal.nim` and call
-`portal.start(grimPath, socketPath)` after opening the display. Call
-`portal.step(display)` regularly on the display thread, outside `display.step`,
-and `portal.close()` on exit. Supply `available = false` to `portal.step` when
-the output is unavailable or has been replaced. Use the private output capture
-API above to report realized frames. For interactive capture, pass
-`interactive = true` to `start`, forward local input to `selector.observe` after
+`portal.start()` after opening the display. Call `portal.step(display)` regularly
+on the display thread, outside `display.step`, and `portal.close()` on exit.
+Call `display.setOutputCaptureAvailable(true)` when the presenter can report
+realized frames. Take a nonzero `portal.screenCaptureRequest()` alongside a frame
+submitted to the primary output. After presentation, pass the matching
+`completedScreen` request and the `withoutCursor` pixels to `portal.step`.
+Supply `available = false` and call `display.setOutputCaptureAvailable(false)`
+when the output is unavailable or has been replaced. Discard outstanding
+submissions for that output.
+
+For interactive capture, pass `interactive = true` to `start`, forward local
+input to `selector.observe` after
 `display.sendInput`, and present `selector.paint` or `selector.draw` as a host
 overlay while `selector.active()` is true. Redraw when its `revision` changes and
 report each realized `prompt` with `selector.markPresented`. Defer output capture
@@ -628,12 +633,18 @@ output and a local pointer on outputs of at least 320 by 180 framebuffer pixels.
 The resulting PNG excludes the cursor and the selector.
 
 The frontend checks its permission store for noninteractive screen requests.
-Each approved noninteractive request gives a fresh `grim` process a private
-Wayland connection. Session lock, output loss, and mode changes cancel active
-requests and block capture until the output is available again. The backend
-handles one active request at a time and removes incomplete images on
-cancellation or failure. It returns a file URI for a mode-0600 PNG in a private
-runtime subdirectory. The XDG frontend exports the file through the Documents
+Native capture waits for the next completed frame and excludes the cursor.
+To use the explicit helper mode, pass `--screenshot-portal /usr/local/bin/grim`
+or call `portal.start(grimPath, socketPath)` in an embedding host. Each approved
+request then gives a fresh `grim` process a private Wayland connection. Use a
+trusted build with `ext-image-copy-capture-v1` support, such as grim 1.5.0.
+An embedding host using the helper reports frames through the private output
+capture API above.
+
+Session lock, output loss, and mode changes cancel active requests and block
+capture until the output is available again. The backend handles one active
+request at a time and removes incomplete images on cancellation or failure.
+It returns a file URI for a mode-0600 PNG in a private runtime subdirectory. The XDG frontend exports the file through the Documents
 portal for sandboxed clients. The host removes its PNGs at shutdown.
 
 To test with a deterministic virtual output on a separate D-Bus session, use
@@ -649,10 +660,11 @@ nimony c --path:src --nimcache:build/portal/cache \
   --passL:"$(pkg-config --libs $portal_packages)" \
   -o:build/portal/host tests/portal/host.nim
 python3 tests/portal/screenshot.py --host build/portal/host \
-  --grim /usr/local/bin/grim \
   --frontend /usr/local/libexec/xdg-desktop-portal \
   --store /usr/local/libexec/xdg-permission-store
 ```
+
+Add `--grim /usr/local/bin/grim` to test the explicit helper mode.
 
 To exercise the region and window selector through the same frontend, build the
 fixture app and add `--interactive-window build/portal/window` to the Python
@@ -667,8 +679,10 @@ nimony c --path:src --nimcache:build/portal/cache \
 To test the standalone entry point, use the mock KMS build above, adding
 `-d:lameScreenshotPortal` to the build flags and `gio-2.0 pangoft2 libpng` to the package list.
 Pass `--mock-standalone build/kms-capture/mock-standalone` in place of `--host`
-to the same test. This also checks screenshot denial while the mock output is
-powered off and recovery when the output returns.
+to the same test. Native capture also checks the pixels of a held page flip
+after the scene changes, cancellation on session lock, and capture after
+unlocking. Both modes check denial while the mock output is powered off and
+capture after power-on.
 
 ## Try experimental xdg-shell
 

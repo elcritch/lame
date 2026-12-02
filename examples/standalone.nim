@@ -70,14 +70,14 @@ type
     vncSocket, windowManagerSocket: string
     clipboardManager, sessionLocker, inputMethod, captureHelper, portalGrim: string
     devices, clipboardArgs, lockerArgs, inputMethodArgs, captureArgs: seq[string]
-    lockOnStart: bool
+    lockOnStart, portalNative: bool
     scale: uint32
     lockIdleSeconds: int
 
   CaptureSubmission = object
     request: OutputCaptureRequest
     withoutCursor: ShmFrame
-    epoch: uint64
+    epoch, screen: uint64
     mirror: bool
 
   InputState = object
@@ -196,8 +196,11 @@ const usage =
   "[--input-method absolute-path] [--input-method-arg argument] " &
   "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start] " &
   "[--capture-helper absolute-path] [--capture-arg argument] " &
-  "[--screenshot-portal absolute-grim-path] [--vnc-socket absolute-path] " &
-  "[--window-manager-socket absolute-path]"
+  "[--screenshot-portal-native | --screenshot-portal absolute-grim-path] " &
+  "[--vnc-socket absolute-path] " & "[--window-manager-socket absolute-path]"
+
+const screenshotPortalBuild =
+  "Build with -d:lameScreenshotPortal, Gio, PangoFT2, and libpng to enable the screenshot portal."
 
 let SIGUSR1 {.importc, header: "<signal.h>".}: cint
 
@@ -220,6 +223,15 @@ proc configuration(): Configuration {.lameRaises.} =
       quit usage, 0
     if option == "--lock-on-start":
       result.lockOnStart = true
+      inc i
+      continue
+    if option == "--screenshot-portal-native":
+      when defined(lameScreenshotPortal):
+        if result.portalNative or result.portalGrim.len != 0:
+          failWire("Specify one screenshot portal mode.")
+        result.portalNative = true
+      else:
+        failWire(screenshotPortalBuild)
       inc i
       continue
     inc i
@@ -295,15 +307,15 @@ proc configuration(): Configuration {.lameRaises.} =
         failWire("Build with -d:lameLiveVnc and Neat VNC to enable --vnc-socket.")
     of "--screenshot-portal":
       when defined(lameScreenshotPortal):
-        if result.portalGrim.len != 0 or value.len == 0 or value[0] != '/':
+        if result.portalNative or result.portalGrim.len != 0:
+          failWire("Specify one screenshot portal mode.")
+        if value.len == 0 or value[0] != '/':
           failWire(
             "Specify one absolute grim executable path for the screenshot portal."
           )
         result.portalGrim = value
       else:
-        failWire(
-          "Build with -d:lameScreenshotPortal, Gio, PangoFT2, and libpng to enable the screenshot portal."
-        )
+        failWire(screenshotPortalBuild)
     of "--window-manager-socket":
       when defined(lameWindowManager):
         if result.windowManagerSocket.len != 0 or value.len == 0 or value[0] != '/':
@@ -628,7 +640,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     display.attachSessionLocker(
       locker.launch(config.sessionLocker, socketPath, config.lockerArgs)
     )
-  let captureConfigured = config.captureHelper.len > 0 or config.portalGrim.len > 0
+  let captureConfigured =
+    config.captureHelper.len > 0 or config.portalNative or config.portalGrim.len > 0
   let captureActive = captureConfigured or config.vncSocket.len > 0
   var captureHelper = WaylandHelper()
   defer:
@@ -645,7 +658,9 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     var submittedSelectorPrompt = 0'u64
     defer:
       portal.close()
-    if config.portalGrim.len > 0:
+    if config.portalNative:
+      portal.start(interactive = true)
+    elif config.portalGrim.len > 0:
       portal.start(config.portalGrim, socketPath, interactive = true)
   when defined(lameLiveVnc):
     var mirror = LiveMirror()
@@ -793,10 +808,15 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         display.setOutputCaptureAvailable(available)
       when defined(lameLiveVnc):
         mirror.update(available, changed, int(outputWidth), int(outputHeight))
+      let submissionDone = session.presentationPending() == 0
+      when defined(lameScreenshotPortal):
+        var completedScreen = 0'u64
       if not available:
         captured = CaptureSubmission()
-      elif session.presentationPending() == 0:
+      elif submissionDone:
         if sample.isSome and captured.epoch == epoch:
+          when defined(lameScreenshotPortal):
+            completedScreen = captured.screen
           let screenshot = captured.request.captures(true)
           var mirrorFrame = false
           when defined(lameLiveVnc):
@@ -818,9 +838,12 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           when defined(lameLiveVnc):
             if mirrorFrame:
               mirror.publish(withCursor)
-        captured = CaptureSubmission()
       when defined(lameScreenshotPortal):
-        portal.step(display, available and not changed)
+        portal.step(
+          display, available and not changed, completedScreen, captured.withoutCursor
+        )
+      if submissionDone:
+        captured = CaptureSubmission()
       when defined(lameLiveVnc):
         # Service RFB only after the lock state and completed scanout agree.
         mirror.dispatch()
@@ -855,7 +878,12 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           display.prepareOutputCapture()
         else:
           OutputCaptureRequest()
-      var capturePending = capture.captures() or capture.captures(true)
+      var screen = 0'u64
+      when defined(lameScreenshotPortal):
+        if not showSelector:
+          screen = portal.screenCaptureRequest()
+      let retainWithoutCursor = capture.captures() or screen != 0
+      var capturePending = retainWithoutCursor or capture.captures(true)
       if revision != lastRevision or cursorRevision != lastCursorRevision or
           epoch != lastEpoch or x != lastX or y != lastY or selectorChanged or
           display.hasPendingPresentation() or capturePending or mirrorNeedsFrame:
@@ -868,7 +896,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
             damage.addDamage(bounds)
             lastCursorBounds = bounds
           damage = geometry.physicalDamage(damage)
-          if epoch != lastEpoch or capture.captures() or selectorChanged:
+          if epoch != lastEpoch or retainWithoutCursor or selectorChanged:
             damage = Rect(width: int64(outputWidth), height: int64(outputHeight))
           var nativeDamage = NativeDamage(
             x: int32(damage.x),
@@ -878,7 +906,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           )
           session.beginGpu(nativeDamage, nativeX, nativeY).check(session)
           if nativeDamage.width > 0:
-            if capture.captures():
+            if retainWithoutCursor:
               display.drawTextures(includeCursor = false)
               withoutCursor =
                 session.captureFrame(outputWidth, outputHeight, drawing = true)
@@ -895,7 +923,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         else:
           if revision != lastRevision:
             cachedFrame = display.compose()
-          if capture.captures():
+          if retainWithoutCursor:
             # KMS scans out XRGB, so the captured desktop is opaque even where
             # composition has transparent pixels.
             withoutCursor = ShmFrame(
@@ -931,15 +959,17 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
             submittedSelectorPrompt = drawnPrompt
           if clock >= 0:
             display.submitPresentation()
-          if capture.captures() and withoutCursor.pixels.len == 0:
+          if retainWithoutCursor and withoutCursor.pixels.len == 0:
             display.setOutputCaptureAvailable(false)
             capture = OutputCaptureRequest()
+            screen = 0
             capturePending = false
           if capturePending or mirrorViewers:
             captured = CaptureSubmission(
               request: capture,
               withoutCursor: withoutCursor,
               epoch: epoch,
+              screen: screen,
               mirror: mirrorViewers,
             )
         lastRevision = revision
