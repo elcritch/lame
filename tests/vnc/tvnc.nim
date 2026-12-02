@@ -163,6 +163,8 @@ proc main() {.lameRaises.} =
   vnc.close()
   vnc.close()
   assert vnc.eventFd() == -1
+  assert vnc.openOutput()
+  vnc.close()
 
 try:
   main()

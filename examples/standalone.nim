@@ -21,6 +21,8 @@ import lame/private/[oscompat, posixcompat]
 from lame/private/scene import addDamage
 import ./kms/[cursortheme, renderer]
 import ./waylandhelper
+when defined(lameLiveVnc):
+  import ./vnc/livemirror
 when defined(lameScreenshotPortal):
   import ./portal/screenshotportal
 include ../src/lame/private/errorpragmas
@@ -59,6 +61,7 @@ type
 
   Configuration = object
     card, connector, mode, socket, outputControl: string
+    vncSocket: string
     clipboardManager, sessionLocker, inputMethod, captureHelper, portalGrim: string
     devices, clipboardArgs, lockerArgs, inputMethodArgs, captureArgs: seq[string]
     lockOnStart: bool
@@ -69,6 +72,7 @@ type
     request: OutputCaptureRequest
     withoutCursor: ShmFrame
     epoch: uint64
+    mirror: bool
 
   InputState = object
     capabilities: uint32
@@ -186,7 +190,7 @@ const usage =
   "[--input-method absolute-path] [--input-method-arg argument] " &
   "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start] " &
   "[--capture-helper absolute-path] [--capture-arg argument] " &
-  "[--screenshot-portal absolute-grim-path]"
+  "[--screenshot-portal absolute-grim-path] [--vnc-socket absolute-path]"
 
 let SIGUSR1 {.importc, header: "<signal.h>".}: cint
 
@@ -274,6 +278,14 @@ proc configuration(): Configuration {.lameRaises.} =
       result.captureHelper = value
     of "--capture-arg":
       result.captureArgs.add(value)
+    of "--vnc-socket":
+      when defined(lameLiveVnc):
+        if result.vncSocket.len != 0 or value.len == 0 or value[0] != '/' or
+            '\0' in value:
+          failWire("Specify one absolute VNC socket path.")
+        result.vncSocket = value
+      else:
+        failWire("Build with -d:lameLiveVnc and Neat VNC to enable --vnc-socket.")
     of "--screenshot-portal":
       when defined(lameScreenshotPortal):
         if result.portalGrim.len != 0 or value.len == 0 or value[0] != '/':
@@ -583,6 +595,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       locker.launch(config.sessionLocker, socketPath, config.lockerArgs)
     )
   let captureConfigured = config.captureHelper.len > 0 or config.portalGrim.len > 0
+  let captureActive = captureConfigured or config.vncSocket.len > 0
   var captureHelper = WaylandHelper()
   defer:
     captureHelper.terminate()
@@ -598,6 +611,13 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       portal.close()
     if config.portalGrim.len > 0:
       portal.start(config.portalGrim, socketPath)
+  when defined(lameLiveVnc):
+    var mirror = LiveMirror()
+    defer:
+      mirror.close()
+    if config.vncSocket.len > 0:
+      mirror.start(config.vncSocket, int(outputWidth), int(outputHeight))
+      echo "RFB_SOCKET=", config.vncSocket
   echo "WAYLAND_DISPLAY=", socketPath
   stdout.flushFile()
   let start = getMonoTime()
@@ -642,7 +662,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     let presented = session.stepSession()
     presented.check(session)
     var sample = default(Option[PresentationSample])
-    if clock >= 0 or captureConfigured:
+    if clock >= 0 or captureActive:
       var nativeSample = NativePresentation()
       if session.takePresentation(nativeSample) != 0:
         sample = some(
@@ -695,6 +715,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       display.step(8)
     finally:
       session.setLock(display.sessionLocked(), display.sessionLockFrame())
+      when defined(lameLiveVnc):
+        mirror.setLock(display.sessionLocked())
     let lockedFrame = session.takeLockFrame()
     if lockedFrame != 0:
       display.confirmSessionLock(lockOutput, lockedFrame)
@@ -711,35 +733,53 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     )
     session.syncPointerPosition(display, geometry, input)
     let epoch = session.outputEpoch()
-    if captureConfigured:
+    var mirrorViewers, mirrorNeedsFrame = false
+    if captureActive:
       # An output restart can keep the same dimensions but replace the scanout.
       let changed = epoch != captureEpoch
       if changed:
-        display.setOutputCaptureAvailable(false)
+        if captureConfigured:
+          display.setOutputCaptureAvailable(false)
         captureEpoch = epoch
         captured = CaptureSubmission()
       let available = session.canCapture(outputWidth, outputHeight)
-      display.setOutputCaptureAvailable(available)
+      if captureConfigured:
+        display.setOutputCaptureAvailable(available)
+      when defined(lameLiveVnc):
+        mirror.update(available, changed, int(outputWidth), int(outputHeight))
       if not available:
         captured = CaptureSubmission()
       elif session.presentationPending() == 0:
         if sample.isSome and captured.epoch == epoch:
+          let screenshot = captured.request.captures(true)
+          var mirrorFrame = false
+          when defined(lameLiveVnc):
+            mirrorFrame = captured.mirror and mirror.hasViewers()
           var withCursor = ShmFrame()
-          if captured.request.captures(true):
+          if screenshot or mirrorFrame:
             withCursor =
               session.captureFrame(outputWidth, outputHeight, drawing = false)
-          if captured.request.captures(true) and withCursor.pixels.len == 0:
-            display.setOutputCaptureAvailable(false)
-          else:
-            display.finishOutputCapture(
-              captured.request,
-              sample.get(),
-              withoutCursor = captured.withoutCursor,
-              withCursor = withCursor,
-            )
+          if captureConfigured:
+            if screenshot and withCursor.pixels.len == 0:
+              display.setOutputCaptureAvailable(false)
+            else:
+              display.finishOutputCapture(
+                captured.request,
+                sample.get(),
+                withoutCursor = captured.withoutCursor,
+                withCursor = withCursor,
+              )
+          when defined(lameLiveVnc):
+            if mirrorFrame:
+              mirror.publish(withCursor)
         captured = CaptureSubmission()
       when defined(lameScreenshotPortal):
         portal.step(display, available and not changed)
+      when defined(lameLiveVnc):
+        # Service RFB only after the lock state and completed scanout agree.
+        mirror.dispatch()
+        mirrorViewers = available and mirror.hasViewers()
+        mirrorNeedsFrame = mirrorViewers and mirror.needsFrame()
     if session.canPresent() != 0:
       let visible = display.pointerState().visible
       let x =
@@ -757,15 +797,15 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       let native = display.usesNativeCursor()
       let nativeX = if native: x else: -1.cint
       let nativeY = if native: y else: -1.cint
-      let capture =
+      var capture =
         if captureConfigured:
           display.prepareOutputCapture()
         else:
           OutputCaptureRequest()
-      let capturePending = capture.captures() or capture.captures(true)
+      var capturePending = capture.captures() or capture.captures(true)
       if revision != lastRevision or cursorRevision != lastCursorRevision or
           epoch != lastEpoch or x != lastX or y != lastY or
-          display.hasPendingPresentation() or capturePending:
+          display.hasPendingPresentation() or capturePending or mirrorNeedsFrame:
         var withoutCursor = ShmFrame()
         if nativeRenderer != nil:
           var damage = display.takeSceneDamage()
@@ -826,9 +866,14 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
             display.submitPresentation()
           if capture.captures() and withoutCursor.pixels.len == 0:
             display.setOutputCaptureAvailable(false)
-          elif capturePending:
+            capture = OutputCaptureRequest()
+            capturePending = false
+          if capturePending or mirrorViewers:
             captured = CaptureSubmission(
-              request: capture, withoutCursor: withoutCursor, epoch: epoch
+              request: capture,
+              withoutCursor: withoutCursor,
+              epoch: epoch,
+              mirror: mirrorViewers,
             )
         lastRevision = revision
         lastCursorRevision = cursorRevision

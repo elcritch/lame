@@ -12,6 +12,29 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#ifdef LAME_MOCK_PRIVATE_TEST
+#include <gbm.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+struct gbm_device *gbm_create_device(int fd) {
+  (void)fd;
+  errno = ENODEV;
+  return NULL;
+}
+
+int __real_connect(int fd, const struct sockaddr *address, socklen_t length);
+
+int __wrap_connect(int fd, const struct sockaddr *address, socklen_t length) {
+  if (length == sizeof(struct sockaddr_un) && address->sa_family == AF_UNIX &&
+      !strcmp(((const struct sockaddr_un *)address)->sun_path, "/var/run/devd.seqpacket.pipe")) {
+    errno = ENOENT;
+    return -1;
+  }
+  return __real_connect(fd, address, length);
+}
+#endif
+
 enum { width = 640, height = 480, saved = 51, output_count = 2 };
 static int opened, flipped, handles, painted;
 static unsigned seat_state;
@@ -175,7 +198,9 @@ drmModeConnectorPtr drmModeGetConnector(int fd, uint32_t id) {
   result->encoders = &encoders[index];
   result->encoder_id = route[index] ? encoders[index] : 0;
   result->connector_id = id;
-  result->connection = getenv("LAME_MOCK_UNPLUGGED") ? DRM_MODE_DISCONNECTED : DRM_MODE_CONNECTED;
+  const char *unplugged = getenv("LAME_MOCK_UNPLUGGED_PATH");
+  result->connection = getenv("LAME_MOCK_UNPLUGGED") || (unplugged && access(unplugged, F_OK) == 0)
+    ? DRM_MODE_DISCONNECTED : DRM_MODE_CONNECTED;
   return result;
 }
 
@@ -344,6 +369,8 @@ int drmModePageFlip(int fd, uint32_t id, uint32_t fb, uint32_t flags, void *data
   flips[index].data = data;
   flips[index].fd = fd;
   flips[index].order = ++submitted;
+  if (getenv("LAME_MOCK_TRACE_FLIPS"))
+    fprintf(stderr, "mock submit %u\n", submitted);
   front[index] = fb;
   pending_polls = 0;
   return 0;

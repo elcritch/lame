@@ -245,6 +245,9 @@ build/lame-standalone --drm /dev/dri/card0 \
 WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/lame-standalone" build/simple-shm
 ```
 
+To view this output over a private Unix socket, enable the optional
+[standalone VNC mirror](examples/vnc/README.md#standalone-kms-mirror).
+
 Pass `--clipboard-manager` with the absolute path to a foreground clipboard
 manager that supports `ext-data-control-v1`. Each `--clipboard-arg` supplies one
 argument. For example, with `wl-clip-persist` 0.5.0 installed at this path, add

@@ -1,7 +1,8 @@
-## Experimental, single-threaded adapter for Neat VNC 1.x and AML 1.x.
+## Single-threaded adapter for Neat VNC 1.x and AML 1.x.
 
 when defined(nimony):
   {.feature: "lenientnils".}
+  {.feature: "assumeSync".}
 else:
   {.experimental: "views".}
 
@@ -34,7 +35,6 @@ type
 proc newLoop(): nil ptr Aml {.importc: "aml_new".}
 proc defaultLoop(): nil ptr Aml {.importc: "aml_get_default".}
 proc setDefaultLoop(loop: nil ptr Aml) {.importc: "aml_set_default".}
-proc unrefLoop(loop: ptr Aml): cint {.importc: "aml_loop_unref".}
 proc loopFd(loop: ptr Aml): cint {.importc: "aml_loop_get_fd".}
 proc pollLoop(loop: ptr Aml, timeout: int64): cint {.importc: "aml_poll".}
 proc dispatchLoop(loop: ptr Aml) {.importc: "aml_dispatch".}
@@ -63,6 +63,8 @@ proc setServerData(
 
 proc getServerData(server: ptr Nvnc): pointer {.importc: "nvnc_get_userdata".}
 proc clientServer(client: ptr VncClient): ptr Nvnc {.importc: "nvnc_client_get_server".}
+proc firstClient(server: ptr Nvnc): nil ptr VncClient {.importc: "nvnc_client_first".}
+proc closeClient(client: ptr VncClient) {.importc: "nvnc_client_close".}
 proc setClientData(
   client: ptr VncClient, data: pointer, cleanup: ClientCleanup
 ) {.importc: "nvnc_client_set_userdata".}
@@ -101,7 +103,15 @@ proc copyPixels(
   destination: pointer, source: ptr uint32, size: csize_t
 ): pointer {.importc: "memcpy", header: "<string.h>", cdecl, raises: [].}
 
+proc clearPixels(
+  destination: pointer, value: cint, size: csize_t
+): pointer {.importc: "memset", header: "<string.h>", cdecl, raises: [].}
+
 const xrgb8888 = 0x3432_5258'u32 # DRM fourcc XR24
+
+var
+  processLoop: nil ptr Aml
+  loopInUse: bool
 
 proc `=destroy`(output: VncOutput) =
   if output.server != nil:
@@ -109,9 +119,7 @@ proc `=destroy`(output: VncOutput) =
   if output.display != nil:
     unrefDisplay(output.display)
   if output.loop != nil:
-    if defaultLoop() == output.loop:
-      setDefaultLoop(nil)
-    discard unrefLoop(output.loop)
+    loopInUse = false
 
 proc `=wasMoved`(output: var VncOutput) =
   output.server = nil
@@ -124,26 +132,31 @@ proc `=copy`(dest: var VncOutput, source: VncOutput) {.error.}
 proc `=dup`(output: VncOutput): VncOutput {.error.}
 
 proc close*(output: var VncOutput) =
-  ## Disconnects clients before releasing the display and event loop. Keep
+  ## Disconnects clients before releasing the display. Keep
   ## callback context alive until this returns and call outside AML dispatch.
   let owned = move(output)
   discard owned
 
-proc openOutput*(output: var VncOutput): bool =
+proc openOutput*(output: var VncOutput, name: cstring = "LAME VNC prototype"): bool =
   ## Neat VNC uses the process-wide AML default. Keep all calls on one thread.
-  if output.loop != nil or defaultLoop() != nil:
+  if output.loop != nil or loopInUse or defaultLoop() != processLoop:
     return false
-  output.loop = newLoop()
-  if output.loop == nil:
-    return false
-  setDefaultLoop(output.loop)
+  if processLoop == nil:
+    processLoop = newLoop()
+    if processLoop == nil:
+      return false
+    # A disconnected client's encoder can still schedule workers through the
+    # default AML loop. Keep it alive for the process, including between servers.
+    setDefaultLoop(processLoop)
+  output.loop = processLoop
+  loopInUse = true
   output.server = newServer()
   output.display = newDisplay(0, 0)
   if output.server == nil or output.display == nil:
     output.close()
     return false
   addDisplay(output.server, output.display)
-  setName(output.server, "LAME VNC prototype")
+  setName(output.server, name)
   true
 
 proc listenPrivate*(output: VncOutput, path: string): bool =
@@ -162,6 +175,19 @@ proc dispatch*(output: VncOutput) =
   if output.loop != nil and pollLoop(output.loop, 0) > 0:
     dispatchLoop(output.loop)
 
+func isOpen*(output: VncOutput): bool =
+  output.server != nil
+
+proc hasViewers*(output: VncOutput): bool =
+  output.isOpen() and firstClient(output.server) != nil
+
+proc disconnectViewers*(output: VncOutput) =
+  ## Close ready clients outside AML dispatch. Replace the cached framebuffer
+  ## before the next dispatch to cover clients still in the handshake.
+  if output.isOpen():
+    while (let client = firstClient(output.server); client != nil):
+      closeClient(client)
+
 proc setInputHandlers*(
     output: VncOutput, context: pointer, key: KeyHandler, pointerEvent: PointerHandler
 ) =
@@ -176,14 +202,32 @@ proc inputContext*(client: ptr VncClient): pointer =
 proc onDisconnect*(client: ptr VncClient, context: pointer, callback: ClientCleanup) =
   setClientData(client, context, callback)
 
+func validFrameSize*(width, height: int): bool =
+  width > 0 and height > 0 and width <= int(high(int16)) and height <= int(high(int16)) and
+    int64(width) * int64(height) <= int64(MaxShmFrameBytes div sizeof(uint32))
+
+proc submitFrame(output: var VncOutput, frame: ptr NvncFrame, width, height: int) =
+  feedFrame(output.display, frame)
+  unrefFrame(frame)
+  output.lastWidth = width
+  output.lastHeight = height
+
+proc publishBlack*(output: var VncOutput, width, height: int): bool =
+  if output.display == nil or not validFrameSize(width, height):
+    return false
+  let frame = newFrame(uint16(width), uint16(height), xrgb8888, uint16(width))
+  if frame == nil:
+    return false
+  discard clearPixels(getPixels(frame), 0, csize_t(width * height * sizeof(uint32)))
+  output.submitFrame(frame, width, height)
+  true
+
 proc publish*(output: var VncOutput, snapshot: ShmFrame, damage = Rect()): bool =
   ## Copy into a Neat VNC allocation that it can hold through asynchronous
   ## encoding. LAME can discard or reuse its own snapshot after this call.
   let width = snapshot.width
   let height = snapshot.height
-  if output.display == nil or width <= 0 or height <= 0 or width > int(high(int16)) or
-      height > int(high(int16)) or
-      int64(width) * int64(height) > int64(MaxShmFrameBytes div sizeof(uint32)):
+  if output.display == nil or not validFrameSize(width, height):
     return false
   let pixels = snapshot.packedPixels()
   if pixels.len == 0:
@@ -211,8 +255,5 @@ proc publish*(output: var VncOutput, snapshot: ShmFrame, damage = Rect()): bool 
     )
     setDamage(frame, addr region)
     finiRegion(addr region)
-  feedFrame(output.display, frame)
-  unrefFrame(frame)
-  output.lastWidth = width
-  output.lastHeight = height
+  output.submitFrame(frame, width, height)
   true

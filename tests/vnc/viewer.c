@@ -6,21 +6,33 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 enum { surface_width = 8, surface_height = 4, desktop_width = 800, desktop_height = 400 };
-static uint32_t framebuffer[desktop_width * desktop_height];
+static uint32_t *framebuffer;
+static bool snapshot;
 static int width, height;
 static bool frame_ready;
 static size_t received_pixels;
 
 static rfbBool use_framebuffer(rfbClient *client)
 {
-    if (client->width != width || client->height != height) {
+    if (snapshot) {
+        width = client->width;
+        height = client->height;
+    }
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384 ||
+        (uint64_t)width * height > 32u * 1024 * 1024 ||
+        client->width != width || client->height != height) {
         fprintf(stderr, "Unexpected RFB framebuffer size %dx%d\n", client->width, client->height);
         return FALSE;
     }
-    memset(framebuffer, 0, sizeof(framebuffer));
+    uint32_t *next = calloc((size_t)width * height, sizeof(*next));
+    if (!next)
+        return FALSE;
+    free(framebuffer);
+    framebuffer = next;
     client->frameBuffer = (uint8_t *)framebuffer;
     return TRUE;
 }
@@ -89,18 +101,66 @@ static bool matches_frame(int stage, bool diagnostic)
     return true;
 }
 
+static bool read_update(rfbClient *client)
+{
+    frame_ready = false;
+    received_pixels = 0;
+    while (!frame_ready) {
+        if (WaitForMessage(client, 5000000) <= 0 || !HandleRFBServerMessage(client)) {
+            fprintf(stderr, "RFB framebuffer update was not delivered\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool write_snapshot(rfbClient *client, const char *wait_rgb)
+{
+    if (strlen(wait_rgb) != 6 || strspn(wait_rgb, "0123456789abcdefABCDEF") != 6)
+        return false;
+    const uint32_t color = strtoul(wait_rgb, NULL, 16);
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0)
+        return false;
+    const time_t deadline = time.tv_sec + 6;
+    /* A new mirror peer can start on black while the first DRM flip is pending. */
+    for (;;) {
+        if (!read_update(client))
+            return false;
+        size_t matching = 0;
+        for (size_t i = 0; i < (size_t)width * height; ++i)
+            if ((framebuffer[i] & 0xffffff) == color)
+                ++matching;
+        size_t total = (size_t)width * height;
+        if (matching >= (total < 64 ? total : 64))
+            break;
+        if (clock_gettime(CLOCK_MONOTONIC, &time) != 0 || time.tv_sec >= deadline) {
+            fprintf(stderr, "RFB snapshot color %s did not appear\n", wait_rgb);
+            return false;
+        }
+    }
+    uint8_t *row = malloc((size_t)width * 3);
+    if (!row)
+        return false;
+    bool ok = printf("P6\n%d %d\n255\n", width, height) > 0;
+    for (int y = 0; ok && y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            uint32_t pixel = framebuffer[(size_t)y * width + x];
+            row[3 * x] = pixel >> 16;
+            row[3 * x + 1] = pixel >> 8;
+            row[3 * x + 2] = pixel;
+        }
+        ok = fwrite(row, 3, width, stdout) == (size_t)width;
+    }
+    free(row);
+    return ok && fflush(stdout) == 0;
+}
+
 static bool check_frame(rfbClient *client, int stage, bool allow_previous)
 {
     do {
-        frame_ready = false;
-        received_pixels = 0;
-        while (!frame_ready) {
-            if (WaitForMessage(client, 3000000) <= 0 ||
-                !HandleRFBServerMessage(client)) {
-                fprintf(stderr, "RFB frame %d was not delivered\n", stage);
-                return false;
-            }
-        }
+        if (!read_update(client))
+            return false;
         /* An incremental request may have already queued the previous image. */
     } while (allow_previous && matches_frame(stage - 1, false));
     return matches_frame(stage, true);
@@ -108,11 +168,12 @@ static bool check_frame(rfbClient *client, int stage, bool allow_previous)
 
 int main(int argc, char **argv)
 {
-    if (argc != 4 || argv[1][0] != '/' ||
+    snapshot = argc == 5 && strcmp(argv[3], "snapshot") == 0;
+    if ((argc != 4 && !snapshot) || argv[1][0] != '/' ||
         (strcmp(argv[2], "raw") != 0 && strcmp(argv[2], "zrle") != 0) ||
-        (strcmp(argv[3], "initial") != 0 && strcmp(argv[3], "reconnect") != 0 &&
+        (!snapshot && strcmp(argv[3], "initial") != 0 && strcmp(argv[3], "reconnect") != 0 &&
             strcmp(argv[3], "mirror") != 0)) {
-        fprintf(stderr, "Usage: vnc-viewer /path/to/private/socket raw|zrle initial|reconnect|mirror\n");
+        fprintf(stderr, "Usage: vnc-viewer /path/to/private/socket raw|zrle initial|reconnect|mirror|snapshot RRGGBB\n");
         return EXIT_FAILURE;
     }
 
@@ -141,9 +202,18 @@ int main(int argc, char **argv)
     client->MallocFrameBuffer = use_framebuffer;
     client->GotFrameBufferUpdate = rectangle_received;
     client->FinishedFrameBufferUpdate = frame_finished;
-    if (!rfbInitClient(client, NULL, NULL))
-        return EXIT_FAILURE; /* LibVNCClient releases the client on failure. */
+    if (!rfbInitClient(client, NULL, NULL)) {
+        /* LibVNCClient releases the client on failure. */
+        free(framebuffer);
+        return EXIT_FAILURE;
+    }
 
+    if (snapshot) {
+        bool ok = write_snapshot(client, argv[4]);
+        rfbClientCleanup(client);
+        free(framebuffer);
+        return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     bool verified = check_frame(client, first_stage, false);
     if (verified && raw) {
         fprintf(stderr, "Raw full refresh contained %zu pixel bytes\n",
@@ -164,5 +234,6 @@ int main(int argc, char **argv)
             width, height, argv[2], argv[3], client->major, client->minor);
     }
     rfbClientCleanup(client);
+    free(framebuffer);
     return verified ? EXIT_SUCCESS : EXIT_FAILURE;
 }
