@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run after replaying atlas.lock. The restart check uses two headless Foot PTYs.
+# Run after replaying atlas.lock. The live layout and restart checks use Foot.
 set -eu
 cd "$(dirname "$0")/.."
 nimony=${NIMONY:-nimony}

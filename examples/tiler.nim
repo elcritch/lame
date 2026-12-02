@@ -1,4 +1,4 @@
-## Tile up to two root windows in the primary output's work area.
+## Tile up to three root windows in the primary output's work area.
 
 import std/os
 when defined(nimony):
@@ -21,7 +21,7 @@ proc tile(
   let area = state.workArea
   if state.locked or area.width < 1 or area.height < 1:
     return
-  var windows = default(array[2, ManagedWindow])
+  var windows = default(array[3, ManagedWindow])
   var count = 0
   for window in index.values:
     if window.parentId == 0:
@@ -29,17 +29,11 @@ proc tile(
       inc count
       if count == windows.len:
         break
-  let split =
-    if windows[1].id != 0:
-      area.width div 2
-    else:
-      area.width
-  for i in 0 ..< windows.len:
+  for i in 0 ..< count:
     let window = windows[i]
-    if window.id == 0:
-      break
-    let offset = if i == 0: 0'i64 else: split
-    let width = fit((if i == 0: split else: area.width - split), window.maxWidth)
+    let offset = area.width * int64(i) div int64(count)
+    let nextOffset = area.width * int64(i + 1) div int64(count)
+    let width = fit(nextOffset - offset, window.maxWidth)
     let height = fit(area.height, window.maxHeight)
     if width < max(1, window.minWidth) or height < max(1, window.minHeight):
       continue

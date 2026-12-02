@@ -1,7 +1,8 @@
-"""Kill and replace the tiler while two Foot windows and their PTYs stay alive."""
+"""Exercise live tiling and tiler replacement with real Foot windows and PTYs."""
 
 import json
 import os
+import select
 import socket
 import stat
 import struct
@@ -91,6 +92,21 @@ def uint(value):
     raise ValueError(f"Integer too large for CBOR: {value}")
 
 
+def read_frame(handle):
+    header = handle.read(4)
+    length, = struct.unpack("!I", header)
+    assert 0 < length <= 4 * 1024 * 1024
+    payload = handle.read(length)
+    assert len(payload) == length
+    return header, payload
+
+
+def manager_state(reply):
+    version, opcode, revision, locked, work_area, windows = reply
+    assert (version, opcode, locked, work_area) == (1, 0, False, [0, 0, 640, 480])
+    return revision, {window["appId"]: window for window in windows}
+
+
 @contextmanager
 def observer(path):
     with socket.socket(socket.AF_UNIX) as connection:
@@ -99,14 +115,11 @@ def observer(path):
         with connection.makefile("rb") as handle:
             def request(payload):
                 connection.sendall(struct.pack("!I", len(payload)) + payload)
-                length, = struct.unpack("!I", handle.read(4))
-                assert 0 < length <= 4 * 1024 * 1024
-                return decode_cbor(handle.read(length))
+                _, reply = read_frame(handle)
+                return decode_cbor(reply)
 
             def snapshot():
-                version, opcode, revision, locked, work_area, windows = request(b"\x82\x01\x00")
-                assert (version, opcode, locked, work_area) == (1, 0, False, [0, 0, 640, 480])
-                return revision, {window["appId"]: window for window in windows}
+                return manager_state(request(b"\x82\x01\x00"))
 
             def place(revision, window, *bounds):
                 message = b"\x85\x01\x01" + uint(revision) + uint(window["id"]) + b"\x84"
@@ -116,29 +129,147 @@ def observer(path):
             yield snapshot, place
 
 
-def run(headless, tiler):
-    with tempfile.TemporaryDirectory(prefix="lame-wm-", dir="/tmp") as name, ExitStack() as peers:
+@contextmanager
+def tiler_snapshots(tiler, manager):
+    # The host allows one manager connection. Relay the tiler's exchanges to
+    # observe acknowledged bounds while the same tiler stays connected.
+    path = manager.with_name("relay")
+    with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as upstream:
+        listener.bind(str(path))
+        listener.listen()
+        listener.settimeout(8)
+        upstream.settimeout(8)
+        upstream.connect(str(manager))
+        with process([tiler, path]), listener.accept()[0] as downstream:
+            downstream.settimeout(8)
+            with upstream.makefile("rb") as replies, downstream.makefile("rb") as requests:
+                revision = 0
+                pending = False
+
+                def snapshot():
+                    nonlocal revision, pending
+                    while True:
+                        if not pending:
+                            upstream.sendall(b"".join(read_frame(requests)))
+                        header, payload = read_frame(replies)
+                        pending = False
+                        downstream.sendall(header + payload)
+                        reply = decode_cbor(payload)
+                        if reply[:2] == [1, 0]:
+                            revision, windows = manager_state(reply)
+                            return windows
+
+                def wait_until_idle():
+                    nonlocal pending
+                    header, payload = read_frame(requests)
+                    assert decode_cbor(payload) == [1, 2, revision]
+                    upstream.sendall(header + payload)
+                    pending = True
+                    # Let the headless host process the request before changing any windows.
+                    readable, _, _ = select.select([upstream], [], [], 0.05)
+                    assert not readable, "tiler wait returned before a change"
+
+                yield snapshot, wait_until_idle
+
+
+@contextmanager
+def display(headless):
+    with tempfile.TemporaryDirectory(prefix="lame-wm-", dir="/tmp") as name:
         directory = Path(name)
         manager = directory / "wm"
         wayland = directory / "wayland-test"
         env = dict(os.environ, XDG_RUNTIME_DIR=name, WAYLAND_DISPLAY=wayland.name)
         env.pop("WAYLAND_SOCKET", None)
-        host = peers.enter_context(process([headless, "--window-manager-socket", manager, wayland], env=env))
-        wait_for(manager.is_socket, "the manager socket")
-        assert stat.S_IMODE(manager.stat().st_mode) == 0o600
 
         config = directory / "foot.ini"
         config.write_text("[main]\nfont=monospace:size=11\nworkers=1\nresize-by-cells=no\n"
                           "initial-window-size-pixels=240x200\n")
+        with process([headless, "--window-manager-socket", manager, wayland], env=env) as host:
+            wait_for(manager.is_socket, "the manager socket")
+            assert stat.S_IMODE(manager.stat().st_mode) == 0o600
+            yield host, manager, env
+
+
+@contextmanager
+def terminal(manager, env, label):
+    report = manager.with_name(f"pty-{label}")
+    with process([
+        "foot", "--config", manager.with_name("foot.ini"), "--app-id", f"lame.test.{label}",
+        "--title", f"Tiler terminal {label}", sys.executable, "-B", __file__, "child", report,
+    ], env=env) as app:
+        yield app, report
+
+
+def run_live(headless, tiler):
+    with display(headless) as (_, manager, env), tiler_snapshots(tiler, manager) as (snapshot, wait_until_idle):
+        assert not snapshot()
+        wait_until_idle()
+
+        def wait_for_columns(*labels):
+            names = {f"lame.test.{label}" for label in labels}
+
+            def applied():
+                windows = snapshot()
+                if set(windows) != names:
+                    return False
+                count = len(windows)
+                for i, window in enumerate(sorted(windows.values(), key=lambda window: window["id"])):
+                    x = 640 * i // count
+                    bounds = {"x": x, "y": 0, "width": 640 * (i + 1) // count - x, "height": 480}
+                    if window["bounds"] != bounds:
+                        return False
+                return {name: window["id"] for name, window in windows.items()}
+
+            description = f"acknowledged bounds for {len(labels)} live tiles ({', '.join(labels)})"
+            try:
+                return wait_for(applied, description)
+            except TimeoutError as error:
+                raise RuntimeError(f"Timed out waiting for {description}") from error
+
+        def pty_after_layout(report):
+            after = time.monotonic()
+
+            def advanced():
+                if report.exists():
+                    current = json.loads(report.read_text())
+                    if current[-1] > after:
+                        return current
+
+            return wait_for(advanced, "the first PTY after layout")
+
+        with terminal(manager, env, "one") as (first, report):
+            original_ids = wait_for_columns("one")
+            original = pty_after_layout(report)
+            wait_until_idle()
+            with terminal(manager, env, "two"):
+                split_ids = wait_for_columns("one", "two")
+                assert split_ids["lame.test.one"] == original_ids["lame.test.one"]
+                split = pty_after_layout(report)
+                assert split[:2] == original[:2] and split[2][1] < original[2][1]
+                wait_until_idle()
+                with terminal(manager, env, "three"):
+                    third_ids = wait_for_columns("one", "two", "three")
+                    assert all(third_ids[name] == id_ for name, id_ in split_ids.items())
+                    thirds = pty_after_layout(report)
+                    assert thirds[:2] == original[:2] and thirds[2][1] < split[2][1]
+                    wait_until_idle()
+                assert wait_for_columns("one", "two") == split_ids
+                assert pty_after_layout(report)[:3] == split[:3]
+                wait_until_idle()
+            assert wait_for_columns("one") == original_ids
+            assert pty_after_layout(report)[:3] == original[:3]
+            assert first.poll() is None
+    print("The live tiler kept the original Foot window and PTY through layouts of one, two, and three columns.")
+
+
+def run(headless, tiler):
+    with display(headless) as (host, manager, env), ExitStack() as peers:
         apps, reports = [], []
         with observer(manager) as (snapshot, _):
             for label in ("one", "two"):
-                report = directory / f"pty-{label}"
+                app, report = peers.enter_context(terminal(manager, env, label))
                 reports.append(report)
-                apps.append(peers.enter_context(process([
-                    "foot", "--config", config, "--app-id", f"lame.test.{label}",
-                    "--title", f"Tiler terminal {label}", sys.executable, "-B", __file__, "child", report,
-                ], env=env)))
+                apps.append(app)
                 wait_for(report.exists, f"the {label} PTY")
                 wait_for(lambda: snapshot()[1].get(f"lame.test.{label}"), f"the {label} window")
             _, initial = snapshot()
@@ -200,4 +331,5 @@ if __name__ == "__main__":
     if sys.argv[1] == "child":
         child(Path(sys.argv[2]))
     else:
+        run_live(sys.argv[1], sys.argv[2])
         run(sys.argv[1], sys.argv[2])

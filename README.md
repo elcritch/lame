@@ -48,11 +48,12 @@ build/lame-headless --window-manager-socket "$runtime/wm" "$runtime/wayland"
 
 In another terminal, set `runtime` to the printed directory and run
 `build/lame-tiler "$runtime/wm"`. Launch Wayland apps with
-`XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=wayland`. The tiler waits for a changed snapshot, uses the primary output's
-logical work area, and splits it into two
-columns for the two oldest mapped windows without parents. One window gets the
-full work area. The tiler respects client size limits and can be exited and
-started again while the applications keep running.
+`XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=wayland`. The tiler arranges up
+to the three oldest mapped windows without parents on the primary output.
+A single window gets the full logical work area. Two or three windows share
+it in equal columns, oldest on the left. The tiler respects client size
+limits and adjusts the layout as windows open and close. You can restart it
+while the applications keep running.
 
 Embedders can `import lame/windowmanager`, call `openWindowManager(path)`, and
 call `manager.step(display)` after each `display.step()` with a short timeout.
@@ -110,8 +111,9 @@ While locked, the snapshot contains an empty inventory and a zero work area.
 Malformed frames and unsupported versions close the manager connection.
 
 After replaying the Atlas lock, install Foot and run `sh tools/check-window-manager.sh`
-to build both programs, run the protocol and lock tests, and verify that two
-Wayland terminals keep their PTYs when the tiler is restarted.
+to build both programs and run the protocol and lock tests. The Foot test checks
+that live terminals resize as windows open and close and keep their PTYs across
+a tiler restart.
 
 ## Wayland client protocols
 
