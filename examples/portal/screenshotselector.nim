@@ -102,21 +102,6 @@ proc show(selector: var ScreenshotSelector, phase: ScreenshotPhase) =
   ) == 0:
     selector.rejected = true
     return
-  for i in 0 ..< selector.panel.pixels.len:
-    selector.panel.pixels[i] = selector.panel.pixels[i] or 0xff00_0000'u32
-
-proc requesterLabel(appId: string): string =
-  if appId.len == 0:
-    return "Requested by a host application"
-  result = "Requested by "
-  for i in 0 ..< min(appId.len, 28):
-    let c = appId[i]
-    if c in {'a' .. 'z', 'A' .. 'Z', '0' .. '9', '.', '_', '-'}:
-      result.add(c)
-    else:
-      result.add('?')
-  if appId.len > 28:
-    result.add("...")
 
 proc begin*(
     selector: var ScreenshotSelector,
@@ -136,7 +121,7 @@ proc begin*(
   selector.geometry = geometry
   selector.accepted = false
   selector.rejected = false
-  selector.requester = requesterLabel(appId)
+  selector.requester = appId
   let panelWidth = min(420, width - 24)
   const PanelHeight = 119
   selector.panelBounds = Rect(

@@ -21,12 +21,21 @@ for example in headless nested simple_shm; do
     -o:"$build/$example" "examples/$example.nim"
 done
 
-portal_packages='gio-2.0 cairo'
+portal_packages='gio-2.0 pangoft2 libpng'
 if pkg-config --exists $portal_packages; then
+  portal_cflags=$(pkg-config --cflags $portal_packages)
+  portal_libs=$(pkg-config --libs $portal_packages)
+  printf '\nTesting Screenshot selector text and PNG output\n'
+  # shellcheck disable=SC2086
+  "$cc" -std=gnu17 -Wall -Wextra -Werror $portal_cflags -Iexamples/portal \
+    examples/portal/screenshotui.c tests/portal/tscreenshotui.c \
+    $portal_libs -o "$build/test-screenshot-ui"
+  (cd "$build" && ./test-screenshot-ui)
+
   printf '\nBuilding the virtual Screenshot portal host and window fixture\n'
   "$nimony" c --path:src --nimcache:"$build/cache" \
-    --passC:"$(pkg-config --cflags $portal_packages)" \
-    --passL:"$(pkg-config --libs $portal_packages)" \
+    --passC:"$portal_cflags" \
+    --passL:"$portal_libs" \
     -o:"$build/portal-host" tests/portal/host.nim
   "$nimony" c --path:src --nimcache:"$build/cache" \
     -o:"$build/portal-window" tests/portal/window.nim
@@ -42,9 +51,18 @@ printf '\nBuilding standalone\n'
 if pkg-config --exists $portal_packages; then
   printf '\nBuilding standalone with Screenshot portal support\n'
   "$nimony" c -d:release -d:lameScreenshotPortal --path:src --nimcache:"$build/cache" \
-    --passC:"$kms_cflags $(pkg-config --cflags $portal_packages)" \
-    --passL:"$kms_libs $(pkg-config --libs $portal_packages)" \
+    --passC:"$kms_cflags $portal_cflags" \
+    --passL:"$kms_libs $portal_libs" \
     -o:"$build/standalone-portal" examples/standalone.nim
+
+  printf '\nChecking Screenshot portal library dependencies\n'
+  portal_dependencies=$(ldd "$build/portal-host" "$build/standalone-portal")
+  case "$portal_dependencies" in
+    *libcairo* | *libpixman*)
+      printf '%s\n' "$portal_dependencies" >&2
+      exit 1
+      ;;
+  esac
 fi
 
 printf '\nLoading cursor theme fixtures\n'

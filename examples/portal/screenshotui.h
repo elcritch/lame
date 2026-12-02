@@ -6,6 +6,6 @@
 int lame_screenshot_panel(uint32_t *pixels, int width, int height,
                           const char *title, const char *instructions,
                           const char *requester, const char *primary, const char *secondary);
-int lame_screenshot_write_png(const char *path, uint32_t *pixels, int width, int height);
+int lame_screenshot_write_png(const char *path, const uint32_t *pixels, int width, int height);
 
 #endif
