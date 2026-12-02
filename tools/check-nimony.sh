@@ -57,6 +57,19 @@ printf '\nRunning the KMS session lock test\n'
   $kms_libs -o "$build/test-kms-session-lock"
 "$build/test-kms-session-lock"
 
+printf '\nTesting offscreen GLES capture readback\n'
+# shellcheck disable=SC2086
+"$cc" -std=gnu17 -Wall -Wextra -Werror $kms_cflags -Iexamples \
+  tests/kms/test_gpu_capture.c $kms_libs -o "$build/test-gpu-capture"
+if LIBGL_ALWAYS_SOFTWARE=1 "$build/test-gpu-capture"; then
+  :
+else
+  status=$?
+  if [ "$status" -ne 77 ]; then
+    exit "$status"
+  fi
+fi
+
 printf '\nBuilding the GPU renderer test\n'
 # Running this test requires access to a DRM device with a GBM/EGL renderer.
 # shellcheck disable=SC2086

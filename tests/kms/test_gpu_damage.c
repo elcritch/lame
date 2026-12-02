@@ -52,6 +52,11 @@ int lame_gpu_target_begin_damage(struct lame_gpu_target *target, const struct la
   return 0;
 }
 
+int lame_gpu_target_read(struct lame_gpu_target *target, uint32_t *pixels) {
+  *pixels = target->fb;
+  return 0;
+}
+
 int lame_gpu_target_end(struct lame_gpu_target *target, int cursor_x, int cursor_y) {
   assert(target);
   assert((cursor_x < 0) == (cursor_y < 0));
@@ -90,7 +95,16 @@ int main(void) {
   const struct lame_damage first = {10, 20, 2, 2};
   const struct lame_damage second = {12, 21, 2, 3};
   begin(output, empty, -1, -1, full);
-  finish(output);
+  uint32_t front = 0, back = 0;
+  assert(lame_output_read_pixels(output, false, &front) == 0);
+  assert(lame_output_read_pixels(output, true, &back) == 0);
+  assert(front && back && front != back);
+  assert(lame_output_present_gpu(output) == 0);
+  uint32_t scanout = 0;
+  assert(lame_output_read_pixels(output, false, &scanout) == 0 && scanout == front);
+  assert(lame_output_read_pixels(output, true, &scanout) == -1 && errno == EBUSY);
+  assert(lame_output_dispatch(output) == 1);
+  assert(lame_output_read_pixels(output, false, &scanout) == 0 && scanout == back);
   begin(output, empty, -1, -1, full);
   finish(output);
   begin(output, first, -1, -1, first);

@@ -394,6 +394,43 @@ and capture kernel completion timestamps while the alternate mode renders 180
 frame callbacks. With 3840×2160 as the alternate mode, `4k-flips.tsv` contains
 the measured samples. Choose a new `--logs` directory for each live run.
 
+## Take a standalone screenshot
+
+Start the standalone KMS host with `--capture-helper` to authorize an executable
+on a private Wayland connection. Use a `grim` build with
+`ext-image-copy-capture-v1` support, such as grim 1.5.0. Pass each argument with
+`--capture-arg` and add `--capture-arg -c` to include the cursor.
+
+```sh
+build/lame-standalone --drm /dev/dri/card0 \
+  --capture-helper /usr/local/bin/grim \
+  --capture-arg -t --capture-arg png --capture-arg "$XDG_RUNTIME_DIR/screenshot.png"
+```
+
+The host launches the helper once at startup. The screenshot contains the
+requested output pixels from a completed DRM page flip. Capture follows the
+actual scanout mode and needs a usable DRM presentation clock. Locking, output
+power-off, connector changes, and VT release revoke existing capture sessions.
+
+The mock KMS test uses a private Wayland socket and `simple_shm`. Build the
+example client and link the standalone host against the mock before running the
+test.
+
+```sh
+mkdir -p build/kms-capture
+kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor'
+nimony c --path:src --nimcache:build/kms-capture/cache \
+  -o:build/kms-capture/simple-shm examples/simple_shm.nim
+cc $(pkg-config --cflags libseat libdrm) -c tests/kms/mock_drm.c \
+  -o build/kms-capture/mock_drm.o
+nimony c --path:src --nimcache:build/kms-capture/cache \
+  --passC:"$(pkg-config --cflags $kms_packages)" \
+  --passL:"$(pkg-config --libs $kms_packages) $(pwd)/build/kms-capture/mock_drm.o" \
+  -o:build/kms-capture/mock-standalone examples/standalone.nim
+python3 tests/kms/capture.py --mock-standalone build/kms-capture/mock-standalone \
+  --simple-shm build/kms-capture/simple-shm --grim /usr/local/bin/grim
+```
+
 ## Embed private output capture
 
 `attachOutputCapturePeer(fd)` takes ownership of a connected Unix stream and

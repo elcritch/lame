@@ -952,3 +952,22 @@ int lame_output_present(struct lame_output *output, const uint32_t *pixels,
                         int cursor_x, int cursor_y) {
   return lame_output_present_cursor(output, pixels, cursor_x, cursor_y, NULL);
 }
+
+int lame_output_read_pixels(struct lame_output *output, bool drawing, uint32_t *pixels) {
+  if (!lame_output_powered(output) || (drawing && (output->pending || !output->renderer))) {
+    errno = EBUSY;
+    return -1;
+  }
+  struct scanout *buffer = &output->buffers[output->front ^ (unsigned)drawing];
+#ifdef LAME_GPU
+  if (buffer->gpu)
+    return lame_gpu_target_read(buffer->gpu, pixels);
+#endif
+  size_t width = output->mode.hdisplay;
+  for (size_t y = 0; y < output->mode.vdisplay; y++) {
+    const uint8_t *row = (const uint8_t *)buffer->map + y * buffer->pitch;
+    for (size_t x = 0; x < width; x++, row += 4)
+      *pixels++ = UINT32_C(0xff000000) | (uint32_t)row[2] << 16 | (uint32_t)row[1] << 8 | row[0];
+  }
+  return 0;
+}

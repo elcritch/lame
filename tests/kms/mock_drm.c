@@ -311,8 +311,10 @@ int drmHandleEvent(int fd, drmEventContextPtr ctx) {
     clockid_t clock = getenv("LAME_MOCK_REALTIME_TIMESTAMP") ? CLOCK_REALTIME : CLOCK_MONOTONIC;
     if (clock_gettime(clock, &time) < 0)
       abort();
-    ctx->page_flip_handler(fd, ++flipped, (unsigned)time.tv_sec,
-                           (unsigned)(time.tv_nsec / 1000), flip_data);
+    unsigned seconds = (unsigned)time.tv_sec, microseconds = (unsigned)(time.tv_nsec / 1000);
+    ctx->page_flip_handler(fd, ++flipped, seconds, microseconds, flip_data);
+    if (getenv("LAME_MOCK_TRACE_FLIPS"))
+      fprintf(stderr, "mock flip %d %u %u\n", flipped, seconds, microseconds * 1000);
     flip_data = NULL;
   }
   return 0;

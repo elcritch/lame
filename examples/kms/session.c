@@ -1115,6 +1115,21 @@ int lame_session_can_present(const struct lame_session *session) {
     !session->resume_pending && lame_output_can_present(session->output);
 }
 
+int lame_session_capture_available(const struct lame_session *session) {
+  return session->enabled && session->drm_fd >= 0 && session->connected &&
+    session->power_requested && !session->idle_blank && !session->locked &&
+    !session->resume_pending && !session->lost_access && lame_output_powered(session->output) &&
+    lame_output_presentation_clock(session->output) == CLOCK_MONOTONIC;
+}
+
+int lame_session_read_capture(struct lame_session *session, bool drawing, uint32_t *pixels) {
+  if (!lame_session_capture_available(session)) {
+    errno = EBUSY;
+    return -1;
+  }
+  return lame_output_read_pixels(session->output, drawing, pixels);
+}
+
 int lame_session_presentation_clock(const struct lame_session *session) {
   return lame_output_presentation_clock(session->output);
 }

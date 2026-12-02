@@ -933,17 +933,34 @@ proc composeCursor*(server: DisplayServer): CursorOverlay {.lameRaises.} =
   ## Returns the primary output's cursor overlay in framebuffer pixels.
   server.composeCursor(server.scene.primaryOutput())
 
-proc drawTextures(server: DisplayServer, output: DisplayOutput) {.lameRaises.} =
+proc requireRenderer(server: DisplayServer) {.lameRaises.} =
   if server.endpoint.fd < 0 or server.stepping or not server.scene.renderer.enabled:
     failWire("display renderer is unavailable")
+
+proc drawTextures(
+    server: DisplayServer, output: DisplayOutput, includeCursor: bool
+) {.lameRaises.} =
+  server.requireRenderer()
   if output == nil:
     failWire("display has no active output")
-  server.scene.drawTextures(output)
+  server.scene.drawTextures(output, includeCursor)
 
 proc drawTextures*(server: DisplayServer, id: OutputId) {.lameRaises.} =
   ## Draws one output into the host's current render target.
-  server.drawTextures(server.requireOutput(id))
+  server.drawTextures(server.requireOutput(id), includeCursor = true)
+
+proc drawTextures*(server: DisplayServer, includeCursor: bool) {.lameRaises.} =
+  ## Draws the primary output, optionally including the cursor texture.
+  server.drawTextures(server.scene.primaryOutput(), includeCursor)
 
 proc drawTextures*(server: DisplayServer) {.lameRaises.} =
   ## Draws the primary output into the host's current render target.
-  server.drawTextures(server.scene.primaryOutput())
+  server.drawTextures(includeCursor = true)
+
+proc drawCursorTexture*(server: DisplayServer) {.lameRaises.} =
+  ## Adds the compositor's cursor to the current primary-output render target.
+  server.requireRenderer()
+  let output = server.scene.primaryOutput()
+  if output == nil:
+    failWire("display has no active output")
+  server.scene.drawCursorTexture(output)

@@ -1220,9 +1220,13 @@ proc drawTexture(scene: Scene, output: DisplayOutput, layer: Layer, x, y: int64)
       layer.transform, source, layer.opacity,
     )
 
-proc drawTextures*(scene: Scene, output: DisplayOutput) =
-  for layer in scene.compositionLayers(output):
-    scene.drawTexture(output, layer, layer.x, layer.y)
+proc drawCursorTexture*(scene: Scene, output: DisplayOutput) =
   if scene.showsCursor() and scene.cursorLayer != nil:
     let (x, y) = scene.cursorPosition()
     scene.drawTexture(output, scene.cursorLayer, x, y)
+
+proc drawTextures*(scene: Scene, output: DisplayOutput, includeCursor = true) =
+  for layer in scene.compositionLayers(output):
+    scene.drawTexture(output, layer, layer.x, layer.y)
+  if includeCursor:
+    scene.drawCursorTexture(output)
