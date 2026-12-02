@@ -21,6 +21,8 @@ const
   params = 4'u32
 
 type TestRenderer = object
+  fenced: bool
+  issued, signaled, destroyed: int
   importedFd: cint
   deletedSources, deletedSnapshots: int
 
@@ -43,6 +45,21 @@ proc snapshot(context, source: pointer, width, height: int32): pointer =
   if source == cast[pointer](2) and width == 1 and height == 1:
     return cast[pointer](3)
   nil
+
+proc snapshotFenced(
+    context, source: pointer, width, height: int32, fence: var pointer
+): pointer =
+  let state = cast[ptr TestRenderer](context)
+  if state[].fenced:
+    inc state[].issued
+    fence = cast[pointer](state[].issued)
+  snapshot(context, source, width, height)
+
+proc fenceReady(context, fence: pointer): cint =
+  cint(cast[int](fence) <= cast[ptr TestRenderer](context)[].signaled)
+
+proc destroyFence(context, fence: pointer) =
+  inc cast[ptr TestRenderer](context)[].destroyed
 
 proc deleteImage(context, image: pointer) =
   let state = cast[ptr TestRenderer](context)
@@ -84,6 +101,9 @@ template withDisplay(
         dmaBuf: DmaBufRenderer(
           importImage: importImage,
           snapshot: snapshot,
+          snapshotFenced: snapshotFenced,
+          fenceReady: fenceReady,
+          destroyFence: destroyFence,
           formats: @[DmaBufFormat(fourcc: fourcc, modifier: 0, planes: 1)],
           tableFd: descriptor,
           tableSize: 16,
@@ -195,6 +215,65 @@ suite "linux-dmabuf":
         peer.exchange(host)
         check peer.readEventId(1, 1) == 5
         check state.deletedSources == 1 and state.deletedSnapshots == 1
+
+  test "fenced copies hold a reused buffer until every GPU read completes":
+    withBacking(file):
+      withDisplay(peer, host, commits, state, -1):
+        state.fenced = true
+        peer.request(factory, 1, [params])
+        peer.addPlane(getFileHandle(file))
+        peer.request(params, 2, [1'u32, 1, fourcc, 0])
+        peer.exchange(host)
+        discard peer.event(factory, 1)
+        let buffer = peer.readEventId(params, 0)
+        peer.bindGlobal(1, "wl_compositor", 5, 4)
+        peer.request(5, 0, [6'u32])
+        for i in 0 ..< 2:
+          peer.request(6, 1, [buffer, 0, 0])
+          peer.request(6, 6)
+        peer.exchange(host)
+        check state.issued == 2 and state.destroyed == 0
+        check commits.len == 2 and peer.peekHeader().isNone
+        state.signaled = 1
+        host.step()
+        discard peer.readAvailable()
+        check state.destroyed == 1 and peer.peekHeader().isNone
+        state.signaled = 2
+        host.step()
+        discard peer.readAvailable()
+        discard peer.event(buffer, 0)
+        check state.destroyed == 2 and peer.peekHeader().isNone
+        peer.request(6, 1, [buffer, 0, 0])
+        peer.request(6, 6)
+        peer.request(buffer, 0)
+        peer.exchange(host)
+        check state.deletedSources == 0 and state.issued == 3
+        state.signaled = 3
+        host.step()
+        discard peer.readAvailable()
+        check state.deletedSources == 1 and peer.peekHeader().isNone
+        check state.destroyed == 3
+
+  test "disconnect discards outstanding copy fences and releases the import":
+    withBacking(file):
+      withDisplay(peer, host, commits, state, -1):
+        state.fenced = true
+        peer.request(factory, 1, [params])
+        peer.addPlane(getFileHandle(file))
+        peer.request(params, 2, [1'u32, 1, fourcc, 0])
+        peer.exchange(host)
+        discard peer.event(factory, 1)
+        let buffer = peer.readEventId(params, 0)
+        peer.bindGlobal(1, "wl_compositor", 5, 4)
+        peer.request(5, 0, [6'u32])
+        peer.request(6, 1, [buffer, 0, 0])
+        peer.request(6, 6)
+        peer.exchange(host)
+        check state.issued == 1 and state.destroyed == 0
+        peer.close()
+        host.step(0)
+        check host.clientCount == 0
+        check state.destroyed == 1 and state.deletedSources == 1
 
   test "asynchronous import failure preserves the connection":
     withBacking(file):

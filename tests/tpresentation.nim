@@ -43,9 +43,11 @@ proc expectDiscarded(peer: Transport, id: uint32) {.lameRaises.} =
   discard peer.event(id, 2)
   check peer.eventWord(1, 1) == id
 
-proc expectPresented(peer: Transport, id: uint32) {.lameRaises.} =
-  check peer.eventWord(id, 0) == output1
-  check peer.eventWord(id, 0) == output2
+proc expectPresented(
+    peer: Transport, id: uint32, outputs: openArray[uint32] = [output1, output2]
+) {.lameRaises.} =
+  for output in outputs:
+    check peer.eventWord(id, 0) == output
   let event = peer.event(id, 1)
   var pos = HeaderSize
   for word in [
@@ -122,7 +124,7 @@ suite "Wayland presentation timing":
     withDisplay(peer, host, false):
       check "wp_presentation" notin peer.discover(host)
 
-  test "the completed flip reports its own commit and synchronizes every bound output":
+  test "the completed flip reports its own commit and synchronizes every binding to its output":
     withMappedClient(peer, host):
       peer.request(manager, 1, [core, 15])
       peer.request(manager, 1, [core, 16])
@@ -212,3 +214,59 @@ suite "Wayland presentation timing":
       host.finishPresentation(some(sample))
       peer.exchange(host)
       peer.expectPresented(18)
+
+  test "outputs complete independent submissions and removal discards a lost flip":
+    withMappedClient(peer, host):
+      let first = host.outputIds()[0]
+      let second = host.addOutput(8, 8, x = 8)
+      peer.exchange(host)
+      check peer.eventWord(2, 0) == second
+      peer.bindGlobal(second, "wl_output", 15, 3)
+      const
+        child = 16'u32
+        childRole = 17'u32
+        secondaryFeedback = 18'u32
+        primaryFeedback = 19'u32
+        lostFeedback = 20'u32
+      peer.request(compositor, 0, [child])
+      peer.request(subcompositor, 1, [childRole, child, core])
+      peer.request(childRole, 1, [8'u32, 0])
+      peer.request(manager, 1, [child, secondaryFeedback])
+      peer.request(child, 1, [buffer, 0, 0])
+      peer.request(child, 6)
+      peer.request(manager, 1, [core, primaryFeedback])
+      peer.request(core, 6)
+      peer.exchange(host)
+      discard peer.event(15, 0)
+      discard peer.event(15, 3)
+      discard peer.event(15, 1)
+      discard peer.event(15, 2)
+      discard peer.event(buffer, 0)
+      check peer.eventWord(child, 0) == 15
+      check host.hasPendingPresentation(first)
+      check host.hasPendingPresentation(second)
+      host.submitPresentation(first)
+      check host.hasPendingPresentation(second)
+      host.submitPresentation(second)
+      check not host.hasPendingPresentation(first)
+      check not host.hasPendingPresentation(second)
+      host.finishPresentation(second, some(sample))
+      peer.exchange(host)
+      peer.expectPresented(secondaryFeedback, [15'u32])
+      check peer.peekHeader().isNone
+      host.finishPresentation(first, some(sample))
+      peer.exchange(host)
+      peer.expectPresented(primaryFeedback)
+
+      peer.request(manager, 1, [child, lostFeedback])
+      peer.request(child, 6)
+      peer.request(core, 6)
+      peer.exchange(host)
+      host.submitPresentation(second)
+      host.removeOutput(second)
+      host.finishPresentation(second, some(sample))
+      peer.exchange(host)
+      peer.expectDiscarded(lostFeedback)
+      check peer.eventWord(child, 1) == 15
+      check peer.eventWord(2, 1) == second
+      check peer.peekHeader().isNone

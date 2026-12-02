@@ -65,11 +65,23 @@ static struct lame_image *import_explicit_image(struct lame_renderer *renderer, 
 static int check_explicit_modifier(struct lame_renderer *renderer, int card) {
   struct lame_image *image = import_explicit_image(renderer, card, 64, 32);
   if (image) {
-    struct lame_image *copy = lame_renderer_snapshot(renderer, image, 64, 32);
+    void *fence = NULL;
+    struct lame_image *copy = lame_renderer_snapshot_fenced(renderer, image, 64, 32, &fence);
+    int ready = fence ? 0 : 1;
+    for (unsigned attempt = 0; !ready && attempt < 2000; attempt++) {
+      ready = lame_renderer_fence_ready(renderer, fence);
+      if (!ready)
+        usleep(1000);
+    }
+    if (fence)
+      lame_renderer_destroy_fence(renderer, fence);
     lame_renderer_delete(renderer, image);
     if (copy) {
       lame_renderer_delete(renderer, copy);
-      return 0;
+      if (ready > 0) {
+        printf("DMA-BUF GPU copy completed (%s)\n", fence ? "EGL fence" : "synchronous fallback");
+        return 0;
+      }
     }
   }
   fprintf(stderr, "failed to import and copy a DMA-BUF with an explicit linear modifier\n");

@@ -278,6 +278,11 @@ Changing the mode updates the existing `wl_output` and keeps mapped windows. An
 unsupported mode leaves the current mode in use. `off` blanks the output and `on`
 restores it at the selected mode.
 
+Standalone retains an imported DMA-BUF while an EGL fence tracks the copy into
+compositor-owned storage. It sends `wl_buffer.release` when all reads of that
+buffer complete. Backends without fences and copies above the in-flight budget
+use a synchronous copy.
+
 On supported hardware, standalone composites window textures with GLES onto GBM
 buffers for DRM scanout. It advertises `zwp_linux_dmabuf_v1` v5 when the renderer can
 import client buffers. It selects CPU rendering if GPU initialization fails at
@@ -294,6 +299,18 @@ processes and PTYs through 1080p and 4K mode changes, DRM output off/on, a simul
 DisplayPort disconnect, and a VT switch. Both clipboard directions delivered exact
 UTF-8 text. Selections copied before output power cycling, connector loss, and VT
 deactivation could still be pasted after recovery.
+
+To measure physical page-flip pacing, build the test tracer and load it into the
+standalone process on a spare VT. It records the vblank sequence and timestamp
+in microseconds supplied by the kernel on each completed flip. Select a portion
+of the trace with one active CRTC, one mode and a running client workload.
+
+```sh
+cc -std=gnu17 -fPIC -shared $(pkg-config --cflags libdrm) tests/kms/flip_trace.c -o build/flip-trace.so -ldl
+# Set these in the environment of the standalone process
+# LD_PRELOAD=/absolute/path/to/build/flip-trace.so LAME_FLIP_TRACE=/absolute/path/to/flips.tsv
+python3 tests/kms/flip_pacing.py build/4k-flips.tsv
+```
 
 The KMS lifecycle test uses mock DRM and seat interfaces. It covers rejected modes,
 pending page flips, power, connector loss, and VT reactivation without a physical display.
@@ -326,6 +343,64 @@ cc -std=gnu17 -O2 -Wall -Wextra -Werror $(pkg-config --cflags libdrm gbm egl gle
 build/test-gpu-renderer /dev/dri/card0 --benchmark-4k
 ```
 
+### Repeat the physical display and terminal checks
+
+On FreeBSD or Linux, run the harness from a separate login as the user who owns the active
+Wayland desktop. It needs Python 3.8 or later, seatd, `wayland-info`, Foot,
+Alacritty, and working noninteractive `sudo` for the console and controlled
+evdev helper. Select two unused VTs with getty at the login prompt. The harness
+uses the second spare VT to force a seat deactivation and reactivation.
+
+```sh
+mkdir -p build/physical-tools
+cc -Wall -Wextra -Werror tests/real-apps/evdev-input.c \
+  -o build/physical-tools/evdev-input
+cc -Wall -Wextra -Werror tests/real-apps/drm-output.c \
+  $(pkg-config --cflags --libs libdrm) -o build/physical-tools/drm-output
+cc -Wall -Wextra -Werror -fPIC -shared tests/real-apps/connector-loss.c \
+  $(pkg-config --cflags --libs libdrm) -o build/physical-tools/connector-loss.so
+```
+
+Substitute the card, connector, desktop socket and VT, spare VTs, two available
+modes, and the identified evdev devices for your machine. Add `--consolekit` if
+ConsoleKit manages the desktop. Repeat `--desktop-process` with any desktop
+processes whose PIDs you want the harness to verify after restoration.
+
+```sh
+python3 -B tests/real-apps/physical.py \
+  --standalone build/lame-standalone --simple-shm build/simple-shm \
+  --kms-probe build/physical-tools/drm-output \
+  --evdev-input build/physical-tools/evdev-input \
+  --connector-loss build/physical-tools/connector-loss.so \
+  --drm /dev/dri/card0 --connector "$connector" \
+  --baseline-socket "$desktop_socket" --baseline-vt "$desktop_vt" \
+  --vt "$test_vt" --away-vt "$away_vt" \
+  --keyboard-device "$keyboard" --keyboard-name "$keyboard_name" \
+  --pointer-device "$pointer" --pointer-name "$pointer_name" \
+  --initial-mode 1920x1080@60 --alternate-mode 3840x2160@60 \
+  --logs build/physical-smoke
+```
+
+On Linux the console defaults to `/dev/tty0`. Use VTs with an idle getty
+and select the seatd socket and evdev paths on that machine. The recorded
+physical runs below used FreeBSD. The Linux helper was cross-compiled for amd64.
+
+The command above checks the current desktop, spare VTs, and named devices.
+Repeat it with `--run` to hand off the display to LAME. The harness tests mode
+changes, power cycling, simulated connector loss, and VT reactivation. It keeps
+both terminal PTYs open and compares exact Wayland clipboard bytes across
+these transitions. An independent watchdog restores the original VT if the
+controller stops responding. A successful run verifies the original desktop's
+Wayland roundtrip and physical scanout dimensions and refresh, and records the
+compositor hash, PTY identities, and output and clipboard checkpoints.
+
+Use `--soak-seconds 28800 --soak-interval 300` to keep the two terminals open
+for a workday and repeat the mode, power, VT, and clipboard checks. Use
+`--flip-trace PATH` with `--simple-shm` to record five seconds of idle behavior
+and capture kernel completion timestamps while the alternate mode renders 180
+frame callbacks. With 3840×2160 as the alternate mode, `4k-flips.tsv` contains
+the measured samples. Choose a new `--logs` directory for each live run.
+
 ## Try experimental xdg-shell
 
 Pass `--xdg-shell` to the headless executable to enable the toplevel configure and acknowledgement handshake. The headless loop drives frame callbacks for mapped windows from a 60 Hz monotonic clock.
@@ -349,4 +424,7 @@ publish each detected output with `addOutput`. The returned ID identifies that
 output until `removeOutput` withdraws it. `configureOutput` changes its pixel
 mode, scale and position in the logical layout. Surface entry and preferred
 scale follow the outputs a surface intersects. The no-argument rendering and
-presentation APIs use the primary output.
+presentation APIs use the primary output. Pass an output ID to `compose`,
+`composeCursor`, or `drawTextures` for its framebuffer. An output ID also
+identifies each submission and completion through `submitPresentation` and
+`finishPresentation`.

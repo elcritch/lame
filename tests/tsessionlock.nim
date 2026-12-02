@@ -93,8 +93,14 @@ proc lockSurface(peer: Transport, host: DisplayServer): uint32 {.lameRaises.} =
   peer.exchange(host)
   peer.configure(lockRole, 12, 8)
 
-proc assertColor(host: DisplayServer, color: uint32) {.lameRaises.} =
-  let frame = host.compose(includeCursor = false)
+proc assertColor(
+    host: DisplayServer, color: uint32, output: OutputId = 0
+) {.lameRaises.} =
+  let frame =
+    if output == 0:
+      host.compose()
+    else:
+      host.compose(output)
   check frame.pixels.len == frame.width * frame.height
   for i in 0 ..< frame.pixels.len:
     check frame.pixels[i] == color
@@ -404,7 +410,7 @@ suite "ext-session-lock-v1":
     withDisplay(host, path):
       host.initializeSeat()
       let first = host.outputIds()[0]
-      let second = host.addOutput(12, 8, x = -6, y = 2, scale = 240)
+      let second = host.addOutput(12, 8, x = -6, y = 2, scale = 240, name = "DP-lock")
       let locker = host.connectLocker()
       defer:
         locker.close()
@@ -437,17 +443,20 @@ suite "ext-session-lock-v1":
       )
       locker.exchange(host)
       locker.drain()
-      host.assertColor(black)
+      host.assertColor(black, first)
+      host.assertColor(black, second)
       let token = host.sessionLockFrame()
       host.confirmSessionLock(second, token)
       locker.exchange(host)
       check locker.peekHeader().isNone
+      host.assertColor(black, second)
       host.confirmSessionLock(first, token)
       locker.exchange(host)
       discard locker.event(lockId, 0)
       check locker.focusSurface(pointerId, 0) == lockCore
       locker.drain()
-      host.assertColor(red)
+      host.assertColor(red, first)
+      host.assertColor(green, second)
       host.sendInput(
         InputEvent(kind: pointerMotion, x: WireFixed(-4 * 256), y: WireFixed(4 * 256))
       )
@@ -460,12 +469,14 @@ suite "ext-session-lock-v1":
       check locker.focusSurface(keyboardId, 1) == otherCore
       locker.drain()
 
-      host.configureOutput(second, 16, 8, x = -8, y = 2, scale = 240)
+      host.configureOutput(second, 16, 8, x = -5, y = 2, scale = 240)
       locker.exchange(host)
       discard locker.event(otherOutput, 0)
       discard locker.event(otherOutput, 1)
       let resized = locker.configure(otherRole, 8, 4)
       check resized != otherSerial
+      host.assertColor(red, first)
+      host.assertColor(black, second)
       check not host.pointerState().visible
       check locker.focusSurface(keyboardId, 1) == lockCore
       locker.drain()
@@ -475,12 +486,52 @@ suite "ext-session-lock-v1":
       locker.exchange(host)
       check locker.focusSurface(pointerId, 0) == otherCore
       locker.drain()
+      host.assertColor(red, first)
+        # The lock surfaces now overlap in desktop coordinates.
+      host.assertColor(green, second)
       host.removeOutput(second)
       locker.exchange(host)
       locker.drain()
       check not host.pointerState().visible
-      host.assertColor(red)
+      host.assertColor(red, first)
       check host.sessionLockConfirmed()
+
+      let replacement =
+        host.addOutput(16, 8, x = -5, y = 2, scale = 240, name = "DP-lock")
+      check replacement != second
+      host.assertColor(black, replacement)
+      locker.exchange(host)
+      discard locker.event(2, 0)
+      const newOutput = 21'u32
+      const newCore = 22'u32
+      const newRole = 23'u32
+      locker.bindGlobal(replacement, "wl_output", newOutput)
+      locker.request(compositorId, 0, [newCore])
+      locker.request(lockId, 1, [newRole, newCore, newOutput])
+      locker.exchange(host)
+      discard locker.event(newOutput, 0)
+      discard locker.event(newOutput, 1)
+      let newSerial = locker.configure(newRole, 8, 4)
+      locker.request(newRole, 1, [newSerial])
+      locker.solid(
+        globals,
+        newCore,
+        8,
+        4,
+        0,
+        high(uint32) div 2 + 1,
+        0,
+        high(uint32),
+        viewport = 24,
+        buffer = 25,
+      )
+      locker.exchange(host)
+      host.assertColor(green, replacement)
+      locker.close()
+      host.step(0)
+      check host.sessionLocked()
+      host.assertColor(black, first)
+      host.assertColor(black, replacement)
 
   test "rejects duplicate lock surfaces created via separate bindings to one output":
     withDisplay(host, path):

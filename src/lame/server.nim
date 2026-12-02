@@ -39,7 +39,7 @@ type DisplayServer* = ref object
   clients: seq[Client]
   nextClient: uint64
   onCommit: CommitHandler
-  stepping, experimentalXdgShell, presentationInFlight: bool
+  stepping, experimentalXdgShell: bool
   idleResetOnUnlock: bool
   retryAcceptAt: MonoTime
 
@@ -393,6 +393,8 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
       events = events or POLLOUT
     if c.bufferedWork and not c.closing:
       timeout = 0
+    if c.hasBufferCopies and (timeout < 0 or timeout > 4):
+      timeout = 4
     timeout = c.idlePollTimeout(now, timeout)
     polls[i + 1] = TPollfd(fd: c.transport.socketFd, events: events)
   if systemPosix.poll(addr polls[0], Tnfds(polls.len), timeout) < 0:
@@ -408,7 +410,7 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   for i in countdown(server.clients.high, 0):
     let c = server.clients[i]
     let events = polls[i + 1].revents
-    if events == 0 and not c.bufferedWork:
+    if events == 0 and not c.bufferedWork and not c.hasBufferCopies:
       continue
     let readable = (events and (POLLIN or POLLHUP)) != 0
     let keep = (events and (POLLERR or POLLNVAL)) == 0 and c.service(readable, onCommit)
@@ -460,45 +462,71 @@ proc setPresentationClock*(server: DisplayServer, clockId: uint32) {.lameRaises.
   server.scene.presentationClock = clockId
   server.scene.presentationEnabled = true
 
-proc hasPendingPresentation*(server: DisplayServer): bool =
-  ## True if at least one visible commit is awaiting a display submission.
-  for layer in server.scene.presentationLayers():
-    return true
+proc hasPendingPresentation(server: DisplayServer, output: DisplayOutput): bool =
+  if output != nil:
+    for layer in server.scene.presentationLayers(output):
+      return true
   false
 
-proc submitPresentation*(server: DisplayServer) {.lameRaises.} =
-  ## Captures feedback for the scene the host just submitted to the output.
-  if not server.scene.presentationEnabled:
+proc hasPendingPresentation*(server: DisplayServer, id: OutputId): bool =
+  ## True if a visible commit is awaiting submission on this output.
+  server.hasPendingPresentation(server.scene.findOutput(id))
+
+proc hasPendingPresentation*(server: DisplayServer): bool =
+  ## True if a visible commit is awaiting submission on the primary output.
+  server.hasPendingPresentation(server.scene.primaryOutput())
+
+proc submitPresentation(server: DisplayServer, output: DisplayOutput) {.lameRaises.} =
+  if output == nil or not server.scene.presentationEnabled:
     return
-  if server.endpoint.fd < 0 or server.stepping or server.presentationInFlight:
-    failWire("presentation submission requires an idle display")
-  for layer in server.scene.presentationLayers():
+  if server.endpoint.fd < 0 or server.stepping or output.presentationInFlight:
+    failWire("presentation submission requires an idle output")
+  for layer in server.scene.presentationLayers(output):
     for i in 0 ..< server.clients.len:
       let c = server.clients[i]
       if c.connected(layer.identity.clientId):
-        c.submitPresentation(layer)
-        server.presentationInFlight = true
+        c.submitPresentation(layer, output.id)
+        output.presentationInFlight = true
         break
 
-proc finishPresentation*(
-    server: DisplayServer, sample: Option[PresentationSample]
+proc submitPresentation*(server: DisplayServer, id: OutputId) {.lameRaises.} =
+  ## Captures feedback for the scene the host just submitted to this output.
+  server.submitPresentation(server.scene.findOutput(id))
+
+proc submitPresentation*(server: DisplayServer) {.lameRaises.} =
+  ## Captures feedback for a submission to the primary output.
+  server.submitPresentation(server.scene.primaryOutput())
+
+proc finishPresentation(
+    server: DisplayServer, output: DisplayOutput, sample: Option[PresentationSample]
 ) {.lameRaises.} =
-  ## Reports the output's realized timestamp, or discards a lost submission.
-  if not server.presentationInFlight:
+  if output == nil or not output.presentationInFlight:
     return
   if server.endpoint.fd < 0 or server.stepping:
     failWire("cannot finish a presentation during a display step")
   if sample.isSome and
       (sample.get().nanoseconds >= 1_000_000_000 or sample.get().flags > 15):
     failWire("invalid presentation sample")
-  server.presentationInFlight = false
+  output.presentationInFlight = false
   for i in countdown(server.clients.high, 0):
     let c = server.clients[i]
-    if not c.finishPresentation(sample):
+    if not c.finishPresentation(output.id, sample):
       c.close()
       server.clients.delete(i)
   if server.seat != nil:
     refreshInput(server.scene, server.seat, server.clients)
+
+proc finishPresentation*(
+    server: DisplayServer, id: OutputId, sample: Option[PresentationSample]
+) {.lameRaises.} =
+  ## Reports the output's realized timestamp, or discards a lost submission.
+  server.finishPresentation(server.scene.findOutput(id), sample)
+
+proc finishPresentation*(
+    server: DisplayServer, sample: Option[PresentationSample]
+) {.lameRaises.} =
+  ## Completes a submission to the primary output.
+  server.finishPresentation(server.scene.primaryOutput(), sample)
 
 func canCompose(width, height: int): bool =
   width <= MaxShmDimension and height <= MaxShmDimension and
@@ -598,6 +626,7 @@ proc removeOutput*(server: DisplayServer, id: OutputId) {.lameRaises.} =
   let scene = server.scene
   let removed = server.requireOutput(id)
   let wasPrimary = scene.primaryOutput() == removed
+  server.finishPresentation(removed, default(Option[PresentationSample]))
   for i in 0 ..< scene.outputs.len:
     if scene.outputs[i] == removed:
       scene.outputs.delete(i)
@@ -627,6 +656,8 @@ proc setOutputGeometry(
   if changed == scene.primaryOutput():
     scene.setMode(geometry)
     server.layoutDesktop(notifyWindows = false)
+    if x != previous.x or y != previous.y:
+      scene.markChanged()
   else:
     scene.markChanged()
   for i in 0 ..< server.clients.len:
@@ -682,18 +713,29 @@ proc setOutputScale*(server: DisplayServer, scale: uint32) {.lameRaises.} =
     changed.y,
   )
 
-proc compose*(server: DisplayServer, includeCursor = false): ShmFrame {.lameRaises.} =
-  ## Returns an independent, framebuffer-sized snapshot of the mapped surfaces.
-  ## Uncovered pixels are transparent in the desktop scene and opaque black
-  ## when the session is locked. Toplevels are stacked in mapping order.
-  ## With `includeCursor`, composites the current client cursor on top.
+proc compose(
+    server: DisplayServer, output: DisplayOutput, includeCursor: bool
+): ShmFrame {.lameRaises.} =
   if server.endpoint.fd < 0:
     failWire("display is closed")
-  let width = server.scene.output.modeWidth
-  let height = server.scene.output.modeHeight
+  if output == nil:
+    failWire("display has no active output")
+  let width = output.geometry.modeWidth
+  let height = output.geometry.modeHeight
   if not canCompose(width, height):
     failWire("output exceeds the framebuffer size limit")
-  server.scene.compose(includeCursor)
+  server.scene.compose(output, includeCursor)
+
+proc compose*(
+    server: DisplayServer, id: OutputId, includeCursor = false
+): ShmFrame {.lameRaises.} =
+  ## Returns an independent snapshot of one output in framebuffer pixels.
+  ## Uncovered pixels are opaque black while the session is locked.
+  server.compose(server.requireOutput(id), includeCursor)
+
+proc compose*(server: DisplayServer, includeCursor = false): ShmFrame {.lameRaises.} =
+  ## Returns the primary output's snapshot. With `includeCursor`, draws the cursor.
+  server.compose(server.scene.primaryOutput(), includeCursor)
 
 func sceneRevision*(server: DisplayServer): uint64 =
   ## Changes when the visible scene needs a new frame.
@@ -753,18 +795,36 @@ func cursorBounds*(server: DisplayServer): Rect =
   ## Returns the compositor-drawn cursor's clipped output bounds.
   server.scene.cursorBounds()
 
-proc composeCursor*(server: DisplayServer): CursorOverlay {.lameRaises.} =
-  ## Returns the cursor overlay in framebuffer pixels, independently of the scene.
+proc composeCursor(
+    server: DisplayServer, output: DisplayOutput
+): CursorOverlay {.lameRaises.} =
   if server.endpoint.fd < 0:
     failWire("display is closed")
-  if not canCompose(server.scene.output.modeWidth, server.scene.output.modeHeight):
+  if output == nil:
+    failWire("display has no active output")
+  if not canCompose(output.geometry.modeWidth, output.geometry.modeHeight):
     failWire("output exceeds the framebuffer size limit")
-  server.scene.composeCursor()
+  server.scene.composeCursor(output)
 
-proc drawTextures*(server: DisplayServer) {.lameRaises.} =
-  ## Draws the mapped scene into the host's current render target.
-  ## During session lock, the host must clear any pixels from the desktop to
-  ## opaque black before drawing this scene.
+proc composeCursor*(server: DisplayServer, id: OutputId): CursorOverlay {.lameRaises.} =
+  ## Returns one output's cursor overlay in framebuffer pixels.
+  server.composeCursor(server.requireOutput(id))
+
+proc composeCursor*(server: DisplayServer): CursorOverlay {.lameRaises.} =
+  ## Returns the primary output's cursor overlay in framebuffer pixels.
+  server.composeCursor(server.scene.primaryOutput())
+
+proc drawTextures(server: DisplayServer, output: DisplayOutput) {.lameRaises.} =
   if server.endpoint.fd < 0 or server.stepping or not server.scene.renderer.enabled:
     failWire("display renderer is unavailable")
-  server.scene.drawTextures()
+  if output == nil:
+    failWire("display has no active output")
+  server.scene.drawTextures(output)
+
+proc drawTextures*(server: DisplayServer, id: OutputId) {.lameRaises.} =
+  ## Draws one output into the host's current render target.
+  server.drawTextures(server.requireOutput(id))
+
+proc drawTextures*(server: DisplayServer) {.lameRaises.} =
+  ## Draws the primary output into the host's current render target.
+  server.drawTextures(server.scene.primaryOutput())
