@@ -1552,6 +1552,126 @@ const interfaces* = [
         ArgumentInfo(name: "mime_type", kind: akString),
       ]),
     ]),
+  InterfaceInfo(name: "ext_image_capture_source_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "ext_output_image_capture_source_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "create_source", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "source", kind: akNewId, interfaceName: "ext_image_capture_source_v1"),
+        ArgumentInfo(name: "output", kind: akObject, interfaceName: "wl_output"),
+      ]),
+      MessageInfo(name: "destroy", opcode: 1, since: 1, isDestructor: true),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "ext_foreign_toplevel_image_capture_source_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "create_source", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "source", kind: akNewId, interfaceName: "ext_image_capture_source_v1"),
+        ArgumentInfo(name: "toplevel_handle", kind: akObject, interfaceName: "ext_foreign_toplevel_handle_v1"),
+      ]),
+      MessageInfo(name: "destroy", opcode: 1, since: 1, isDestructor: true),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "ext_image_copy_capture_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "create_session", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "session", kind: akNewId, interfaceName: "ext_image_copy_capture_session_v1"),
+        ArgumentInfo(name: "source", kind: akObject, interfaceName: "ext_image_capture_source_v1"),
+        ArgumentInfo(name: "options", kind: akUint, enumName: "options"),
+      ]),
+      MessageInfo(name: "create_pointer_cursor_session", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "session", kind: akNewId, interfaceName: "ext_image_copy_capture_cursor_session_v1"),
+        ArgumentInfo(name: "source", kind: akObject, interfaceName: "ext_image_capture_source_v1"),
+        ArgumentInfo(name: "pointer", kind: akObject, interfaceName: "wl_pointer"),
+      ]),
+      MessageInfo(name: "destroy", opcode: 2, since: 1, isDestructor: true),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "ext_image_copy_capture_session_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "create_frame", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "frame", kind: akNewId, interfaceName: "ext_image_copy_capture_frame_v1"),
+      ]),
+      MessageInfo(name: "destroy", opcode: 1, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "buffer_size", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "width", kind: akUint),
+        ArgumentInfo(name: "height", kind: akUint),
+      ]),
+      MessageInfo(name: "shm_format", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "format", kind: akUint, enumName: "wl_shm.format"),
+      ]),
+      MessageInfo(name: "dmabuf_device", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "device", kind: akArray),
+      ]),
+      MessageInfo(name: "dmabuf_format", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "format", kind: akUint),
+        ArgumentInfo(name: "modifiers", kind: akArray),
+      ]),
+      MessageInfo(name: "done", opcode: 4, since: 1),
+      MessageInfo(name: "stopped", opcode: 5, since: 1),
+    ]),
+  InterfaceInfo(name: "ext_image_copy_capture_frame_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "attach_buffer", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "buffer", kind: akObject, interfaceName: "wl_buffer"),
+      ]),
+      MessageInfo(name: "damage_buffer", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+      ]),
+      MessageInfo(name: "capture", opcode: 3, since: 1),
+    ],
+    events: @[
+      MessageInfo(name: "transform", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "transform", kind: akUint, enumName: "wl_output.transform"),
+      ]),
+      MessageInfo(name: "damage", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+      ]),
+      MessageInfo(name: "presentation_time", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "tv_sec_hi", kind: akUint),
+        ArgumentInfo(name: "tv_sec_lo", kind: akUint),
+        ArgumentInfo(name: "tv_nsec", kind: akUint),
+      ]),
+      MessageInfo(name: "ready", opcode: 3, since: 1),
+      MessageInfo(name: "failed", opcode: 4, since: 1, args: @[
+        ArgumentInfo(name: "reason", kind: akUint, enumName: "failure_reason"),
+      ]),
+    ]),
+  InterfaceInfo(name: "ext_image_copy_capture_cursor_session_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_capture_session", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "session", kind: akNewId, interfaceName: "ext_image_copy_capture_session_v1"),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "enter", opcode: 0, since: 1),
+      MessageInfo(name: "leave", opcode: 1, since: 1),
+      MessageInfo(name: "position", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+      ]),
+      MessageInfo(name: "hotspot", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+      ]),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1640,6 +1760,13 @@ func interfaceIndex(name: string): int =
   of "ext_data_control_device_v1": 81
   of "ext_data_control_source_v1": 82
   of "ext_data_control_offer_v1": 83
+  of "ext_image_capture_source_v1": 84
+  of "ext_output_image_capture_source_manager_v1": 85
+  of "ext_foreign_toplevel_image_capture_source_manager_v1": 86
+  of "ext_image_copy_capture_manager_v1": 87
+  of "ext_image_copy_capture_session_v1": 88
+  of "ext_image_copy_capture_frame_v1": 89
+  of "ext_image_copy_capture_cursor_session_v1": 90
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -5140,4 +5267,278 @@ proc encodeExtDataControlOfferV1Offer*(
 ): WireMessage {.lameRaises.} =
   result = initWireMessage(objectId, 0)
   result.addString(mimeType)
+  result.finishMessage()
+
+type ExtImageCaptureSourceV1DestroyRequest* = object
+
+proc decodeExtImageCaptureSourceV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCaptureSourceV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ExtImageCaptureSourceV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtOutputImageCaptureSourceManagerV1CreateSourceRequest* = object
+  source*: uint32
+  output*: uint32
+
+proc decodeExtOutputImageCaptureSourceManagerV1CreateSource*(bytes: openArray[byte], fds: openArray[cint] = []): ExtOutputImageCaptureSourceManagerV1CreateSourceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ExtOutputImageCaptureSourceManagerV1CreateSourceRequest()
+  result.source = readObjectId(bytes, pos)
+  result.output = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtOutputImageCaptureSourceManagerV1DestroyRequest* = object
+
+proc decodeExtOutputImageCaptureSourceManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtOutputImageCaptureSourceManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ExtOutputImageCaptureSourceManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtForeignToplevelImageCaptureSourceManagerV1CreateSourceRequest* = object
+  source*: uint32
+  toplevelHandle*: uint32
+
+proc decodeExtForeignToplevelImageCaptureSourceManagerV1CreateSource*(bytes: openArray[byte], fds: openArray[cint] = []): ExtForeignToplevelImageCaptureSourceManagerV1CreateSourceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ExtForeignToplevelImageCaptureSourceManagerV1CreateSourceRequest()
+  result.source = readObjectId(bytes, pos)
+  result.toplevelHandle = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtForeignToplevelImageCaptureSourceManagerV1DestroyRequest* = object
+
+proc decodeExtForeignToplevelImageCaptureSourceManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtForeignToplevelImageCaptureSourceManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ExtForeignToplevelImageCaptureSourceManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtImageCopyCaptureManagerV1CreateSessionRequest* = object
+  session*: uint32
+  source*: uint32
+  options*: uint32
+
+proc decodeExtImageCopyCaptureManagerV1CreateSession*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCopyCaptureManagerV1CreateSessionRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ExtImageCopyCaptureManagerV1CreateSessionRequest()
+  result.session = readObjectId(bytes, pos)
+  result.source = readObjectId(bytes, pos)
+  result.options = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtImageCopyCaptureManagerV1CreatePointerCursorSessionRequest* = object
+  session*: uint32
+  source*: uint32
+  pointer*: uint32
+
+proc decodeExtImageCopyCaptureManagerV1CreatePointerCursorSession*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCopyCaptureManagerV1CreatePointerCursorSessionRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ExtImageCopyCaptureManagerV1CreatePointerCursorSessionRequest()
+  result.session = readObjectId(bytes, pos)
+  result.source = readObjectId(bytes, pos)
+  result.pointer = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtImageCopyCaptureManagerV1DestroyRequest* = object
+
+proc decodeExtImageCopyCaptureManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCopyCaptureManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = ExtImageCopyCaptureManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtImageCopyCaptureSessionV1CreateFrameRequest* = object
+  frame*: uint32
+
+proc decodeExtImageCopyCaptureSessionV1CreateFrame*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCopyCaptureSessionV1CreateFrameRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 0, 0)
+  result = ExtImageCopyCaptureSessionV1CreateFrameRequest()
+  result.frame = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtImageCopyCaptureSessionV1DestroyRequest* = object
+
+proc decodeExtImageCopyCaptureSessionV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCopyCaptureSessionV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = ExtImageCopyCaptureSessionV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeExtImageCopyCaptureSessionV1BufferSize*(
+  objectId: uint32,
+  width: uint32,
+  height: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(width)
+  result.addUint(height)
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureSessionV1ShmFormat*(
+  objectId: uint32,
+  format: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(format)
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureSessionV1DmabufDevice*(
+  objectId: uint32,
+  device: openArray[byte]
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addArray(device)
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureSessionV1DmabufFormat*(
+  objectId: uint32,
+  format: uint32,
+  modifiers: openArray[byte]
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.addUint(format)
+  result.addArray(modifiers)
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureSessionV1Done*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 4)
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureSessionV1Stopped*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 5)
+  result.finishMessage()
+
+type ExtImageCopyCaptureFrameV1DestroyRequest* = object
+
+proc decodeExtImageCopyCaptureFrameV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCopyCaptureFrameV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ExtImageCopyCaptureFrameV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtImageCopyCaptureFrameV1AttachBufferRequest* = object
+  buffer*: uint32
+
+proc decodeExtImageCopyCaptureFrameV1AttachBuffer*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCopyCaptureFrameV1AttachBufferRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ExtImageCopyCaptureFrameV1AttachBufferRequest()
+  result.buffer = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtImageCopyCaptureFrameV1DamageBufferRequest* = object
+  x*: int32
+  y*: int32
+  width*: int32
+  height*: int32
+
+proc decodeExtImageCopyCaptureFrameV1DamageBuffer*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCopyCaptureFrameV1DamageBufferRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = ExtImageCopyCaptureFrameV1DamageBufferRequest()
+  result.x = cast[int32](readUint(bytes, pos))
+  result.y = cast[int32](readUint(bytes, pos))
+  result.width = cast[int32](readUint(bytes, pos))
+  result.height = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type ExtImageCopyCaptureFrameV1CaptureRequest* = object
+
+proc decodeExtImageCopyCaptureFrameV1Capture*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCopyCaptureFrameV1CaptureRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 3, 0)
+  result = ExtImageCopyCaptureFrameV1CaptureRequest()
+  finishRequest(bytes, pos)
+
+proc encodeExtImageCopyCaptureFrameV1Transform*(
+  objectId: uint32,
+  transform: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(transform)
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureFrameV1Damage*(
+  objectId: uint32,
+  x: int32,
+  y: int32,
+  width: int32,
+  height: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(cast[uint32](x))
+  result.addUint(cast[uint32](y))
+  result.addUint(cast[uint32](width))
+  result.addUint(cast[uint32](height))
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureFrameV1PresentationTime*(
+  objectId: uint32,
+  tvSecHi: uint32,
+  tvSecLo: uint32,
+  tvNsec: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addUint(tvSecHi)
+  result.addUint(tvSecLo)
+  result.addUint(tvNsec)
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureFrameV1Ready*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureFrameV1Failed*(
+  objectId: uint32,
+  reason: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 4)
+  result.addUint(reason)
+  result.finishMessage()
+
+type ExtImageCopyCaptureCursorSessionV1DestroyRequest* = object
+
+proc decodeExtImageCopyCaptureCursorSessionV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCopyCaptureCursorSessionV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ExtImageCopyCaptureCursorSessionV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtImageCopyCaptureCursorSessionV1GetCaptureSessionRequest* = object
+  session*: uint32
+
+proc decodeExtImageCopyCaptureCursorSessionV1GetCaptureSession*(bytes: openArray[byte], fds: openArray[cint] = []): ExtImageCopyCaptureCursorSessionV1GetCaptureSessionRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ExtImageCopyCaptureCursorSessionV1GetCaptureSessionRequest()
+  result.session = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+proc encodeExtImageCopyCaptureCursorSessionV1Enter*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureCursorSessionV1Leave*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureCursorSessionV1Position*(
+  objectId: uint32,
+  x: int32,
+  y: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addUint(cast[uint32](x))
+  result.addUint(cast[uint32](y))
+  result.finishMessage()
+
+proc encodeExtImageCopyCaptureCursorSessionV1Hotspot*(
+  objectId: uint32,
+  x: int32,
+  y: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.addUint(cast[uint32](x))
+  result.addUint(cast[uint32](y))
   result.finishMessage()

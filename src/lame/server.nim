@@ -24,22 +24,29 @@ export
 export input
 export TextInputUpdate, TextInputBatch
 
-type DisplayServer* = ref object
-  endpoint: DisplaySocket
-  scene: Scene
-  seat: Seat
-  toplevels: ToplevelRegistry
-  clients: seq[Client]
-  nextClient: uint64
-  onCommit: CommitHandler
-  stepping, experimentalXdgShell, presentationInFlight: bool
-  idleResetOnUnlock: bool
-  retryAcceptAt: MonoTime
+type
+  DisplayServer* = ref object
+    endpoint: DisplaySocket
+    scene: Scene
+    seat: Seat
+    toplevels: ToplevelRegistry
+    clients: seq[Client]
+    nextClient: uint64
+    onCommit: CommitHandler
+    stepping, experimentalXdgShell, presentationInFlight: bool
+    idleResetOnUnlock: bool
+    retryAcceptAt: MonoTime
+
+  OutputCaptureRequest* = object
+    ## Pending copies to associate with one frame submitted to the output.
+    source: Scene
+    epoch, sequence: uint64
+    cursors: set[bool]
 
 const
   MaxListeningClients = 64
-  MaxAttachedClients = MaxListeningClients + 2
-    # Reserve slots for locker and clipboard manager.
+  MaxAttachedClients = MaxListeningClients + 3
+    # Reserve slots for locker, clipboard manager and capture peer.
 
 proc newDisplayServer*(
     socketPath: string,
@@ -175,6 +182,15 @@ proc attachClipboardManager*(server: DisplayServer, fd: cint) {.lameRaises.} =
   ## to both selections, independent of focus. Requires an enabled seat.
   ## The display takes ownership of fd, including on failure.
   server.attachClient(fd, {dataControlCapability})
+
+proc attachOutputCapturePeer*(server: DisplayServer, fd: cint) {.lameRaises.} =
+  ## Gives an explicitly authorized client private access to output pixels.
+  ## The display takes ownership of fd, including on failure.
+  server.attachClient(fd, {outputCaptureCapability})
+
+proc updateOutputCapture(server: DisplayServer) =
+  for i in 0 ..< server.clients.len:
+    server.clients[i].outputCaptureChanged()
 
 func sessionLocked*(server: DisplayServer): bool =
   ## True from when the lock request is accepted until authorized unlock.
@@ -363,6 +379,7 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
       server.clients.delete(i)
   if (polls[0].revents and POLLIN) != 0:
     server.acceptClients()
+  server.updateOutputCapture()
   server.layoutDesktop()
   if server.toplevels.suspensionChanged:
     server.toplevels.suspensionChanged = false
@@ -445,6 +462,19 @@ func canCompose(width, height: int): bool =
   width <= MaxShmDimension and height <= MaxShmDimension and
     int64(width) * int64(height) <= MaxShmFrameBytes div sizeof(uint32)
 
+proc setOutputCaptureAvailable*(server: DisplayServer, available: bool) {.lameRaises.} =
+  ## Call when the host can report realized frames in monotonic time. Set false
+  ## on output loss or power-off to revoke pending copies and sessions.
+  if server.endpoint.fd < 0 or server.stepping:
+    failWire("change capture availability outside step on an open display")
+  let scene = server.scene
+  if available and not canCompose(int(scene.width), int(scene.height)):
+    failWire("output dimensions exceed the shared-memory capture limit")
+  if scene.outputCaptureAvailable != available:
+    scene.outputCaptureAvailable = available
+    inc scene.outputCaptureEpoch
+    server.updateOutputCapture()
+
 proc setOutputMode*(
     server: DisplayServer, width, height: Positive, refreshMilliHz: Natural = 60_000
 ) {.lameRaises.} =
@@ -462,11 +492,61 @@ proc setOutputMode*(
     return
   let resized = width != int(scene.width) or height != int(scene.height)
   scene.setMode(int32(width), int32(height), int32(refreshMilliHz))
+  server.updateOutputCapture()
   server.layoutDesktop(notifyWindows = false)
   for i in 0 ..< server.clients.len:
     server.clients[i].outputModeChanged(resized)
   if server.seat != nil:
     refreshInput(scene, server.seat, server.clients)
+
+proc prepareOutputCapture*(server: DisplayServer): OutputCaptureRequest =
+  ## Take a request alongside the frame being submitted. Capture requests that
+  ## arrive later wait for a subsequent submission.
+  let scene = server.scene
+  if server.endpoint.fd < 0 or server.stepping or not scene.outputCaptureAvailable or
+      scene.sessionLocked:
+    return OutputCaptureRequest()
+  result = OutputCaptureRequest()
+  for i in 0 ..< server.clients.len:
+    result.cursors = result.cursors + server.clients[i].pendingOutputCapture()
+  if result.cursors != {}:
+    result.source = scene
+    result.epoch = scene.outputCaptureEpoch
+    result.sequence = scene.outputCaptureSequence
+
+func captures*(request: OutputCaptureRequest, includeCursor = false): bool =
+  ## Whether the host should retain output pixels for this cursor mode.
+  includeCursor in request.cursors
+
+func matchesOutput(frame: ShmFrame, width, height: int): bool =
+  frame.width == width and frame.height == height and frame.pixels.len == width * height
+
+proc finishOutputCapture*(
+    server: DisplayServer,
+    request: OutputCaptureRequest,
+    sample: PresentationSample,
+    withoutCursor = ShmFrame(),
+    withCursor = ShmFrame(),
+) {.lameRaises.} =
+  ## Supply the exact pixels and system monotonic timestamp of the realized
+  ## frame. Omit a pixel variant unless it was requested. Discard a token if
+  ## the frame was dropped. Requests that still apply can use the next frame.
+  if server.endpoint.fd < 0 or server.stepping:
+    failWire("finish capture outside step on an open display")
+  let scene = server.scene
+  if request.source != scene or request.epoch != scene.outputCaptureEpoch or
+      scene.sessionLocked or not scene.outputCaptureAvailable:
+    return
+  let width = int(scene.width)
+  let height = int(scene.height)
+  if sample.nanoseconds >= 1_000_000_000 or
+      (request.captures() and not withoutCursor.matchesOutput(width, height)) or
+      (request.captures(true) and not withCursor.matchesOutput(width, height)):
+    failWire("invalid completed output capture")
+  for i in 0 ..< server.clients.len:
+    server.clients[i].completeOutputCapture(
+      request.sequence, sample, withoutCursor, withCursor
+    )
 
 proc compose*(server: DisplayServer, includeCursor = false): ShmFrame {.lameRaises.} =
   ## Returns an independent, output-sized snapshot of the mapped surfaces.

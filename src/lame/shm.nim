@@ -1,4 +1,4 @@
-## Read client-owned Wayland shared-memory buffers into a compositor-owned frame.
+## Copy pixels between Wayland shared-memory buffers and compositor-owned frames.
 ## Pools borrow the supplied file descriptor and retain their own duplicate.
 
 when defined(nimony):
@@ -189,3 +189,42 @@ proc readFrame*(buffer: ShmBuffer): ShmFrame {.lameRaises.} =
     for pixel in pixels.mitems:
       pixel = pixel or 0xff000000'u32
   ShmFrame(width: width, height: height, pixels: pixels)
+
+proc writeExactly(fd: cint, source: pointer, count: int, offset: Off) {.lameRaises.} =
+  let bytes = cast[ptr UncheckedArray[byte]](source)
+  var done = 0
+  while done < count:
+    let n =
+      retryInterrupted(pwrite(fd, addr bytes[done], count - done, offset + Off(done)))
+    if n <= 0:
+      fail(ShmInvalidFd, "unable to write shared-memory pixels")
+    done += n
+
+proc writeFrame*(buffer: ShmBuffer, frame: ShmFrame) {.lameRaises.} =
+  ## Copies a captured frame into a checked destination. Row padding is untouched.
+  if buffer == nil or buffer.pool == nil:
+    fail(ShmInvalidFd, "missing capture buffer")
+  let width = int(buffer.width)
+  let height = int(buffer.height)
+  if frame.width != width or frame.height != height or frame.pixels.len != width * height:
+    fail(ShmInvalidStride, "capture frame dimensions differ from destination")
+  let fd = buffer.pool.fd
+  checkBacking(fd, buffer.pool.size)
+  let flags = retryInterrupted(fcntl(fd, F_GETFL))
+  if flags < 0 or (flags and O_ACCMODE) != O_RDWR or (flags and O_APPEND) != 0:
+    fail(ShmInvalidFd, "capture needs a writable, non-append shared-memory file")
+  let rowBytes = width * sizeof(uint32)
+  when swapPixelBytes:
+    var row = newSeqUninit[uint32](width)
+    for y in 0 ..< height:
+      for x in 0 ..< width:
+        littleEndian32(addr row[x], addr frame.pixels[y * width + x])
+      let offset = Off(buffer.offset) + Off(y) * Off(buffer.stride)
+      writeExactly(fd, addr row[0], rowBytes, offset)
+  else:
+    if rowBytes == buffer.stride:
+      writeExactly(fd, addr frame.pixels[0], rowBytes * height, Off(buffer.offset))
+    else:
+      for y in 0 ..< height:
+        let offset = Off(buffer.offset) + Off(y) * Off(buffer.stride)
+        writeExactly(fd, addr frame.pixels[y * width], rowBytes, offset)

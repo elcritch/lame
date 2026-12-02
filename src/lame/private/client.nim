@@ -112,6 +112,12 @@ type
     sessionLockManager = "ext_session_lock_manager_v1"
     sessionLock = "ext_session_lock_v1"
     sessionLockSurface = "ext_session_lock_surface_v1"
+    outputCaptureSourceManager = "ext_output_image_capture_source_manager_v1"
+    imageCaptureSource = "ext_image_capture_source_v1"
+    imageCopyCaptureManager = "ext_image_copy_capture_manager_v1"
+    imageCopyCaptureSession = "ext_image_copy_capture_session_v1"
+    imageCopyCaptureFrame = "ext_image_copy_capture_frame_v1"
+    imageCopyCaptureCursorSession = "ext_image_copy_capture_cursor_session_v1"
 
   SurfaceRole = enum
     noRole
@@ -227,6 +233,16 @@ type
     of sessionLockSurface:
       lockCore, lockOwner: Resource
       lockWidth, lockHeight: int32
+    of imageCopyCaptureSession:
+      captureEpoch: uint64
+      captureFrameId: uint32
+      captureWithCursor, captureStopped: bool
+    of imageCopyCaptureFrame:
+      captureSession, captureBuffer: Resource
+      captureRequested: bool
+      captureSequence: uint64
+    of imageCopyCaptureCursorSession:
+      cursorCaptureRequested: bool
     of viewport, fractionalScale, alphaModifierSurface:
       extensionCore: Resource
     of xdgWmBase:
@@ -279,6 +295,7 @@ type
   ClientCapability* = enum
     sessionLockerCapability
     dataControlCapability
+    outputCaptureCapability
 
   Client* = ref object
     id: uint64
@@ -290,6 +307,7 @@ type
     bufferedWork*, closing*: bool
     capabilities: set[ClientCapability]
     activeLock: Resource
+    captureSyncEpoch: uint64
     eof, experimentalXdgShell, idleInhibitAdvertised: bool
     mappedSurfaces, popupStack, desktopRoles: seq[Resource]
     scene: Scene
@@ -330,6 +348,7 @@ const
     relativePointerManager, alphaModifier, cursorShapeManager, idleNotifier,
     pointerConstraints, xdgExporter, xdgImporter, layerShell, pointerGestures,
     textInputManager, sessionLockManager, dataControlManager,
+    outputCaptureSourceManager, imageCopyCaptureManager,
   ]
   LockInvalidDestroy = 0'u32
   LockInvalidUnlock = 1'u32
@@ -365,6 +384,15 @@ const
   AlphaModifierNoSurface = 0'u32
   DataControlUsedSource = 1'u32
   DataControlInvalidOffer = 1'u32
+  CaptureInvalidOption = 1'u32
+  CaptureDuplicateFrame = 1'u32
+  CaptureNoBuffer = 1'u32
+  CaptureInvalidBufferDamage = 2'u32
+  CaptureAlreadyCaptured = 3'u32
+  CaptureDuplicateSession = 1'u32
+  CaptureFailedUnknown = 0'u32
+  CaptureFailedConstraints = 1'u32
+  CaptureFailedStopped = 2'u32
   OutputScale = 1'i32
   FractionalScaleUnit = 120'u32
   DataDeviceRole = 0'u32
@@ -574,6 +602,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.seat != nil
   of dataControlManager:
     c.seat != nil and dataControlCapability in c.capabilities
+  of outputCaptureSourceManager, imageCopyCaptureManager:
+    outputCaptureCapability in c.capabilities
   of dmaBufGlobal:
     c.scene.renderer.dmaBuf.formats.len > 0
   of presentationManager:
@@ -4354,6 +4384,192 @@ proc createIdleNotification(
   timer.inputIdleOnly = inputOnly
   c.idleNotifications.add(timer)
 
+func captureActive(c: Client, session: Resource): bool =
+  not session.captureStopped and c.scene.outputCaptureAvailable and
+    not c.scene.sessionLocked and session.captureEpoch == c.scene.outputCaptureEpoch
+
+proc failCapture(c: Client, frame: Resource, reason: uint32) {.lameRaises.} =
+  frame.captureSequence = 0
+  frame.captureBuffer = nil
+  c.send encodeExtImageCopyCaptureFrameV1Failed(frame.id, reason)
+
+proc outputCaptureChanged*(c: Client) =
+  if c.closing or outputCaptureCapability notin c.capabilities or
+      c.captureSyncEpoch == c.scene.outputCaptureEpoch:
+    return
+  c.captureSyncEpoch = c.scene.outputCaptureEpoch
+  let objects = c.objects
+  try:
+    for _, resource in objects:
+      if resource.kind == imageCopyCaptureFrame and resource.captureSequence != 0 and
+          not c.captureActive(resource.captureSession):
+        c.failCapture(resource, CaptureFailedStopped)
+    for _, resource in objects:
+      if resource.kind == imageCopyCaptureSession and not resource.captureStopped and
+          not c.captureActive(resource):
+        resource.captureStopped = true
+        c.send encodeExtImageCopyCaptureSessionV1Stopped(resource.id)
+  except LameError:
+    c.dropClient()
+
+func pendingOutputCapture*(c: Client): set[bool] =
+  if c.closing or outputCaptureCapability notin c.capabilities:
+    return {}
+  result = {}
+  let objects = c.objects
+  for _, resource in objects:
+    if resource.kind == imageCopyCaptureFrame and resource.captureSequence != 0 and
+        c.captureActive(resource.captureSession):
+      result.incl(resource.captureSession.captureWithCursor)
+
+proc completeCapture(
+    c: Client, frame: Resource, sample: PresentationSample, pixels: ShmFrame
+) {.lameRaises.} =
+  try:
+    frame.captureBuffer.storage.writeFrame(pixels)
+  except LameError:
+    c.failCapture(frame, CaptureFailedUnknown)
+    return
+  frame.captureSequence = 0
+  frame.captureBuffer = nil
+  c.send encodeExtImageCopyCaptureFrameV1Transform(frame.id, 0)
+  c.send encodeExtImageCopyCaptureFrameV1Damage(
+    frame.id, 0, 0, int32(pixels.width), int32(pixels.height)
+  )
+  c.send encodeExtImageCopyCaptureFrameV1PresentationTime(
+    frame.id,
+    uint32(sample.seconds shr 32),
+    uint32(sample.seconds and 0xffff_ffff'u64),
+    sample.nanoseconds,
+  )
+  c.send encodeExtImageCopyCaptureFrameV1Ready(frame.id)
+
+proc completeOutputCapture*(
+    c: Client,
+    sequence: uint64,
+    sample: PresentationSample,
+    withoutCursor, withCursor: ShmFrame,
+) =
+  if c.closing or outputCaptureCapability notin c.capabilities:
+    return
+  let objects = c.objects
+  try:
+    for _, resource in objects:
+      if resource.kind == imageCopyCaptureFrame and resource.captureSequence != 0 and
+          resource.captureSequence <= sequence and
+          c.captureActive(resource.captureSession):
+        if resource.captureSession.captureWithCursor:
+          c.completeCapture(resource, sample, withCursor)
+        else:
+          c.completeCapture(resource, sample, withoutCursor)
+  except LameError:
+    c.dropClient()
+
+proc handleOutputCaptureSourceManager(
+    c: Client, manager: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "create_source":
+    let req = packet.decode(decodeExtOutputImageCaptureSourceManagerV1CreateSource)
+    discard c.nullable(req.output, output)
+    discard c.register(req.source, imageCaptureSource)
+  else:
+    discard packet.decode(decodeExtOutputImageCaptureSourceManagerV1Destroy)
+    c.retire(manager.id)
+
+proc handleImageCopyCaptureManager(
+    c: Client, manager: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "create_session":
+    let req = packet.decode(decodeExtImageCopyCaptureManagerV1CreateSession)
+    discard c.nullable(req.source, imageCaptureSource)
+    if req.options > 1:
+      fail(manager.id, CaptureInvalidOption, "unknown image copy capture options")
+    let session = c.register(req.session, imageCopyCaptureSession)
+    session.captureEpoch = c.scene.outputCaptureEpoch
+    session.captureWithCursor = req.options == 1
+    if c.captureActive(session):
+      c.send encodeExtImageCopyCaptureSessionV1BufferSize(
+        session.id, uint32(c.scene.width), uint32(c.scene.height)
+      )
+      c.send encodeExtImageCopyCaptureSessionV1ShmFormat(session.id, ShmXrgb8888)
+      c.send encodeExtImageCopyCaptureSessionV1ShmFormat(session.id, ShmArgb8888)
+      c.send encodeExtImageCopyCaptureSessionV1Done(session.id)
+    else:
+      session.captureStopped = true
+      c.send encodeExtImageCopyCaptureSessionV1Stopped(session.id)
+  of "create_pointer_cursor_session":
+    let req =
+      packet.decode(decodeExtImageCopyCaptureManagerV1CreatePointerCursorSession)
+    discard c.nullable(req.source, imageCaptureSource)
+    discard c.nullable(req.pointer, inputPointer)
+    discard c.register(req.session, imageCopyCaptureCursorSession)
+  else:
+    discard packet.decode(decodeExtImageCopyCaptureManagerV1Destroy)
+    c.retire(manager.id)
+
+proc handleImageCopyCaptureCursorSession(
+    c: Client, cursor: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "get_capture_session":
+    let req = packet.decode(decodeExtImageCopyCaptureCursorSessionV1GetCaptureSession)
+    if cursor.cursorCaptureRequested:
+      fail(cursor.id, CaptureDuplicateSession, "cursor capture session already created")
+    cursor.cursorCaptureRequested = true
+    let session = c.register(req.session, imageCopyCaptureSession)
+    # This output only supports embedding the cursor in its captured image.
+    session.captureStopped = true
+    c.send encodeExtImageCopyCaptureSessionV1Stopped(session.id)
+  else:
+    discard packet.decode(decodeExtImageCopyCaptureCursorSessionV1Destroy)
+    c.retire(cursor.id)
+
+proc handleImageCopyCaptureSession(
+    c: Client, session: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "create_frame":
+    let req = packet.decode(decodeExtImageCopyCaptureSessionV1CreateFrame)
+    if session.captureFrameId != 0:
+      fail(session.id, CaptureDuplicateFrame, "a capture frame is already live")
+    let frame = c.register(req.frame, imageCopyCaptureFrame)
+    session.captureFrameId = frame.id
+    frame.captureSession = session
+  else:
+    discard packet.decode(decodeExtImageCopyCaptureSessionV1Destroy)
+    c.retire(session.id)
+
+proc handleImageCopyCaptureFrame(
+    c: Client, frame: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name != "destroy" and frame.captureRequested:
+    fail(frame.id, CaptureAlreadyCaptured, "frame capture already requested")
+  case name
+  of "destroy":
+    discard packet.decode(decodeExtImageCopyCaptureFrameV1Destroy)
+    frame.captureSession.captureFrameId = 0
+    c.retire(frame.id)
+  of "attach_buffer":
+    let req = packet.decode(decodeExtImageCopyCaptureFrameV1AttachBuffer)
+    frame.captureBuffer = c.nullable(req.buffer, buffer)
+  of "damage_buffer":
+    let req = packet.decode(decodeExtImageCopyCaptureFrameV1DamageBuffer)
+    if req.x < 0 or req.y < 0 or req.width <= 0 or req.height <= 0:
+      fail(frame.id, CaptureInvalidBufferDamage, "invalid capture buffer damage")
+  else:
+    discard packet.decode(decodeExtImageCopyCaptureFrameV1Capture)
+    if frame.captureBuffer == nil:
+      fail(frame.id, CaptureNoBuffer, "frame capture needs a buffer")
+    frame.captureRequested = true
+    if not c.captureActive(frame.captureSession):
+      c.failCapture(frame, CaptureFailedStopped)
+    elif frame.captureBuffer.storage == nil or
+        frame.captureBuffer.storage.bufferDimensions() !=
+        (int(c.scene.width), int(c.scene.height)):
+      c.failCapture(frame, CaptureFailedConstraints)
+    else:
+      inc c.scene.outputCaptureSequence
+      frame.captureSequence = c.scene.outputCaptureSequence
+
 proc handleSessionLockManager(
     c: Client, manager: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
@@ -4685,6 +4901,19 @@ proc dispatch(
     c.handleSessionLock(resource, name, packet)
   of sessionLockSurface:
     c.handleSessionLockSurface(resource, name, packet)
+  of outputCaptureSourceManager:
+    c.handleOutputCaptureSourceManager(resource, name, packet)
+  of imageCaptureSource:
+    discard packet.decode(decodeExtImageCaptureSourceV1Destroy)
+    c.retire(resource.id)
+  of imageCopyCaptureManager:
+    c.handleImageCopyCaptureManager(resource, name, packet)
+  of imageCopyCaptureSession:
+    c.handleImageCopyCaptureSession(resource, name, packet)
+  of imageCopyCaptureFrame:
+    c.handleImageCopyCaptureFrame(resource, name, packet)
+  of imageCopyCaptureCursorSession:
+    c.handleImageCopyCaptureCursorSession(resource, name, packet)
   of layerShell:
     c.handleLayerShell(resource, name, packet)
   of layerSurface:

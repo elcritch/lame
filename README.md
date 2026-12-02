@@ -236,6 +236,25 @@ cc -std=gnu17 -Wall -Wextra -Werror $(pkg-config --cflags libseat libdrm libinpu
 build/test-kms-output
 ```
 
+## Embed private output capture
+
+`attachOutputCapturePeer(fd)` takes ownership of a connected Unix stream and
+gives that peer access to `ext-image-capture-source-v1` and
+`ext-image-copy-capture-v1`. Give the other end only to a process authorized to
+read the output. The session offers single-output ARGB8888 and XRGB8888 SHM
+buffers, with the option to include the cursor in the image. Each completed
+capture reports full-frame damage.
+
+Call `setOutputCaptureAvailable(true)` once the host can report realized
+frames. Take a `prepareOutputCapture()` token alongside each submission and use
+`token.captures()` and `token.captures(true)` to check whether to keep pixels
+without or with the cursor. A software presenter can use `compose()` and
+`compose(includeCursor = true)` for those snapshots. Pass the corresponding
+pixels and system monotonic presentation timestamp to `finishOutputCapture`
+when the submitted frame is realized. Call `setOutputCaptureAvailable(false)`
+on output loss or power-off. A mode change, output loss, or session lock stops
+existing sessions and invalidates their pending submissions.
+
 ## Try experimental xdg-shell
 
 Pass `--xdg-shell` to the headless executable to enable the toplevel configure and acknowledgement handshake. The headless loop drives frame callbacks for mapped windows from a 60 Hz monotonic clock.

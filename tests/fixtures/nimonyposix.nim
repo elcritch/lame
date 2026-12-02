@@ -25,9 +25,5 @@ proc write*(
   fd: cint, address: pointer, size: int
 ): int {.importc, header: "<unistd.h>".}
 
-proc pwrite*(
-  fd: cint, address: pointer, size: int, offset: Off
-): int {.importc, header: "<unistd.h>".}
-
 proc ftruncate*(fd: cint, size: Off): cint {.importc, header: "<unistd.h>".}
 proc lseek*(fd: cint, offset: Off, whence: cint): Off {.importc, header: "<unistd.h>".}

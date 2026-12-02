@@ -97,6 +97,8 @@ type
     lockClient*, lockFrame*: uint64
     lockLayer*: Layer
     revision*: uint64
+    outputCaptureAvailable*: bool
+    outputCaptureEpoch*, outputCaptureSequence*: uint64
     refreshMilliHz*: int32 = 60_000
     manageWindows*, enableIdleInhibit*, idleNotificationsEnabled*: bool
     presentationEnabled*: bool
@@ -119,6 +121,7 @@ proc markChanged*(scene: Scene) =
 proc sessionLockChanged*(scene: Scene) =
   scene.markChanged()
   inc scene.cursorRevision
+  inc scene.outputCaptureEpoch
 
 proc invalidateLockFrame*(scene: Scene) =
   inc scene.lockFrame
@@ -565,6 +568,7 @@ proc setMode*(scene: Scene, width, height, refreshMilliHz: int32) =
   scene.width = width
   scene.height = height
   scene.refreshMilliHz = refreshMilliHz
+  inc scene.outputCaptureEpoch
   if resized:
     if scene.sessionLocked and not scene.lockConfirmed:
       scene.invalidateLockFrame()
