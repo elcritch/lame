@@ -12,7 +12,16 @@ type
   Nvnc {.importc: "struct nvnc", header: "<neatvnc.h>".} = object
   NvncDisplay {.importc: "struct nvnc_display", header: "<neatvnc.h>".} = object
   NvncFrame {.importc: "struct nvnc_frame", header: "<neatvnc.h>".} = object
+  VncClient* {.importc: "struct nvnc_client", header: "<neatvnc.h>".} = object
+  VncButtonMask* {.importc: "enum nvnc_button_mask", header: "<neatvnc.h>".} =
+    distinct cuint
   PixmanRegion {.importc: "pixman_region16_t", header: "<pixman.h>".} = object
+  ClientCleanup* = proc(data: pointer) {.cdecl, raises: [].}
+  KeyHandler* =
+    proc(client: ptr VncClient, symbol: uint32, pressed: bool) {.cdecl, raises: [].}
+  PointerHandler* = proc(client: ptr VncClient, x, y: uint16, buttons: VncButtonMask) {.
+    cdecl, raises: []
+  .}
   VncOutput* = object
     loop: ptr Aml
     server: ptr Nvnc
@@ -46,6 +55,24 @@ proc listenUnix(
 ): cint {.importc: "nvnc_listen_unix".}
 
 proc setName(server: ptr Nvnc, name: cstring) {.importc: "nvnc_set_name".}
+proc setServerData(
+  server: ptr Nvnc, data: pointer, cleanup: ClientCleanup
+) {.importc: "nvnc_set_userdata".}
+
+proc getServerData(server: ptr Nvnc): pointer {.importc: "nvnc_get_userdata".}
+proc clientServer(client: ptr VncClient): ptr Nvnc {.importc: "nvnc_client_get_server".}
+proc setClientData(
+  client: ptr VncClient, data: pointer, cleanup: ClientCleanup
+) {.importc: "nvnc_client_set_userdata".}
+
+proc setKeyHandler(
+  server: ptr Nvnc, callback: KeyHandler
+) {.importc: "nvnc_set_key_fn".}
+
+proc setPointerHandler(
+  server: ptr Nvnc, callback: PointerHandler
+) {.importc: "nvnc_set_pointer_fn".}
+
 proc newDisplay(x, y: uint16): nil ptr NvncDisplay {.importc: "nvnc_display_new".}
 proc addDisplay(
   server: ptr Nvnc, display: ptr NvncDisplay
@@ -113,6 +140,19 @@ proc eventFd*(output: VncOutput): cint =
 proc dispatch*(output: VncOutput) =
   if pollLoop(output.loop, 0) > 0:
     dispatchLoop(output.loop)
+
+proc setInputHandlers*(
+    output: VncOutput, context: pointer, key: KeyHandler, pointerEvent: PointerHandler
+) =
+  setServerData(output.server, context, nil)
+  setKeyHandler(output.server, key)
+  setPointerHandler(output.server, pointerEvent)
+
+proc inputContext*(client: ptr VncClient): pointer =
+  getServerData(clientServer(client))
+
+proc onDisconnect*(client: ptr VncClient, context: pointer, callback: ClientCleanup) =
+  setClientData(client, context, callback)
 
 proc publish*(output: var VncOutput, snapshot: ShmFrame, damage = Rect()): bool =
   ## Copy into a Neat VNC allocation that it can hold through asynchronous
