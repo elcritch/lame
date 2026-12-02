@@ -10,6 +10,8 @@ import lame/private/rendering
 include ../../src/lame/private/errorpragmas
 
 type
+  PanelRender {.importc: "LameScreenshotPanel", header: "screenshotui.h", nodecl.} = object
+
   ScreenshotPhase = enum
     hidden
     choose
@@ -29,7 +31,8 @@ type
     geometry: OutputGeometry
     phase: ScreenshotPhase
     panel: ShmFrame
-    requester: string
+    helper, requester: string
+    panelRender: nil ptr PanelRender
     panelBounds, area: Rect
     selected, pressedWindow: ScreenshotWindow
     pressedControl: ScreenshotControl
@@ -51,11 +54,19 @@ const
   Outline = 0xff4c9dff'u32
 
 {.push header: "screenshotui.h", cdecl, raises: [].}
-proc paintPanel(
-  pixels: ptr uint32,
+proc defaultPanelHelper(): cstring {.importc: "lame_screenshot_default_panel_helper".}
+proc sanitizeRequester(appId: cstring): cstring {.importc: "lame_screenshot_requester".}
+proc startPanel(
+  helper: cstring,
   width, height: cint,
   title, instructions, requester, first, second: cstring,
-): cint {.importc: "lame_screenshot_panel".}
+): nil ptr PanelRender {.importc: "lame_screenshot_panel_start".}
+
+proc pollPanel(
+  render: ptr PanelRender, pixels: ptr uint32
+): cint {.importc: "lame_screenshot_panel_poll".}
+
+proc stopPanel(render: nil ptr PanelRender) {.importc: "lame_screenshot_panel_stop".}
 
 proc writePng*(
   path: cstring, pixels: ptr uint32, width, height: cint
@@ -63,8 +74,21 @@ proc writePng*(
 
 {.pop.}
 
+proc freeString(text: cstring) {.importc: "g_free", header: "<glib.h>".}
+
+proc siblingPanelHelper*(): string =
+  result = ""
+  let path = defaultPanelHelper()
+  if path != nil:
+    result = path.fromCString
+    freeString(path)
+
 func active*(selector: ScreenshotSelector): bool =
   selector.phase != hidden
+
+func ready*(selector: ScreenshotSelector): bool =
+  ## The current prompt has validated pixels and may be submitted for presentation.
+  selector.active() and selector.panelRender == nil and not selector.rejected
 
 proc show(selector: var ScreenshotSelector, phase: ScreenshotPhase) =
   selector.phase = phase
@@ -88,26 +112,25 @@ proc show(selector: var ScreenshotSelector, phase: ScreenshotPhase) =
       )
     of hidden:
       return
-  let width = selector.panel.width
-  let height = selector.panel.height
-  if paintPanel(
-    addr selector.panel.pixels[0],
-    cint(width),
-    cint(height),
+  selector.panelRender = startPanel(
+    selector.helper.toCString,
+    cint(selector.panel.width),
+    cint(selector.panel.height),
     labels.title,
     labels.instructions,
     selector.requester.toCString,
     labels.first,
     labels.second,
-  ) == 0:
+  )
+  if selector.panelRender == nil:
     selector.rejected = true
-    return
 
 proc begin*(
     selector: var ScreenshotSelector,
     display: DisplayServer,
     target: uint32,
-    appId: string,
+    appId: cstring,
+    panelHelper: string,
 ): bool =
   let source = display.screenshotOutput()
   let geometry = display.outputGeometry()
@@ -121,7 +144,10 @@ proc begin*(
   selector.geometry = geometry
   selector.accepted = false
   selector.rejected = false
-  selector.requester = appId
+  selector.helper = panelHelper
+  let requester = sanitizeRequester(appId)
+  selector.requester = requester.fromCString
+  freeString(requester)
   let panelWidth = min(420, width - 24)
   const PanelHeight = 119
   selector.panelBounds = Rect(
@@ -149,6 +175,7 @@ proc begin*(
 
 proc dismiss*(selector: var ScreenshotSelector) =
   if selector.active():
+    stopPanel(selector.panelRender)
     selector.display.releaseHostInput()
     selector.panelTexture.close()
     selector.outlineTexture.close()
@@ -160,7 +187,7 @@ proc valid*(selector: ScreenshotSelector, display: DisplayServer): bool =
     display.screenshotAvailable(selector.source)
 
 proc markPresented*(selector: var ScreenshotSelector, revision: uint64) =
-  if selector.active() and selector.prompt == revision:
+  if selector.ready() and selector.prompt == revision:
     selector.presented = revision
 
 func contains(bounds: Rect, x, y: int64): bool =
@@ -194,6 +221,17 @@ func draggedArea(selector: ScreenshotSelector, x, y: int64): Rect =
   )
 
 proc refresh*(selector: var ScreenshotSelector) =
+  let render = selector.panelRender
+  if render != nil:
+    let state = pollPanel(render, addr selector.panel.pixels[0])
+    if state == 0:
+      return
+    stopPanel(render)
+    selector.panelRender = nil
+    if state < 0:
+      selector.rejected = true
+      return
+    inc selector.revision
   let display = selector.display
   if selector.phase == review and selector.selected.area.width > 0 and
       not display.stillVisible(selector.source, selector.selected):
@@ -213,11 +251,11 @@ proc observe*(selector: var ScreenshotSelector, event: InputEvent) =
   if event.kind == keyboardKey and event.state == 1:
     if event.code == KeyEscape:
       selector.rejected = true
-    elif event.code == KeyEnter and selector.phase == review and
+    elif event.code == KeyEnter and selector.phase == review and selector.ready() and
         selector.presented == selector.prompt:
       selector.accepted = true
     return
-  if event.kind notin {pointerMotion, pointerButton} or
+  if event.kind notin {pointerMotion, pointerButton} or not selector.ready() or
       selector.presented != selector.prompt:
     return
   let display = selector.display
@@ -286,6 +324,8 @@ iterator outline(selector: ScreenshotSelector): Rect =
     yield Rect(x: area.x + area.width - w, y: area.y, width: w, height: area.height)
 
 proc paint*(selector: ScreenshotSelector, frame: var ShmFrame) =
+  if not selector.ready():
+    return
   for bounds in selector.outline():
     for y in int(bounds.y) ..< int(bounds.y + bounds.height):
       for x in int(bounds.x) ..< int(bounds.x + bounds.width):
@@ -299,6 +339,8 @@ proc paint*(selector: ScreenshotSelector, frame: var ShmFrame) =
       frame.pixels[start + column] = selector.panel.pixels[row * width + column]
 
 proc draw*(selector: var ScreenshotSelector, renderer: Renderer): bool =
+  if not selector.ready():
+    return false
   if selector.outlineTexture == nil:
     selector.outlineTexture =
       renderer.uploadFrame(ShmFrame(width: 1, height: 1, pixels: @[Outline]))

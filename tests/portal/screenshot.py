@@ -257,6 +257,76 @@ def test_selector(args, bus, socket, host_log, runtime, processes):
   print("Verified region and window pixels, choice, consent, cancellation, and input isolation")
 
 
+def create_failing_panel(root):
+  helper = root / "failing-panel"
+  helper.write_text(f"""#!{sys.executable}
+import os
+from pathlib import Path
+import signal
+import time
+
+root = Path(__file__).parent
+mode = (root / "panel-mode").read_text()
+(root / "panel-pid").write_text(str(os.getpid()))
+if mode == "crash":
+    os.kill(os.getpid(), signal.SIGKILL)
+time.sleep(60)
+""")
+  helper.chmod(0o700)
+  return helper
+
+
+def test_panel_failures(bus, socket, host_log, runtime):
+  root = runtime.parent
+  child = root / "panel-pid"
+  command = Path(f"{socket}.input")
+
+  def send(action):
+    pending = command.with_suffix(".next")
+    pending.write_text(action)
+    pending.replace(command)
+    wait_for(lambda: not command.exists(), f"the compositor's {action} input")
+
+  def exited(pid):
+    try:
+      os.kill(pid, 0)
+    except ProcessLookupError:
+      return True
+    return False
+
+  for mode in ("crash", "timeout"):
+    (root / "panel-mode").write_text(mode)
+
+    def try_to_accept():
+      wait_for(lambda: child.exists() and child.stat().st_size != 0, "renderer startup")
+      send("enter")
+
+    assert screenshot(bus, mode, interactive=True, target=1, select=try_to_accept) == (1, {})
+    wait_for(lambda: exited(int(child.read_text())), f"reaping the {mode} renderer")
+    child.unlink()
+    assert "PROMPT " not in host_log.read_text()
+    assert not list(runtime.glob("lame-screenshots-*/*.png"))
+
+  response, results = screenshot(bus, "after_panel_failure")
+  assert response == 0 and "uri" in results, (response, results)
+  file = unquote(urlsplit(results["uri"]).path)
+  png = GdkPixbuf.Pixbuf.new_from_file(file)
+  assert (png.get_width(), png.get_height()) == (420, 280)
+
+  (root / "panel-mode").write_text("lock")
+
+  def lock():
+    wait_for(lambda: child.exists() and child.stat().st_size != 0, "renderer startup")
+    send("lock")
+    wait_for(lambda: exited(int(child.read_text())), "reaping the renderer on lock")
+
+  assert screenshot(bus, "lock_pending_panel", interactive=True, target=1, select=lock) == (1, {})
+  assert screenshot(bus, "locked_screen") == (2, {})
+  assert "PROMPT " not in host_log.read_text()
+  assert len(list(runtime.glob("lame-screenshots-*/*.png"))) == 1
+  print("Verified renderer crash, timeout, and lock fail closed while the host responds to input")
+
+
 def run(args):
   runtime = Path(os.environ["XDG_RUNTIME_DIR"])
   root = runtime.parent
@@ -302,10 +372,16 @@ def run(args):
       host_command += ["--screenshot-portal-native", "--lock-on-start",
                        "--session-locker", sys.executable, "--locker-arg", locker,
                        "--locker-arg", root]
+    if args.panel_helper:
+      host_command += ["--screenshot-panel-helper", args.panel_helper]
   else:
     host_command = [args.host, socket, args.grim or "--native"]
-    if args.interactive_window:
+    if args.interactive_window or args.panel_helper_failures:
       host_command.append("--interactive")
+      if args.panel_helper_failures:
+        host_command.append(create_failing_panel(root))
+      elif args.panel_helper:
+        host_command.append(args.panel_helper)
     host_env = None
   host_log = root / "host.log"
   with ExitStack() as processes:
@@ -344,6 +420,11 @@ def run(args):
     denied = screenshot(bus, "denied")
     assert denied == (2, {}), denied
     set_permission("yes")
+    if args.panel_helper_failures:
+      test_panel_failures(bus, socket, host_log, runtime)
+      processes.close()
+      assert not list(runtime.glob("lame-screenshots-*"))
+      return
     if args.interactive_window:
       test_selector(args, bus, socket, host_log, runtime, processes)
       processes.close()
@@ -470,9 +551,15 @@ def main():
                       help="test the explicit helper mode instead of native capture")
   parser.add_argument("--frontend", required=True, type=lambda s: str(Path(s).resolve()))
   parser.add_argument("--store", required=True, type=lambda s: str(Path(s).resolve()))
+  parser.add_argument("--panel-helper", type=lambda s: str(Path(s).resolve()),
+                      help="override the sibling lame-screenshot-panel executable")
   parser.add_argument("--interactive-window", type=lambda s: str(Path(s).resolve()),
                       help="exercise selection with this deterministic test app and --host")
+  parser.add_argument("--panel-helper-failures", action="store_true",
+                      help="exercise renderer failure with the virtual presenter")
   args = parser.parse_args()
+  if args.panel_helper_failures and (not args.host or args.interactive_window or args.panel_helper):
+    parser.error("--panel-helper-failures requires --host and uses its own renderer fixture")
   if args.interactive_window and not args.host:
     parser.error("--interactive-window requires --host")
   state = os.environ.get("LAME_SCREENSHOT_TEST_STATE")

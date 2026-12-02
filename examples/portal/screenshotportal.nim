@@ -12,14 +12,15 @@ import ../waylandhelper
 import ./screenshotselector
 include ../../src/lame/private/errorpragmas
 
-export screenshotselector except begin, dismiss, valid, refresh, capture, writePng
+export screenshotselector except
+  begin, dismiss, valid, refresh, capture, writePng, siblingPanelHelper
 
 type
   NativeBus {.importc: "LameScreenshotBus", header: "screenshotbus.h", nodecl.} = object
 
   ScreenshotPortal* = object
     bus: nil ptr NativeBus
-    grim, displayPath, image: string
+    grim, displayPath, image, panelHelper: string
     deadline: MonoTime
     child: WaylandHelper
     output: ScreenshotOutput
@@ -56,9 +57,13 @@ proc finish(
 proc freeImage(path: cstring) {.importc: "g_free", header: "<glib.h>".}
 proc unlink(path: cstring): cint {.importc, header: "<unistd.h>".}
 
-proc open(portal: var ScreenshotPortal, interactive: bool) {.lameRaises.} =
+proc open(
+    portal: var ScreenshotPortal, interactive: bool, panelHelper: string
+) {.lameRaises.} =
   if portal.bus != nil:
     failWire("the screenshot portal is already running")
+  if panelHelper.len != 0 and (not panelHelper.isAbsolute() or '\0' in panelHelper):
+    failWire("specify an absolute screenshot panel helper path")
   var address = getEnv("DBUS_SESSION_BUS_ADDRESS")
   var runtime = getEnv("XDG_RUNTIME_DIR")
   let targets =
@@ -70,19 +75,29 @@ proc open(portal: var ScreenshotPortal, interactive: bool) {.lameRaises.} =
   if portal.bus == nil:
     failWire("could not start the screenshot portal")
   portal.interactive = interactive
+  portal.panelHelper =
+    if interactive and panelHelper.len == 0:
+      siblingPanelHelper()
+    else:
+      panelHelper
 
-proc start*(portal: var ScreenshotPortal, interactive = false) {.lameRaises.} =
+proc start*(
+    portal: var ScreenshotPortal, interactive = false, panelHelper = ""
+) {.lameRaises.} =
   ## Opt in on the session bus. The host supplies completed screen captures to step.
-  portal.open(interactive)
+  portal.open(interactive, panelHelper)
   portal.grim = ""
 
 proc start*(
-    portal: var ScreenshotPortal, grim, displayPath: string, interactive = false
+    portal: var ScreenshotPortal,
+    grim, displayPath: string,
+    interactive = false,
+    panelHelper = "",
 ) {.lameRaises.} =
   ## Opt in on the session bus with a trusted helper for noninteractive capture.
   if not grim.isAbsolute() or not fileExists(grim) or '\0' in grim:
     failWire("specify an absolute grim executable path for the screenshot portal")
-  portal.open(interactive)
+  portal.open(interactive, panelHelper)
   portal.grim = grim
   portal.displayPath = displayPath
 
@@ -200,7 +215,7 @@ proc step*(
     portal.complete(bus, 2)
   elif interactive != 0 or target == AreaTarget or target == WindowTarget:
     if portal.interactive and
-        portal.selector.begin(display, uint32(target), appId(bus).fromCString):
+        portal.selector.begin(display, uint32(target), appId(bus), portal.panelHelper):
       portal.deadline = getMonoTime() + initDuration(minutes = 2)
     else:
       portal.complete(bus, 2)

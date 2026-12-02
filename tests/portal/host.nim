@@ -78,6 +78,8 @@ proc command(
     display.click(selector, 350, 240)
   of "escape":
     display.send(selector, InputEvent(kind: keyboardKey, code: 1, state: 1))
+  of "enter":
+    display.send(selector, InputEvent(kind: keyboardKey, code: 28, state: 1))
   of "window":
     display.click(selector, 10, 10)
   of "region":
@@ -104,10 +106,15 @@ proc command(
     failWire("could not remove the fixture command")
 
 proc run() {.lameRaises.} =
-  let interactive = paramCount() == 3 and paramStr(3) == "--interactive"
-  if paramCount() != 2 and not interactive:
-    quit "Usage: screenshot-host absolute-socket-path --native|absolute-grim-path [--interactive]",
+  let interactive = paramCount() >= 3 and paramStr(3) == "--interactive"
+  if paramCount() != 2 and (paramCount() > 4 or not interactive):
+    quit "Usage: screenshot-host absolute-socket-path --native|absolute-grim-path [--interactive [absolute-panel-helper]]",
       1
+  let panelHelper =
+    if paramCount() == 4:
+      paramStr(4)
+    else:
+      ""
   let path = paramStr(1)
   let holdCapture = path & ".hold"
   let holdPrompt = path & ".prompt"
@@ -135,9 +142,11 @@ proc run() {.lameRaises.} =
   discard signal(SIGTERM, stop)
   var portal = ScreenshotPortal()
   if paramStr(2) == "--native":
-    portal.start(interactive = interactive)
+    portal.start(interactive = interactive, panelHelper = panelHelper)
   else:
-    portal.start(paramStr(2), path, interactive = interactive)
+    portal.start(
+      paramStr(2), path, interactive = interactive, panelHelper = panelHelper
+    )
   defer:
     portal.close()
   var frame = ShmFrame(width: 8, height: 4, pixels: newSeq[uint32](32))
@@ -157,7 +166,7 @@ proc run() {.lameRaises.} =
         echo "DISMISSED"
         stdout.flushFile()
       active = portal.selector.active()
-      if portal.selector.active() and shown != portal.selector.prompt:
+      if portal.selector.ready() and shown != portal.selector.prompt:
         if fileExists(holdPrompt):
           if waiting != portal.selector.prompt:
             waiting = portal.selector.prompt
