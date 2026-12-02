@@ -3,6 +3,7 @@
 #include "renderer.h"
 #endif
 
+#include <assert.h>
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -26,8 +27,22 @@ struct scanout {
 #endif
 };
 
-struct lame_output {
+struct output_flip {
+  struct lame_output_card *card;
+  struct lame_output *output;
+  struct output_flip *next;
+};
+
+struct lame_output_card {
   int fd;
+  struct lame_output *outputs;
+  struct output_flip *retired_flips;
+};
+
+struct lame_output {
+  struct lame_output_card *card;
+  struct lame_output *next;
+  struct output_flip *flip;
   char name[32];
   uint32_t connector, crtc;
   drmModeModeInfo mode;
@@ -45,15 +60,76 @@ struct lame_output {
   bool modeset, powered, pending, presented;
 };
 
-static void destroy_buffer(int fd, struct scanout *buffer) {
+static int64_t clock_ns(clockid_t clock);
+static int dispatch_events(struct lame_output_card *card, int timeout_ms);
+
+struct lame_output_card *lame_output_card_create(int fd) {
+  struct lame_output_card *card = calloc(1, sizeof(*card));
+  if (card)
+    card->fd = fd;
+  return card;
+}
+
+void lame_output_card_destroy(struct lame_output_card *card) {
+  if (!card)
+    return;
+  assert(!card->outputs);
+  while (card->retired_flips) {
+    struct output_flip *flip = card->retired_flips;
+    card->retired_flips = flip->next;
+    free(flip);
+  }
+  free(card);
+}
+
+static bool connector_claimed(const struct lame_output *output, uint32_t connector) {
+  for (const struct lame_output *other = output->card->outputs; other; other = other->next) {
+    if (other == output)
+      continue;
+    if (other->connector == connector)
+      return true;
+    // Keep an existing clone group on one CRTC until its owner releases it.
+    for (int i = 0; i < other->saved_count; i++)
+      if (other->saved_connectors[i] == connector)
+        return true;
+  }
+  return false;
+}
+
+static bool crtc_claimed(const struct lame_output *output, uint32_t crtc) {
+  for (const struct lame_output *other = output->card->outputs; other; other = other->next)
+    if (other != output && other->crtc == crtc)
+      return true;
+  return false;
+}
+
+static void preserve_scanout(int fd, uint32_t fb) {
+#ifdef DRM_IOCTL_MODE_CLOSEFB
+  struct drm_mode_closefb request = {.fb_id = fb};
+  if (drmIoctl(fd, DRM_IOCTL_MODE_CLOSEFB, &request) == 0) {
+    fprintf(stderr, "KMS retained scanout framebuffer %u for handover\n", fb);
+    return;
+  }
+  fprintf(stderr, "KMS could not retain scanout framebuffer %u: %s\n", fb, strerror(errno));
+#else
+  (void)fd;
+  fprintf(stderr, "KMS CLOSEFB unavailable for scanout framebuffer %u\n", fb);
+#endif
+}
+
+static void destroy_buffer(int fd, struct scanout *buffer, bool preserve) {
 #ifdef LAME_GPU
   if (buffer->gpu) {
-    lame_gpu_target_destroy(buffer->gpu, 0);
+    lame_gpu_target_destroy(buffer->gpu, preserve);
     return;
   }
 #endif
-  if (buffer->fb)
-    drmModeRmFB(fd, buffer->fb);
+  if (buffer->fb) {
+    if (preserve)
+      preserve_scanout(fd, buffer->fb);
+    else
+      drmModeRmFB(fd, buffer->fb);
+  }
   if (buffer->map)
     munmap(buffer->map, buffer->size);
   if (buffer->handle) {
@@ -64,7 +140,7 @@ static void destroy_buffer(int fd, struct scanout *buffer) {
 
 static int create_buffer(const struct lame_output *output, const drmModeModeInfo *mode,
                          struct scanout *buffer) {
-  int fd = output->fd;
+  int fd = output->card->fd;
 #ifdef LAME_GPU
   if (output->renderer) {
     buffer->gpu = lame_gpu_target_create(output->renderer, fd, mode->hdisplay, mode->vdisplay);
@@ -122,10 +198,11 @@ static uint32_t connected_crtc(int fd, const drmModeConnector *connector) {
   return crtc;
 }
 
-static uint32_t choose_crtc(int fd, const drmModeRes *resources,
+static uint32_t choose_crtc(const struct lame_output *output, const drmModeRes *resources,
                             const drmModeConnector *connector) {
+  int fd = output->card->fd;
   uint32_t current = connected_crtc(fd, connector);
-  if (current)
+  if (current && !crtc_claimed(output, current))
     return current;
   for (int i = 0; i < connector->count_encoders; i++) {
     drmModeEncoder *encoder = drmModeGetEncoder(fd, connector->encoders[i]);
@@ -134,7 +211,7 @@ static uint32_t choose_crtc(int fd, const drmModeRes *resources,
     uint32_t possible = encoder->possible_crtcs;
     drmModeFreeEncoder(encoder);
     for (int j = 0; j < resources->count_crtcs && j < 32; j++) {
-      if (!(possible & (1u << j)))
+      if (!(possible & (1u << j)) || crtc_claimed(output, resources->crtcs[j]))
         continue;
       drmModeCrtc *crtc = drmModeGetCrtc(fd, resources->crtcs[j]);
       if (!crtc)
@@ -152,7 +229,9 @@ static drmModeConnector *choose_output(struct lame_output *output, const drmMode
                                        const char *requested, bool probe) {
   for (int i = 0; i < resources->count_connectors; i++) {
     uint32_t id = resources->connectors[i];
-    drmModeConnector *connector = drmModeGetConnectorCurrent(output->fd, id);
+    if (connector_claimed(output, id))
+      continue;
+    drmModeConnector *connector = drmModeGetConnectorCurrent(output->card->fd, id);
     if (!connector)
       continue;
     const char *type = drmModeGetConnectorTypeName(connector->connector_type);
@@ -161,12 +240,12 @@ static drmModeConnector *choose_output(struct lame_output *output, const drmMode
     bool matches = !requested[0] || !strcmp(requested, name);
     if (matches && probe && requested[0] && connector->connection != DRM_MODE_CONNECTED) {
       drmModeFreeConnector(connector);
-      connector = drmModeGetConnector(output->fd, id);
+      connector = drmModeGetConnector(output->card->fd, id);
       if (!connector)
         continue;
     }
     if (matches && connector->connection == DRM_MODE_CONNECTED) {
-      uint32_t crtc = choose_crtc(output->fd, resources, connector);
+      uint32_t crtc = choose_crtc(output, resources, connector);
       if (crtc) {
         output->crtc = crtc;
         output->connector = connector->connector_id;
@@ -183,17 +262,17 @@ static drmModeConnector *choose_output(struct lame_output *output, const drmMode
 }
 
 static int save_crtc(struct lame_output *output, const drmModeRes *resources) {
-  output->saved_crtc = drmModeGetCrtc(output->fd, output->crtc);
+  output->saved_crtc = drmModeGetCrtc(output->card->fd, output->crtc);
   if (!output->saved_crtc)
     return -1;
   output->saved_connectors = calloc((size_t)resources->count_connectors, sizeof(uint32_t));
   if (!output->saved_connectors)
     return -1;
   for (int i = 0; i < resources->count_connectors; i++) {
-    drmModeConnector *connector = drmModeGetConnectorCurrent(output->fd, resources->connectors[i]);
+    drmModeConnector *connector = drmModeGetConnectorCurrent(output->card->fd, resources->connectors[i]);
     if (!connector)
       continue;
-    if (connected_crtc(output->fd, connector) == output->crtc)
+    if (connected_crtc(output->card->fd, connector) == output->crtc)
       output->saved_connectors[output->saved_count++] = connector->connector_id;
     drmModeFreeConnector(connector);
   }
@@ -268,9 +347,28 @@ static bool same_mode(const drmModeModeInfo *a, const drmModeModeInfo *b) {
 }
 
 static int set_crtc(struct lame_output *output, uint32_t fb, drmModeModeInfo *mode) {
-  uint32_t *connectors = output->saved_count ? output->saved_connectors : &output->connector;
-  int count = output->saved_count ? output->saved_count : 1;
-  return drmModeSetCrtc(output->fd, output->crtc, fb, 0, 0, connectors, count, mode);
+  int fd = output->card->fd;
+  if (output->saved_count <= 1)
+    return drmModeSetCrtc(fd, output->crtc, fb, 0, 0, &output->connector, 1, mode);
+
+  uint32_t *connectors = calloc((size_t)output->saved_count + 1, sizeof(*connectors));
+  if (!connectors)
+    return -1;
+  bool selected = false;
+  int count = 0;
+  for (int i = 0; i < output->saved_count; i++) {
+    uint32_t connector = output->saved_connectors[i];
+    if (connector == output->connector || !connector_claimed(output, connector))
+      connectors[count++] = connector;
+    selected |= connector == output->connector;
+  }
+  if (!selected)
+    connectors[count++] = output->connector;
+  int result = drmModeSetCrtc(fd, output->crtc, fb, 0, 0, connectors, count, mode);
+  int error = errno;
+  free(connectors);
+  errno = error;
+  return result;
 }
 
 static int install_mode(struct lame_output *output, drmModeModeInfo *mode, bool power) {
@@ -288,7 +386,7 @@ static int install_mode(struct lame_output *output, drmModeModeInfo *mode, bool 
   if (power && set_crtc(output, candidate[0].fb, mode) < 0)
     goto failed;
   for (unsigned i = 0; i < 2; i++) {
-    destroy_buffer(output->fd, &output->buffers[i]);
+    destroy_buffer(output->card->fd, &output->buffers[i], false);
     output->buffers[i] = candidate[i];
   }
   output->front = 0;
@@ -302,7 +400,7 @@ failed:
   {
     int error = errno;
     for (unsigned i = 0; i < 2; i++)
-      destroy_buffer(output->fd, &candidate[i]);
+      destroy_buffer(output->card->fd, &candidate[i], false);
     errno = error;
     return -1;
   }
@@ -319,9 +417,10 @@ static int choose_reconnect_mode(const drmModeConnector *connector,
   return choose_mode(connector, "", mode);
 }
 
-static struct lame_output *open_output(int fd, const char *connector_name, const char *mode_name,
-                                       const struct lame_output *previous, bool power, bool probe,
-                                       struct lame_renderer *renderer) {
+static struct lame_output *open_output(struct lame_output_card *card, const char *connector_name,
+                                       const char *mode_name, const struct lame_output *previous,
+                                       bool power, bool probe, struct lame_renderer *renderer) {
+  int fd = card->fd;
   if (!renderer) {
     uint64_t dumb = 0;
     if (drmGetCap(fd, DRM_CAP_DUMB_BUFFER, &dumb) < 0)
@@ -334,8 +433,12 @@ static struct lame_output *open_output(int fd, const char *connector_name, const
   struct lame_output *output = calloc(1, sizeof(*output));
   if (!output)
     return NULL;
-  output->fd = fd;
+  output->card = card;
   output->renderer = renderer;
+  output->flip = calloc(1, sizeof(*output->flip));
+  if (!output->flip)
+    goto failed;
+  *output->flip = (struct output_flip){.card = card, .output = output};
   uint64_t monotonic = 0;
   output->timestamp_clock = -1;
   if (drmGetCap(fd, DRM_CAP_TIMESTAMP_MONOTONIC, &monotonic) == 0 && monotonic <= 1)
@@ -369,6 +472,8 @@ static struct lame_output *open_output(int fd, const char *connector_name, const
   if (install_mode(output, &mode, power) < 0)
     goto failed;
 
+  output->next = card->outputs;
+  card->outputs = output;
   fprintf(stderr, "KMS output %s connector=%u crtc=%u mode=%ux%u@%u source=%s saved_fb=%u\n",
           output->name, output->connector, output->crtc, mode.hdisplay, mode.vdisplay,
           mode_refresh(&mode),
@@ -380,61 +485,98 @@ static struct lame_output *open_output(int fd, const char *connector_name, const
 failed:
   {
     int error = errno;
+    output->card = NULL;
     lame_output_destroy(output);
     errno = error;
     return NULL;
   }
 }
 
-struct lame_output *lame_output_open(int fd, const char *connector, const char *mode,
-                                    const struct lame_output *previous, bool power, bool probe) {
-  return open_output(fd, connector, mode, previous, power, probe, NULL);
+struct lame_output *lame_output_open(struct lame_output_card *card, const char *connector,
+                                    const char *mode, const struct lame_output *previous,
+                                    bool power, bool probe) {
+  return open_output(card, connector, mode, previous, power, probe, NULL);
 }
 
 #ifdef LAME_GPU
-struct lame_output *lame_output_open_gpu(int fd, const char *connector, const char *mode,
-                                        const struct lame_output *previous, bool power, bool probe,
-                                        struct lame_renderer *renderer) {
-  return open_output(fd, connector, mode, previous, power, probe, renderer);
+struct lame_output *lame_output_open_gpu(struct lame_output_card *card, const char *connector,
+                                        const char *mode, const struct lame_output *previous,
+                                        bool power, bool probe, struct lame_renderer *renderer) {
+  return open_output(card, connector, mode, previous, power, probe, renderer);
 }
 #endif
 
-static void preserve_scanout(const struct lame_output *output, unsigned index) {
-  const struct scanout *buffer = &output->buffers[index];
-#ifdef DRM_IOCTL_MODE_CLOSEFB
-  struct drm_mode_closefb request = {.fb_id = buffer->fb};
-  if (drmIoctl(output->fd, DRM_IOCTL_MODE_CLOSEFB, &request) == 0) {
-    fprintf(stderr, "KMS retained scanout framebuffer %u for handover\n", buffer->fb);
-    return;
+static int restore_crtc(struct lame_output *output) {
+  int fd = output->card->fd;
+  drmModeCrtc *saved = output->saved_crtc;
+  if (!saved->mode_valid)
+    return drmModeSetCrtc(fd, output->crtc, 0, 0, 0, NULL, 0, NULL);
+  if (!saved->buffer_id || !output->saved_count) {
+    errno = ENOENT;
+    return -1;
   }
-  fprintf(stderr, "KMS could not retain scanout framebuffer %u: %s\n",
-          buffer->fb, strerror(errno));
-#else
-  fprintf(stderr, "KMS CLOSEFB unavailable for scanout framebuffer %u\n", buffer->fb);
-#endif
+
+  uint32_t *connectors = calloc((size_t)output->saved_count, sizeof(*connectors));
+  if (!connectors)
+    return -1;
+  int count = 0;
+  for (int i = 0; i < output->saved_count; i++) {
+    uint32_t connector = output->saved_connectors[i];
+    if (!connector_claimed(output, connector))
+      connectors[count++] = connector;
+  }
+  int result = count ? drmModeSetCrtc(fd, output->crtc, saved->buffer_id, saved->x, saved->y,
+                                     connectors, count, &saved->mode) :
+                       drmModeSetCrtc(fd, output->crtc, 0, 0, 0, NULL, 0, NULL);
+  int error = errno;
+  free(connectors);
+  errno = error;
+  return result;
+}
+
+static void detach_output(struct lame_output *output) {
+  struct lame_output_card *card = output->card;
+  struct lame_output **link = &card->outputs;
+  while (*link != output)
+    link = &(*link)->next;
+  *link = output->next;
+  output->next = NULL;
+  output->card = NULL;
+  if (output->pending) {
+    // The fd can still deliver this event after the output is destroyed.
+    output->flip->output = NULL;
+    output->flip->next = card->retired_flips;
+    card->retired_flips = output->flip;
+    output->flip = NULL;
+  }
+}
+
+static void drain_output_flip(struct lame_output *output) {
+  const int64_t ns_per_ms = 1000000;
+  const int64_t timeout_ns = 100 * ns_per_ms;
+  int64_t start = clock_ns(CLOCK_MONOTONIC);
+  int64_t remaining = timeout_ns;
+  while (output->pending && start >= 0 && remaining > 0) {
+    int timeout_ms = (int)((remaining + ns_per_ms - 1) / ns_per_ms);
+    if (dispatch_events(output->card, timeout_ms) < 0)
+      break;
+    int64_t now = clock_ns(CLOCK_MONOTONIC);
+    if (now < start)
+      break;
+    remaining = timeout_ns - (now - start);
+  }
 }
 
 int lame_output_release(struct lame_output *output, bool restore, bool drain_flip) {
-  if (!output || output->fd < 0)
+  if (!output || !output->card)
     return 0;
   int error = 0;
   if (restore && output->modeset) {
-    if (output->pending && drain_flip) {
-      struct pollfd fd = {.fd = output->fd, .events = POLLIN};
-      if (poll(&fd, 1, 100) > 0 && (fd.revents & POLLIN))
-        lame_output_dispatch(output);
-    }
+    if (drain_flip)
+      drain_output_flip(output);
     drmModeCrtc *saved = output->saved_crtc;
-    if (saved->mode_valid) {
-      if (!saved->buffer_id || !output->saved_count) {
-        error = ENOENT;
-      } else if (drmModeSetCrtc(output->fd, output->crtc, saved->buffer_id, saved->x, saved->y,
-                                output->saved_connectors, output->saved_count, &saved->mode) < 0) {
-        error = errno;
-      }
-    } else if (drmModeSetCrtc(output->fd, output->crtc, 0, 0, 0, NULL, 0, NULL) < 0) {
+    if (restore_crtc(output) < 0)
       error = errno;
-    }
     if (error) {
       fprintf(stderr, "KMS restore failed for %s crtc=%u saved_fb=%u: %s\n",
               output->name, output->crtc, saved->buffer_id, strerror(error));
@@ -447,23 +589,11 @@ int lame_output_release(struct lame_output *output, bool restore, bool drain_fli
   }
   for (unsigned i = 0; i < 2; i++) {
     struct scanout *buffer = &output->buffers[i];
-    if (error && output->powered && (i == output->front || output->pending)) {
-#ifdef LAME_GPU
-      if (buffer->gpu) {
-        lame_gpu_target_destroy(buffer->gpu, 1);
-      } else
-#endif
-      {
-        preserve_scanout(output, i);
-        if (buffer->map)
-          munmap(buffer->map, buffer->size);
-      }
-    } else {
-      destroy_buffer(output->fd, buffer);
-    }
+    bool preserve = error && output->powered && (i == output->front || output->pending);
+    destroy_buffer(output->card->fd, buffer, preserve);
     *buffer = (struct scanout){0};
   }
-  output->fd = -1;
+  detach_output(output);
   output->powered = output->pending = output->presented = false;
   if (error)
     errno = error;
@@ -473,9 +603,11 @@ int lame_output_release(struct lame_output *output, bool restore, bool drain_fli
 void lame_output_destroy(struct lame_output *output) {
   if (!output)
     return;
+  assert(!output->card);
   if (output->saved_crtc)
     drmModeFreeCrtc(output->saved_crtc);
   free(output->saved_connectors);
+  free(output->flip);
   free(output);
 }
 
@@ -490,6 +622,7 @@ void lame_output_inherit_restore(struct lame_output *output, struct lame_output 
   output->modeset |= previous->modeset;
   previous->saved_crtc = NULL;
   previous->saved_connectors = NULL;
+  previous->saved_count = 0;
 }
 
 const char *lame_output_name(const struct lame_output *output) {
@@ -508,8 +641,8 @@ void lame_output_mode(const struct lame_output *output, uint32_t *width, uint32_
 }
 
 int lame_output_connected(const struct lame_output *output, bool probe) {
-  drmModeConnector *connector = probe ? drmModeGetConnector(output->fd, output->connector) :
-    drmModeGetConnectorCurrent(output->fd, output->connector);
+  drmModeConnector *connector = probe ? drmModeGetConnector(output->card->fd, output->connector) :
+    drmModeGetConnectorCurrent(output->card->fd, output->connector);
   if (!connector)
     return -1;
   int connected = connector->connection == DRM_MODE_CONNECTED;
@@ -535,7 +668,7 @@ int lame_output_set_power(struct lame_output *output, bool power) {
   if (power) {
     if (set_crtc(output, output->buffers[output->front].fb, &output->mode) < 0)
       return -1;
-  } else if (drmModeSetCrtc(output->fd, output->crtc, 0, 0, 0, NULL, 0, NULL) < 0) {
+  } else if (drmModeSetCrtc(output->card->fd, output->crtc, 0, 0, 0, NULL, 0, NULL) < 0) {
     return -1;
   }
   output->powered = power;
@@ -545,7 +678,11 @@ int lame_output_set_power(struct lame_output *output, bool power) {
 }
 
 int lame_output_resume(struct lame_output *output) {
-  drmModeConnector *connector = drmModeGetConnectorCurrent(output->fd, output->connector);
+  if (output->pending) {
+    errno = EBUSY;
+    return -1;
+  }
+  drmModeConnector *connector = drmModeGetConnectorCurrent(output->card->fd, output->connector);
   if (!connector)
     return -1;
   drmModeModeInfo mode;
@@ -574,7 +711,7 @@ int lame_output_change_mode(struct lame_output *output, const char *request) {
     errno = EBUSY;
     return -1;
   }
-  drmModeConnector *connector = drmModeGetConnectorCurrent(output->fd, output->connector);
+  drmModeConnector *connector = drmModeGetConnectorCurrent(output->card->fd, output->connector);
   if (!connector)
     return -1;
   drmModeModeInfo mode;
@@ -665,7 +802,16 @@ static bool sample_flip(struct lame_output *output, unsigned sec, unsigned usec)
 
 static void page_flip(int fd, unsigned frame, unsigned sec, unsigned usec, void *data) {
   (void)fd;
-  struct lame_output *output = data;
+  struct output_flip *flip = data;
+  struct lame_output *output = flip->output;
+  if (!output) {
+    struct output_flip **link = &flip->card->retired_flips;
+    while (*link != flip)
+      link = &(*link)->next;
+    *link = flip->next;
+    free(flip);
+    return;
+  }
   output->front ^= 1;
   output->pending = false;
   output->presented = true;
@@ -692,9 +838,9 @@ bool lame_output_take_presentation(struct lame_output *output, struct lame_prese
   return true;
 }
 
-int lame_output_dispatch(struct lame_output *output) {
-  struct pollfd fd = {.fd = output->fd, .events = POLLIN};
-  int ready = poll(&fd, 1, 0);
+static int dispatch_events(struct lame_output_card *card, int timeout_ms) {
+  struct pollfd fd = {.fd = card->fd, .events = POLLIN};
+  int ready = poll(&fd, 1, timeout_ms);
   if (ready < 0)
     return errno == EINTR ? 0 : -1;
   if (fd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
@@ -703,10 +849,18 @@ int lame_output_dispatch(struct lame_output *output) {
   }
   if (fd.revents & POLLIN) {
     drmEventContext events = {.version = 2, .page_flip_handler = page_flip};
-    if (drmHandleEvent(output->fd, &events) < 0)
+    if (drmHandleEvent(card->fd, &events) < 0)
       return errno == EINTR ? 0 : -1;
   }
-  int presented = output->presented;
+  return 0;
+}
+
+int lame_output_card_dispatch(struct lame_output_card *card) {
+  return dispatch_events(card, 0);
+}
+
+bool lame_output_take_flip(struct lame_output *output) {
+  bool presented = output->presented;
   output->presented = false;
   return presented;
 }
@@ -764,7 +918,7 @@ static void paint_cursor_overlay(const struct lame_output *output, struct scanou
 static int flip(struct lame_output *output, const struct scanout *buffer) {
   output->submitted_ns =
     read_presentation_clock(output->timestamp_clock, &output->submitted_offset);
-  if (drmModePageFlip(output->fd, output->crtc, buffer->fb, DRM_MODE_PAGE_FLIP_EVENT, output) < 0)
+  if (drmModePageFlip(output->card->fd, output->crtc, buffer->fb, DRM_MODE_PAGE_FLIP_EVENT, output->flip) < 0)
     return -1;
   output->pending = true;
   return 0;

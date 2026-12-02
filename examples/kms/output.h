@@ -7,17 +7,26 @@
 #include "cursor.h"
 
 struct lame_output;
+struct lame_output_card;
 struct lame_renderer;
 
-struct lame_output *lame_output_open(int fd, const char *connector, const char *mode,
-                                    const struct lame_output *previous, bool power, bool probe);
+/* The card borrows the seat's DRM fd. Release its outputs and close the fd before destruction. */
+struct lame_output_card *lame_output_card_create(int fd);
+void lame_output_card_destroy(struct lame_output_card *card);
+/* Dispatch once per card, then collect each output's flip and presentation. */
+int lame_output_card_dispatch(struct lame_output_card *card);
+
+struct lame_output *lame_output_open(struct lame_output_card *card, const char *connector,
+                                    const char *mode, const struct lame_output *previous,
+                                    bool power, bool probe);
 #ifdef LAME_GPU
-struct lame_output *lame_output_open_gpu(int fd, const char *connector, const char *mode,
-                                        const struct lame_output *previous, bool power, bool probe,
-                                        struct lame_renderer *renderer);
+struct lame_output *lame_output_open_gpu(struct lame_output_card *card, const char *connector,
+                                        const char *mode, const struct lame_output *previous,
+                                        bool power, bool probe, struct lame_renderer *renderer);
 int lame_output_begin_gpu(struct lame_output *output);
 int lame_output_present_gpu(struct lame_output *output, int cursor_x, int cursor_y);
 #endif
+/* Release before destruction. The detached output can still supply reconnect state. */
 int lame_output_release(struct lame_output *output, bool restore, bool drain_flip);
 void lame_output_destroy(struct lame_output *output);
 void lame_output_inherit_restore(struct lame_output *output, struct lame_output *previous);
@@ -31,7 +40,7 @@ bool lame_output_powered(const struct lame_output *output);
 int lame_output_set_power(struct lame_output *output, bool power);
 int lame_output_resume(struct lame_output *output);
 int lame_output_change_mode(struct lame_output *output, const char *mode);
-int lame_output_dispatch(struct lame_output *output);
+bool lame_output_take_flip(struct lame_output *output);
 int lame_output_presentation_clock(const struct lame_output *output);
 bool lame_output_take_presentation(struct lame_output *output, struct lame_presentation_sample *sample);
 int lame_output_can_present(const struct lame_output *output);
