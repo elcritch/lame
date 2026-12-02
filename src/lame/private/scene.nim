@@ -3,6 +3,8 @@
 when defined(nimony):
   {.feature: "lenientnils".}
   import std/[assertions, sequtils]
+else:
+  {.experimental: "views".}
 
 import ../shm
 import ../wire
@@ -841,6 +843,12 @@ proc installCursorTheme*(scene: Scene, theme: sink CursorTheme) =
   scene.cursorShapeVersion = if scene.cursorTheme[0].layer == nil: 0'u32 else: 2'u32
   scene.setCursorShape(1)
 
+proc detachRenderer*(scene: Scene) =
+  # Any client-owned textures and pending copies must be released first.
+  if scene.renderer.enabled:
+    scene.installCursorTheme(default(CursorTheme))
+  scene.renderer = Renderer()
+
 proc enableCursorForwarding*(scene: Scene, shapeVersion: uint32) =
   scene.cursorManaged = true
   scene.cursorShapeVersion = shapeVersion
@@ -1040,6 +1048,10 @@ proc draw(
   if left >= right or top >= bottom:
     return
 
+  let pixels = frame.packedPixels()
+  if pixels.len == 0:
+    return
+
   # Apply the client's transform to look up the buffer pixel for each screen
   # position. Keeping the original snapshot also allows transform-only commits.
   let stride = frame.width
@@ -1106,7 +1118,7 @@ proc draw(
             int(xSample div xDivisor)
         let inputIndex = inputRow + column * columnStep
         destination.pixels[outputIndex] = over(
-          applyOpacity(frame.pixels[inputIndex], layer.opacity),
+          applyOpacity(pixels[inputIndex], layer.opacity),
           destination.pixels[outputIndex],
         )
         inc outputIndex
@@ -1122,8 +1134,7 @@ proc draw(
     var inputIndex = start + startColumn + int(int64(y) - originY) * dy
     for x in int(left) ..< int(right):
       destination.pixels[outputIndex] = over(
-        applyOpacity(frame.pixels[inputIndex], layer.opacity),
-        destination.pixels[outputIndex],
+        applyOpacity(pixels[inputIndex], layer.opacity), destination.pixels[outputIndex]
       )
       inc outputIndex
       inputIndex += dx
@@ -1135,12 +1146,12 @@ proc drawLayer(
     bounds: Rect,
     geometry: OutputGeometry,
 ) {.lameRaises.} =
-  let frame =
-    if layer.image == nil:
-      layer.frame
-    else:
-      scene.renderer.readFrame(layer.image)
-  destination.draw(layer, frame, bounds, geometry.scale != OutputScaleUnit)
+  let scaled = geometry.scale != OutputScaleUnit
+  if layer.image == nil:
+    destination.draw(layer, layer.frame, bounds, scaled)
+  else:
+    let frame = scene.renderer.readFrame(layer.image)
+    destination.draw(layer, frame, bounds, scaled)
 
 func physicalBounds(output: DisplayOutput, layer: Layer, x, y: int64): Rect =
   output.geometry.physicalBounds(layer, x - output.x, y - output.y)

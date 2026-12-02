@@ -151,15 +151,13 @@ proc importImage(
     width, height: int32,
     fourcc: uint32,
     modifier: uint64,
-    planes: ptr DmaBufPlane,
-    count: cint,
+    planes: openArray[DmaBufPlane],
     flags: uint32,
 ): pointer =
-  let source = cast[ptr UncheckedArray[DmaBufPlane]](planes)
   var native = default(array[4, NativeDmaBufPlane])
-  for i in 0 ..< int(count):
+  for i in 0 ..< planes.len:
     native[i] = NativeDmaBufPlane(
-      fd: source[i].fd, offset: source[i].offset, stride: source[i].stride
+      fd: planes[i].fd, offset: planes[i].offset, stride: planes[i].stride
     )
   cast[pointer](importDmaBuf(
     cast[ptr NativeRenderer](context),
@@ -168,7 +166,7 @@ proc importImage(
     fourcc,
     modifier,
     addr native[0],
-    count,
+    cint(planes.len),
     flags,
   ))
 
@@ -196,7 +194,7 @@ proc destroyFence(context, fence: pointer) =
 
 proc dmaBufBackend(renderer: ptr NativeRenderer): DmaBufRenderer =
   result = DmaBufRenderer(
-    importImage: importImage,
+    importPlanes: importImage,
     snapshot: snapshotImage,
     snapshotFenced: snapshotFencedImage,
     fenceReady: fenceReady,

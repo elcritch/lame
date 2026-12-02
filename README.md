@@ -4,6 +4,12 @@ LAME is a Wayland compositor written in Nim with nested Wayland and standalone D
 
 Embedders can observe attachments through `newDisplayServer(socketPath, onCommit = ...)` and drive the display with `step(timeoutMs)`. Each callback receives the client ID, surface ID, attach offset, and a packed CPU frame, or `none` on detach. Set `enableInput = true` to expose a virtual `wl_seat` v5 and `wl_data_device_manager` v3 for clipboard and drag-and-drop support. [Implementation plan](PLAN.md)
 
+A host using `setRenderer` keeps its backend context alive until `display.close()`
+returns. Closing disconnects clients, retires outstanding DMA-BUF copy fences,
+and releases the display's surface and cursor textures. Replacing a renderer
+before accepting clients releases the cursor theme uploaded to the previous
+backend. Install the theme after setting the renderer.
+
 ## Host window management
 
 After a display step, a host can enumerate `display.managedWindows()` to get

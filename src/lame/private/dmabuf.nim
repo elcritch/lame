@@ -48,7 +48,7 @@ func planeCount*(renderer: DmaBufRenderer, fourcc: uint32, modifier: uint64): ci
   0
 
 func matchesPlanes*(params: DmaBufParams, count: cint): bool =
-  params.mask == ((1'u32 shl count) - 1)
+  count >= 1 and count <= params.planes.len and params.mask == ((1'u32 shl count) - 1)
 
 proc validBounds*(
     plane: DmaBufPlane, width, height: int32, modifier: uint64, base: bool

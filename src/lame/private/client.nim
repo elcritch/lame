@@ -2562,12 +2562,22 @@ proc clearOwnedResources(c: Client) =
       resource.desktop.layer = nil
     of surface:
       c.scene.remove(resource.layer)
+      # An attachment can retain an import after its wl_buffer ID was destroyed.
+      if resource.pendingBuffer != nil:
+        resource.pendingBuffer.dmaImage.close()
+      if resource.cachedState.buffer != nil:
+        resource.cachedState.buffer.dmaImage.close()
       if resource.identity != nil:
         resource.identity.alive = false
     of dataSource, primarySource, dataControlSource:
       resource.transferSource.transport = nil
+    of buffer:
+      resource.dmaImage.close()
     of dmaBufParams:
       c.clearDmaBufPlanes(resource.params)
+    of imageCopyCaptureFrame:
+      if resource.captureBuffer != nil:
+        resource.captureBuffer.dmaImage.close()
     of dataOffer:
       let offer = resource.dragOffer
       if offer != nil and offer.state == dragDropped:
@@ -2589,8 +2599,10 @@ proc clearOwnedSelections(c: Client) =
       c.seat.primarySelection = nil
 
 proc close*(c: Client) =
+  c.closing = true
   c.clearOwnedSelections()
   c.clearOwnedResources()
+  c.objects.clear()
   c.transport.close()
 
 func connected*(c: Client, id: uint64): bool =
@@ -4686,8 +4698,9 @@ proc createDmaBuf(
   var bound: Resource = nil
   if bufferId != 0:
     bound = c.register(bufferId, buffer)
-  let imported =
-    renderer.importDmaBuf(width, height, fourcc, modifier, params.planes, count, flags)
+  let imported = renderer.importDmaBuf(
+    width, height, fourcc, modifier, params.planes.toOpenArray(0, int(count) - 1), flags
+  )
   if imported == nil:
     c.dmaBufImportFailed(resource, bufferId)
     return

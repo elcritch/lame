@@ -2,6 +2,8 @@
 
 when defined(nimony):
   {.feature: "lenientnils".}
+else:
+  {.experimental: "views".}
 
 import std/strutils
 from lame/private/xdgshell import Rect
@@ -22,7 +24,7 @@ type
   PointerHandler* = proc(client: ptr VncClient, x, y: uint16, buttons: VncButtonMask) {.
     cdecl, raises: []
   .}
-  VncOutput* = object
+  VncOutput* = object ## Owns the native output. Transfer it with `move`.
     loop: ptr Aml
     server: ptr Nvnc
     display: ptr NvncDisplay
@@ -101,19 +103,35 @@ proc copyPixels(
 
 const xrgb8888 = 0x3432_5258'u32 # DRM fourcc XR24
 
-proc close*(output: var VncOutput) =
+proc `=destroy`(output: VncOutput) =
   if output.server != nil:
     deleteServer(output.server)
   if output.display != nil:
     unrefDisplay(output.display)
   if output.loop != nil:
-    setDefaultLoop(nil)
+    if defaultLoop() == output.loop:
+      setDefaultLoop(nil)
     discard unrefLoop(output.loop)
-  output = VncOutput()
+
+proc `=wasMoved`(output: var VncOutput) =
+  output.server = nil
+  output.display = nil
+  output.loop = nil
+  output.lastWidth = 0
+  output.lastHeight = 0
+
+proc `=copy`(dest: var VncOutput, source: VncOutput) {.error.}
+proc `=dup`(output: VncOutput): VncOutput {.error.}
+
+proc close*(output: var VncOutput) =
+  ## Disconnects clients before releasing the display and event loop. Keep
+  ## callback context alive until this returns and call outside AML dispatch.
+  let owned = move(output)
+  discard owned
 
 proc openOutput*(output: var VncOutput): bool =
   ## Neat VNC uses the process-wide AML default. Keep all calls on one thread.
-  if defaultLoop() != nil:
+  if output.loop != nil or defaultLoop() != nil:
     return false
   output.loop = newLoop()
   if output.loop == nil:
@@ -135,18 +153,22 @@ proc listenPrivate*(output: VncOutput, path: string): bool =
     listenUnix(output.server, address.toCString, normalStream) == 0
 
 proc eventFd*(output: VncOutput): cint =
-  loopFd(output.loop)
+  if output.loop == nil:
+    -1.cint
+  else:
+    loopFd(output.loop)
 
 proc dispatch*(output: VncOutput) =
-  if pollLoop(output.loop, 0) > 0:
+  if output.loop != nil and pollLoop(output.loop, 0) > 0:
     dispatchLoop(output.loop)
 
 proc setInputHandlers*(
     output: VncOutput, context: pointer, key: KeyHandler, pointerEvent: PointerHandler
 ) =
-  setServerData(output.server, context, nil)
-  setKeyHandler(output.server, key)
-  setPointerHandler(output.server, pointerEvent)
+  if output.server != nil:
+    setServerData(output.server, context, nil)
+    setKeyHandler(output.server, key)
+    setPointerHandler(output.server, pointerEvent)
 
 proc inputContext*(client: ptr VncClient): pointer =
   getServerData(clientServer(client))
@@ -161,17 +183,17 @@ proc publish*(output: var VncOutput, snapshot: ShmFrame, damage = Rect()): bool 
   let height = snapshot.height
   if output.display == nil or width <= 0 or height <= 0 or width > int(high(int16)) or
       height > int(high(int16)) or
-      int64(width) * int64(height) > int64(MaxShmFrameBytes div sizeof(uint32)) or
-      snapshot.pixels.len != width * height:
+      int64(width) * int64(height) > int64(MaxShmFrameBytes div sizeof(uint32)):
+    return false
+  let pixels = snapshot.packedPixels()
+  if pixels.len == 0:
     return false
   # In Neat VNC 1.x, nvnc_frame_new takes the stride in pixels.
   let frame = newFrame(uint16(width), uint16(height), xrgb8888, uint16(width))
   if frame == nil:
     return false
   discard copyPixels(
-    getPixels(frame),
-    addr snapshot.pixels[0],
-    csize_t(snapshot.pixels.len * sizeof(uint32)),
+    getPixels(frame), unsafeAddr pixels[0], csize_t(pixels.len * sizeof(uint32))
   )
   # First frames, size changes, and missing damage keep the default full
   # region. A fresh viewer's non-incremental request also gets the full frame.

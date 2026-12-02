@@ -582,6 +582,10 @@ int lame_renderer_fence_ready(struct lame_renderer *renderer, void *fence) {
 }
 
 void lame_renderer_destroy_fence(struct lame_renderer *renderer, void *fence) {
+  /* Disconnect can retire a fence before polling reports completion. */
+  if (eglClientWaitSync(renderer->display, fence, 0, EGL_FOREVER) !=
+        EGL_CONDITION_SATISFIED && make_current(renderer))
+    glFinish();
   eglDestroySync(renderer->display, fence);
 }
 
