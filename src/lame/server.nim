@@ -26,7 +26,9 @@ export
   SurfaceCommit, CommitHandler, PresentationSample, CursorImage, CursorTheme,
   CursorOverlay, CursorShapeCount, Rect
 export input
-export OutputGeometry, OutputScaleUnit, physicalDamage, logicalPointer, physicalPointer
+export
+  OutputId, OutputGeometry, OutputScaleUnit, physicalDamage, logicalPointer,
+  physicalPointer
 export TextInputUpdate, TextInputBatch
 
 type DisplayServer* = ref object
@@ -55,6 +57,7 @@ proc newDisplayServer*(
     enableInput = false,
     manageWindows = false,
     outputScale: uint32 = OutputScaleUnit,
+    enableOutput = true,
 ): DisplayServer {.lameRaises.} =
   ## Listens at an absolute socket path in an existing private runtime directory.
   ## `onCommit` runs inside `step` and observes copied attachments, including
@@ -66,6 +69,7 @@ proc newDisplayServer*(
   ## `manageWindows` cascades new toplevels and enables click-to-raise and
   ## pointer-driven move and resize when a seat is available.
   ## `width` and `height` are framebuffer pixels. `outputScale` is in 120ths.
+  ## Pass `enableOutput = false` to add outputs when the host detects them.
   if int64(width) > high(int32) or int64(height) > high(int32):
     failWire("output dimensions exceed the Wayland integer range")
   let geometry = initOutputGeometry(int32(width), int32(height), 60_000, outputScale)
@@ -78,6 +82,17 @@ proc newDisplayServer*(
   )
   if enableInput:
     server.seat = Seat(modifiers: InputEvent(kind: keyboardModifiers))
+  if enableOutput:
+    server.scene.outputs.add(
+      DisplayOutput(
+        id: FirstOutputId,
+        name: "LAME-1",
+        description: "Lame virtual output",
+        geometry: geometry,
+        active: true,
+      )
+    )
+    server.scene.lastOutputId = FirstOutputId
   server
 
 proc clientCount*(server: DisplayServer): int =
@@ -303,7 +318,11 @@ proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
     failWire("display input is disabled")
   if server.stepping:
     failWire("cannot deliver input during a display step")
+  let previousRevision = server.scene.revision
   routeInput(server.scene, seat, server.clients, event)
+  if previousRevision != server.scene.revision:
+    for i in 0 ..< server.clients.len:
+      server.clients[i].syncSurfaceOutputs()
   let gestureActivity =
     server.scene.pointerGesturesVersion != 0 and event.kind == pointerGesture and
     not event.gesture.cancelled
@@ -330,6 +349,7 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   server.stepping = true
   defer:
     server.stepping = false
+  let previousRevision = server.scene.revision
   server.layoutDesktop()
   var polls = newSeq[TPollfd](1 + server.clients.len)
   polls[0] = TPollfd(fd: server.endpoint.fd, events: POLLIN)
@@ -381,6 +401,9 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
       server.clients[i].updateSuspension()
   if server.seat != nil:
     refreshInput(server.scene, server.seat, server.clients)
+  if previousRevision != server.scene.revision:
+    for i in 0 ..< server.clients.len:
+      server.clients[i].syncSurfaceOutputs()
   if server.scene.sessionLocked:
     server.idleResetOnUnlock = true
   server.updateIdleNotifications(
@@ -460,53 +483,175 @@ func outputGeometry*(server: DisplayServer): OutputGeometry =
   ## Reports the current physical mode, logical size, and configured scale.
   server.scene.output
 
-proc setOutputGeometry(server: DisplayServer, geometry: OutputGeometry) {.lameRaises.} =
-  let scene = server.scene
-  let previous = scene.output
-  if previous == geometry:
-    return
-  let resized =
-    geometry.logicalWidth != previous.logicalWidth or
-    geometry.logicalHeight != previous.logicalHeight
-  let modeChanged =
-    geometry.modeWidth != previous.modeWidth or
-    geometry.modeHeight != previous.modeHeight or
-    geometry.refreshMilliHz != previous.refreshMilliHz
-  let scaleChanged = geometry.scale != previous.scale
-  let integerScaleChanged = geometry.integerScale() != previous.integerScale()
-  scene.setMode(geometry)
-  server.layoutDesktop(notifyWindows = false)
-  for i in 0 ..< server.clients.len:
-    server.clients[i].outputModeChanged(
-      resized, modeChanged, scaleChanged, integerScaleChanged
-    )
+func outputIds*(server: DisplayServer): seq[OutputId] =
+  ## Reports active outputs, with the primary output first.
+  result = @[]
+  for i in 0 ..< server.scene.outputs.len:
+    result.add(server.scene.outputs[i].id)
+
+proc requireOutput(server: DisplayServer, id: OutputId): DisplayOutput {.lameRaises.} =
+  let attachedOutput = server.scene.findOutput(id)
+  if attachedOutput == nil:
+    failWire("unknown output " & $id)
+  attachedOutput
+
+proc outputGeometry*(
+    server: DisplayServer, id: OutputId
+): OutputGeometry {.lameRaises.} =
+  ## Reports geometry for one active output.
+  server.requireOutput(id).geometry
+
+proc requireOutputChange(server: DisplayServer) {.lameRaises.} =
+  if server.endpoint.fd < 0 or server.stepping:
+    failWire("change outputs on an open display outside step")
+
+proc validateOutputMode(
+    width, height: Positive, refreshMilliHz: Natural
+) {.lameRaises.} =
+  if not canCompose(width, height) or int64(refreshMilliHz) > high(int32):
+    failWire("invalid output mode")
+
+proc syncOutputLayout(server: DisplayServer) =
   if server.seat != nil:
-    refreshInput(scene, server.seat, server.clients)
+    refreshInput(server.scene, server.seat, server.clients)
+  for i in 0 ..< server.clients.len:
+    server.clients[i].syncSurfaceOutputs(allSurfaces = true)
+
+proc addOutput*(
+    server: DisplayServer,
+    width, height: Positive,
+    x, y: int32 = 0,
+    refreshMilliHz: Natural = 60_000,
+    scale: uint32 = OutputScaleUnit,
+    name = "",
+    description = "Lame virtual output",
+): OutputId {.lameRaises.} =
+  ## Publishes a host output at a position in the global logical layout.
+  server.requireOutputChange()
+  validateOutputMode(width, height, refreshMilliHz)
+  let scene = server.scene
+  if scene.lastOutputId == high(OutputId):
+    failWire("output registry IDs are exhausted")
+  let id = max(FirstOutputId, scene.lastOutputId + 1)
+  let outputName =
+    if name.len == 0:
+      "LAME-" & $(id - FirstOutputId + 1)
+    else:
+      name
+  for ch in outputName:
+    if ch notin {'a' .. 'z', 'A' .. 'Z', '0' .. '9', '-'}:
+      failWire("output name must contain only ASCII letters, digits, or dashes")
+  for i in 0 ..< scene.outputs.len:
+    if scene.outputs[i].name == outputName:
+      failWire("output name is already in use: " & outputName)
+  let geometry =
+    initOutputGeometry(int32(width), int32(height), int32(refreshMilliHz), scale)
+  let added = DisplayOutput(
+    id: id,
+    name: outputName,
+    description: description,
+    x: x,
+    y: y,
+    geometry: geometry,
+    active: true,
+  )
+  scene.outputs.add(added)
+  scene.lastOutputId = id
+  if scene.outputs.len == 1:
+    scene.setMode(geometry)
+    server.layoutDesktop()
+  scene.markChanged()
+  for i in 0 ..< server.clients.len:
+    server.clients[i].outputAdded(added)
+  server.syncOutputLayout()
+  id
+
+proc removeOutput*(server: DisplayServer, id: OutputId) {.lameRaises.} =
+  ## Withdraws a host output. Clients can release its existing bindings.
+  server.requireOutputChange()
+  let scene = server.scene
+  let removed = server.requireOutput(id)
+  let wasPrimary = scene.primaryOutput() == removed
+  for i in 0 ..< scene.outputs.len:
+    if scene.outputs[i] == removed:
+      scene.outputs.delete(i)
+      break
+  removed.active = false
+  for i in 0 ..< server.clients.len:
+    server.clients[i].outputRemoved(removed)
+  let primary = scene.primaryOutput()
+  if wasPrimary and primary != nil:
+    scene.setMode(primary.geometry)
+    server.layoutDesktop()
+  scene.markChanged()
+  server.syncOutputLayout()
+
+proc setOutputGeometry(
+    server: DisplayServer, changed: DisplayOutput, geometry: OutputGeometry, x, y: int32
+) {.lameRaises.} =
+  if changed.geometry == geometry and changed.x == x and changed.y == y:
+    return
+  let previous = DisplayOutput(geometry: changed.geometry, x: changed.x, y: changed.y)
+  changed.geometry = geometry
+  changed.x = x
+  changed.y = y
+  let scene = server.scene
+  if changed == scene.primaryOutput():
+    scene.setMode(geometry)
+    server.layoutDesktop(notifyWindows = false)
+  else:
+    scene.markChanged()
+  for i in 0 ..< server.clients.len:
+    server.clients[i].outputModeChanged(changed, previous)
+  server.syncOutputLayout()
+
+proc configureOutput*(
+    server: DisplayServer,
+    id: OutputId,
+    width, height: Positive,
+    x, y: int32,
+    refreshMilliHz: Natural = 60_000,
+    scale: uint32 = OutputScaleUnit,
+) {.lameRaises.} =
+  ## Updates the mode, scale and logical position of one active output.
+  server.requireOutputChange()
+  validateOutputMode(width, height, refreshMilliHz)
+  let changed = server.requireOutput(id)
+  let geometry =
+    initOutputGeometry(int32(width), int32(height), int32(refreshMilliHz), scale)
+  server.setOutputGeometry(changed, geometry, x, y)
 
 proc setOutputMode*(
     server: DisplayServer, width, height: Positive, refreshMilliHz: Natural = 60_000
 ) {.lameRaises.} =
   ## Changes the physical mode and notifies existing output resources.
   ## Mapped surfaces, buffers, and pending frame callbacks survive.
-  if server.endpoint.fd < 0:
-    failWire("display is closed")
-  if server.stepping:
-    failWire("cannot change output mode during a display step")
-  if not canCompose(width, height) or int64(refreshMilliHz) > high(int32):
-    failWire("invalid output mode")
+  server.requireOutputChange()
+  validateOutputMode(width, height, refreshMilliHz)
+  let changed = server.scene.primaryOutput()
+  if changed == nil:
+    failWire("display has no active output")
   server.setOutputGeometry(
+    changed,
     initOutputGeometry(
-      int32(width), int32(height), int32(refreshMilliHz), server.scene.output.scale
-    )
+      int32(width), int32(height), int32(refreshMilliHz), changed.geometry.scale
+    ),
+    changed.x,
+    changed.y,
   )
 
 proc setOutputScale*(server: DisplayServer, scale: uint32) {.lameRaises.} =
   ## Changes the logical size and preferred buffer scales. `scale` is in 120ths.
-  if server.endpoint.fd < 0 or server.stepping:
-    failWire("change output scale on an open display outside step")
-  let mode = server.scene.output
+  server.requireOutputChange()
+  let changed = server.scene.primaryOutput()
+  if changed == nil:
+    failWire("display has no active output")
+  let mode = changed.geometry
   server.setOutputGeometry(
-    initOutputGeometry(mode.modeWidth, mode.modeHeight, mode.refreshMilliHz, scale)
+    changed,
+    initOutputGeometry(mode.modeWidth, mode.modeHeight, mode.refreshMilliHz, scale),
+    changed.x,
+    changed.y,
   )
 
 proc compose*(server: DisplayServer, includeCursor = false): ShmFrame {.lameRaises.} =

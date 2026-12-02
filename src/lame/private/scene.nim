@@ -101,6 +101,8 @@ type
     sessionLocked*, lockConfirmed*: bool
     lockClient*, lockFrame*: uint64
     lockLayer*: Layer
+    outputs*: seq[DisplayOutput]
+    lastOutputId*: OutputId
     revision*: uint64
     damage: Rect
     manageWindows*, enableIdleInhibit*, idleNotificationsEnabled*: bool
@@ -383,6 +385,18 @@ proc storeImage*(scene: Scene, current: var Layer, image: RenderImage): bool =
   current.shmFormat = high(uint32)
   scene.bytes = retainedBytes + bytes
   true
+
+func primaryOutput*(scene: Scene): DisplayOutput =
+  if scene.outputs.len > 0:
+    scene.outputs[0]
+  else:
+    nil
+
+func findOutput*(scene: Scene, id: OutputId): DisplayOutput =
+  for i in 0 ..< scene.outputs.len:
+    if scene.outputs[i].id == id:
+      return scene.outputs[i]
+  nil
 
 func workArea*(scene: Scene): Rect =
   if scene.hasWorkArea:
@@ -847,6 +861,15 @@ func intersectsOutput(scene: Scene, layer: Layer): bool =
   let (width, height) = layer.surfaceDimensions()
   width > 0 and height > 0 and layer.x < scene.width and layer.y < scene.height and
     layer.x + width > 0 and layer.y + height > 0
+
+func intersectsOutput*(layer: Layer, output: DisplayOutput): bool =
+  if output == nil or not output.active or not layer.visible():
+    return false
+  let (width, height) = layer.surfaceDimensions()
+  let area = output.bounds()
+  width > 0 and height > 0 and layer.x < area.x + area.width and
+    layer.y < area.y + area.height and layer.x + width > area.x and
+    layer.y + height > area.y
 
 iterator compositionLayers(scene: Scene): Layer =
   let (first, _) = scene.compositionStart()

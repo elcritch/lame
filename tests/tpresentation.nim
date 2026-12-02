@@ -49,7 +49,8 @@ proc expectPresented(peer: Transport, id: uint32) {.lameRaises.} =
   let event = peer.event(id, 1)
   var pos = HeaderSize
   for word in [
-    0x1234_5678'u32, 0x9abc_def0'u32, 123_456_000, 16_666_666, 0x0001_2345, 0x6789_abcd, 5
+    0x1234_5678'u32, 0x9abc_def0'u32, 123_456_000, 16_666_666, 0x0001_2345, 0x6789_abcd,
+    5,
   ]:
     check event.readUint(pos) == word
   check peer.eventWord(1, 1) == id
@@ -110,9 +111,9 @@ template withMappedClient(peer, host, body: untyped) {.untypedTemplate.} =
     peer.request(core, 1, [buffer, 0, 0])
     peer.request(core, 6)
     peer.exchange(host)
+    discard peer.event(buffer, 0)
     for id in [output1, output2]:
       check peer.eventWord(core, 0) == id
-    discard peer.event(buffer, 0)
     check peer.peekHeader().isNone
     body
 

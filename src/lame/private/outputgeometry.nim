@@ -1,5 +1,8 @@
 ## Conversion between an output's logical layout and its physical framebuffer.
 
+when defined(nimony):
+  {.feature: "lenientnils".}
+
 import ../wire
 import ./xdgshell
 when not defined(nimony):
@@ -8,11 +11,29 @@ include ./errorpragmas
 
 const OutputScaleUnit* = 120'u32
 
-type OutputGeometry* = object
-  ## Geometry in pixels and logical units. The scale uses the Wayland denominator 120.
-  modeWidth*, modeHeight*, refreshMilliHz*: int32
-  logicalWidth*, logicalHeight*: int32
-  scale*: uint32
+type
+  OutputId* = uint32
+
+  OutputGeometry* = object
+    ## Geometry in pixels and logical units. The scale uses the Wayland denominator 120.
+    modeWidth*, modeHeight*, refreshMilliHz*: int32
+    logicalWidth*, logicalHeight*: int32
+    scale*: uint32
+
+  DisplayOutput* = ref object
+    id*: OutputId
+    name*, description*: string
+    x*, y*: int32
+    geometry*: OutputGeometry
+    active*: bool
+
+func bounds*(output: DisplayOutput): Rect =
+  Rect(
+    x: output.x,
+    y: output.y,
+    width: output.geometry.logicalWidth,
+    height: output.geometry.logicalHeight,
+  )
 
 func logicalDimension(pixels: int32, scale: uint32): int64 =
   max(
@@ -38,8 +59,11 @@ proc initOutputGeometry*(
     scale: scale,
   )
 
+func integerScale*(scale: uint32): int32 =
+  int32((uint64(scale) + OutputScaleUnit - 1) div OutputScaleUnit)
+
 func integerScale*(geometry: OutputGeometry): int32 =
-  int32((uint64(geometry.scale) + OutputScaleUnit - 1) div OutputScaleUnit)
+  integerScale(geometry.scale)
 
 func physicalEdge(edge: int64, physical, logical: int32): int64 =
   # Adjacent surfaces share rounded edges. A full logical output fills the mode,
