@@ -591,7 +591,7 @@ def main():
                DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={root / 'no-system-bus'}",
                GSETTINGS_BACKEND="memory")
     result = subprocess.run(["dbus-run-session", f"--config-file={config}", "--",
-                             sys.executable, __file__, *sys.argv[1:]],
+                             sys.executable, "-B", __file__, *sys.argv[1:]],
                             env=env, timeout=45)
     if result.returncode:
       for log in sorted(root.glob("*.log")):
