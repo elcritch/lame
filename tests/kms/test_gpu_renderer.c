@@ -96,6 +96,32 @@ static int check_partial_redraw(struct lame_renderer *renderer, struct lame_gpu_
   return failed | sample(27, 21, 0xff202020) | sample(3, 1, 0xff7f8000);
 }
 
+static int check_shm_update(struct lame_renderer *renderer, struct lame_gpu_target *target) {
+  const uint32_t original[12] = {
+    0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000,
+    0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000,
+    0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000,
+  };
+  const uint32_t patch[4] = {0xff0000ff, 0x80008000, 0xff00ffff, 0xffffffff};
+  struct lame_image *image = lame_renderer_upload(renderer, original, 4, 3);
+  int failed = 1;
+  if (image && lame_renderer_update(renderer, image, patch, 3, 1, 2, 2) < 0 &&
+      lame_renderer_update(renderer, image, patch, 1, 1, 2, 2) == 0 &&
+      lame_gpu_target_begin(target) == 0) {
+    lame_renderer_draw(renderer, image, 0, 0, 4, 3, 1, 0);
+    if (lame_gpu_target_end(target, -1, -1) == 0) {
+      failed = sample(0, 1, 0xffff0000) | sample(1, 1, 0xff0000ff) |
+               sample(2, 1, 0xff008000) | sample(3, 1, 0xffff0000) |
+               sample(1, 0, 0xffff0000) | sample(1, 2, 0xff00ffff) |
+               sample(2, 2, 0xffffffff);
+    }
+  }
+  lame_renderer_delete(renderer, image);
+  if (failed)
+    fprintf(stderr, "partial SHM texture update failed\n");
+  return failed;
+}
+
 static uint64_t now_ns(void) {
   struct timespec time;
   if (clock_gettime(CLOCK_MONOTONIC, &time) < 0) {
@@ -158,6 +184,46 @@ done:
     perror("4K offscreen redraw");
   lame_gpu_target_destroy(targets[1], 0);
   lame_gpu_target_destroy(targets[0], 0);
+  return failed;
+}
+
+static int benchmark_shm_upload(struct lame_renderer *renderer) {
+  enum { width = 3840, height = 2160, patch_width = 129, patch_height = 64,
+         frames = 180, warmup = 24 };
+  uint32_t *pixels = calloc((size_t)width * height, sizeof(*pixels));
+  if (!pixels)
+    return 1;
+  struct lame_image *image = lame_renderer_upload(renderer, pixels, width, height);
+  uint64_t samples[2][frames];
+  int failed = 1;
+  if (!image)
+    goto done;
+  for (int i = -warmup; i < frames; i++) {
+    uint64_t start = now_ns();
+    struct lame_image *full = lame_renderer_upload(renderer, pixels, width, height);
+    if (!full)
+      goto done;
+    glFinish();
+    if (i >= 0)
+      samples[0][i] = now_ns() - start;
+    lame_renderer_delete(renderer, full);
+
+    start = now_ns();
+    if (lame_renderer_update(renderer, image, pixels, 1800, 1000, patch_width, patch_height) < 0)
+      goto done;
+    glFinish();
+    if (i >= 0)
+      samples[1][i] = now_ns() - start;
+  }
+  report_samples("4K SHM texture upload", samples[0], frames);
+  report_samples("129x64 SHM texture update", samples[1], frames);
+  failed = 0;
+
+done:
+  if (failed)
+    perror("4K SHM texture benchmark");
+  lame_renderer_delete(renderer, image);
+  free(pixels);
   return failed;
 }
 
@@ -243,12 +309,14 @@ int main(int argc, char **argv) {
                sample(8, 10, 0xffbf4000) | sample(7, 10, 0xff000000) |
                sample(6, 10, 0xff004000);
       failed |= check_partial_redraw(renderer, second, image);
+      failed |= check_shm_update(renderer, second);
     }
   }
 
   failed |= check_explicit_modifier(renderer, card);
   if (!failed && argc > 2 && !strcmp(argv[2], "--benchmark-4k")) {
     failed |= benchmark_redraw(renderer, card, image, overlay);
+    failed |= benchmark_shm_upload(renderer);
     failed |= benchmark_snapshot(renderer, card);
   }
   lame_renderer_delete(renderer, overlay);

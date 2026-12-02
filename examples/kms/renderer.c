@@ -28,6 +28,7 @@ _Static_assert(sizeof(struct feedback_entry) == 16, "linux-dmabuf feedback entry
 
 struct lame_image {
   GLuint texture;
+  int32_t upload_width, upload_height;
   int channels;
   bool inverted, holds_renderer;
   size_t imported_bytes;
@@ -190,9 +191,31 @@ struct lame_image *lame_renderer_upload(struct lame_renderer *renderer, const ui
   if (!make_current(renderer))
     return NULL;
   struct lame_image *image = allocate_image(pixels, width, height);
-  if (image)
+  if (image) {
     host_channels(image);
+    image->upload_width = width;
+    image->upload_height = height;
+  }
   return retain_image(renderer, image);
+}
+
+int lame_renderer_update(struct lame_renderer *renderer, struct lame_image *image,
+                         const uint32_t *pixels, int32_t x, int32_t y,
+                         int32_t width, int32_t height) {
+  if (!image || !pixels || x < 0 || y < 0 || width <= 0 || height <= 0 ||
+      x > image->upload_width - width || y > image->upload_height - height) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (!make_current(renderer))
+    return -1;
+  glBindTexture(GL_TEXTURE_2D, image->texture);
+  glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+  if (glGetError() != GL_NO_ERROR) {
+    errno = EIO;
+    return -1;
+  }
+  return 0;
 }
 
 void lame_renderer_delete(struct lame_renderer *renderer, struct lame_image *image) {

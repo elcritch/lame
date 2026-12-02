@@ -37,6 +37,10 @@ struct lame_image *lame_renderer_snapshot(struct lame_renderer *renderer,
 
 struct lame_image *lame_renderer_upload(struct lame_renderer *renderer, const uint32_t *pixels,
                                         int32_t width, int32_t height);
+/* Updates a packed, host-order rectangle of a compositor-owned SHM texture. */
+int lame_renderer_update(struct lame_renderer *renderer, struct lame_image *image,
+                         const uint32_t *pixels, int32_t x, int32_t y,
+                         int32_t width, int32_t height);
 void lame_renderer_delete(struct lame_renderer *renderer, struct lame_image *image);
 int lame_renderer_read(struct lame_renderer *renderer, struct lame_image *image,
                        uint32_t *pixels, int32_t width, int32_t height);

@@ -196,8 +196,15 @@ build/test-kms-output
 ```
 
 On a host with a GBM/EGL render device, the GPU regression test can also measure
-4K redraw and DMA-BUF snapshot times without changing the display mode. It
-alternates two scanout targets and reports median and p95 rendering times.
+4K redraw, SHM texture upload and DMA-BUF snapshot times without changing
+the display mode. It alternates two scanout targets and reports median and
+p95 rendering times. The SHM timings cover the GPU upload after the pixels
+have been read from the client pool.
+
+The standalone GLES backend updates a retained SHM texture from the clipped
+damage rectangle when buffer size, pixel format and surface geometry permit.
+This limits both the pool read and the texture upload. Initial attachments,
+geometry changes, scaling, transforms and viewports use a full copy.
 
 ```sh
 mkdir -p build

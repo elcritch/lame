@@ -50,6 +50,7 @@ type
     x*, y*: int64
     frame: ShmFrame
     image: RenderImage
+    shmFormat: uint32 = high(uint32)
     scale*: int32 = 1
     transform*: int32
     viewport*: BufferViewport
@@ -287,7 +288,32 @@ proc storeFrame*(scene: Scene, current: var Layer, frame: sink ShmFrame): bool =
     current = Layer()
   current.frame = frame
   current.image = image
+  current.shmFormat = high(uint32)
   scene.bytes = retainedBytes + bytes
+  true
+
+proc storeShmBuffer*(
+    scene: Scene, current: var Layer, buffer: ShmBuffer, damage: Rect
+): bool {.lameRaises.} =
+  let (width, height) = buffer.bufferDimensions()
+  let bounds = Rect(width: width, height: height)
+  if damage.width > 0 and damage.height > 0 and scene.renderer.update != nil and
+      current != nil and current.image != nil and
+      current.shmFormat == buffer.pixelFormat() and
+      current.bufferDimensions() == (width, height):
+    let area = intersect(damage, bounds)
+    if area != bounds:
+      if area.width == 0 or area.height == 0:
+        buffer.checkShmBacking()
+        return true
+      let patch = buffer.readFrameRegion(
+        int(area.x), int(area.y), int(area.width), int(area.height)
+      )
+      if scene.renderer.updateFrame(current.image, patch, int32(area.x), int32(area.y)):
+        return true
+  if not scene.storeFrame(current, buffer.readFrame()):
+    return false
+  current.shmFormat = buffer.pixelFormat()
   true
 
 proc addChildLayer(layers: var seq[Layer], layer: Layer) =
@@ -316,6 +342,7 @@ proc storeImage*(scene: Scene, current: var Layer, image: RenderImage): bool =
     current = Layer()
   current.frame = ShmFrame(width: width, height: height)
   current.image = image
+  current.shmFormat = high(uint32)
   scene.bytes = retainedBytes + bytes
   true
 
