@@ -1,5 +1,11 @@
 {
   "items": {
+    "cborious": {
+      "dir": "$deps/cborious",
+      "url": "https://github.com/elcritch/cborious",
+      "commit": "e4838f5b7fce585046f3d773df45d83e20b5072a",
+      "version": ""
+    },
     "metalx": {
       "dir": "$deps/metalx",
       "url": "https://github.com/elcritch/metalx",
@@ -34,6 +40,7 @@
   "nimcfg": [
     "############# begin Atlas config section ##########",
     "--noNimblePath",
+    "--path:\"deps/cborious/src\"",
     "--path:\"deps/chroma/src\"",
     "--path:\"deps/darwin\"",
     "--path:\"deps/metalx/src\"",
@@ -51,6 +58,7 @@
       "srcDir = \"src\"",
       "",
       "requires \"nim >= 2.2.12\"",
+      "requires \"https://github.com/elcritch/cborious #e4838f5b7fce585046f3d773df45d83e20b5072a\"",
       "",
       "when defined(macosx):",
       "  # The local display test presents a frame in a native Cocoa window.",
