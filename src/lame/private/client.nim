@@ -118,6 +118,10 @@ type
     imageCopyCaptureSession = "ext_image_copy_capture_session_v1"
     imageCopyCaptureFrame = "ext_image_copy_capture_frame_v1"
     imageCopyCaptureCursorSession = "ext_image_copy_capture_cursor_session_v1"
+    inputMethodManager = "zwp_input_method_manager_v2"
+    inputMethod = "zwp_input_method_v2"
+    inputMethodKeyboardGrab = "zwp_input_method_keyboard_grab_v2"
+    inputMethodPopupSurface = "zwp_input_popup_surface_v2"
 
   SurfaceRole = enum
     noRole
@@ -159,6 +163,11 @@ type
       listening: bool
     of textInput:
       textInputObject: TextInputObject
+    of inputMethod:
+      inputMethodGeneration: uint64
+      inputMethodSerial: uint32
+      inputMethodSerials: TextInputSerials
+      inputMethodPending: TextInputBatch
     of relativePointer:
       relativePointerBase: Resource
     of swipeGesture, pinchGesture, holdGesture:
@@ -296,6 +305,7 @@ type
     sessionLockerCapability
     dataControlCapability
     outputCaptureCapability
+    inputMethodCapability
 
   Client* = ref object
     id: uint64
@@ -307,6 +317,7 @@ type
     bufferedWork*, closing*: bool
     capabilities: set[ClientCapability]
     activeLock: Resource
+    activeInputMethod: Resource
     captureSyncEpoch: uint64
     eof, experimentalXdgShell, idleInhibitAdvertised: bool
     mappedSurfaces, popupStack, desktopRoles: seq[Resource]
@@ -348,7 +359,7 @@ const
     relativePointerManager, alphaModifier, cursorShapeManager, idleNotifier,
     pointerConstraints, xdgExporter, xdgImporter, layerShell, pointerGestures,
     textInputManager, sessionLockManager, dataControlManager,
-    outputCaptureSourceManager, imageCopyCaptureManager,
+    outputCaptureSourceManager, imageCopyCaptureManager, inputMethodManager,
   ]
   LockInvalidDestroy = 0'u32
   LockInvalidUnlock = 1'u32
@@ -604,6 +615,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.seat != nil and dataControlCapability in c.capabilities
   of outputCaptureSourceManager, imageCopyCaptureManager:
     outputCaptureCapability in c.capabilities
+  of inputMethodManager:
+    c.seat != nil and inputMethodCapability in c.capabilities
   of dmaBufGlobal:
     c.scene.renderer.dmaBuf.formats.len > 0
   of presentationManager:
@@ -2276,6 +2289,11 @@ proc clearOwnedResources(c: Client) =
   if cursor != nil and cursor.clientId == c.id:
     c.scene.setCursorShape(1)
   if c.seat != nil:
+    if c.seat.inputMethodClient == c.id:
+      c.seat.inputMethodClient = 0
+      c.seat.inputMethodEdits.setLen(0)
+    if c.seat.textInputActive != nil and c.seat.textInputActive.clientId == c.id:
+      c.seat.textInputActive = nil
     if c.seat.constraint != nil and c.seat.constraint.clientId == c.id:
       c.seat.endConstraint(c.scene)
     for i in countdown(c.seat.popupGrabs.high, 0):
@@ -2423,7 +2441,8 @@ proc textInputAvailabilityChanged*(c: Client) =
           c.announceGlobal(resource.id, index)
         else:
           c.send encodeWlRegistryGlobalRemove(resource.id, uint32(index + 1))
-    c.updateTextInputFocus(c.seat.keyboardFocus)
+    let target: Layer = if c.scene.sessionLocked: nil else: c.seat.keyboardFocus
+    c.updateTextInputFocus(target)
   except LameError:
     c.dropClient()
 
@@ -2445,6 +2464,47 @@ proc deliverTextInput*(c: Client, batch: TextInputBatch) =
         input.id, batch.preedit, batch.cursorBegin, batch.cursorEnd
       )
     c.send encodeZwpTextInputV3Done(input.id, batch.serial)
+  except LameError:
+    c.dropClient()
+
+proc syncInputMethod*(c: Client, input: TextInputObject) =
+  let ime = c.activeInputMethod
+  if c.closing or ime == nil:
+    return
+  try:
+    let update =
+      if input == nil:
+        TextInputUpdate()
+      else:
+        input.update
+    if ime.inputMethodGeneration != 0 and ime.inputMethodGeneration != update.generation:
+      ime.inputMethodGeneration = 0
+      ime.inputMethodSerials.forgetPending()
+      ime.inputMethodPending = TextInputBatch()
+      c.send encodeZwpInputMethodV2Deactivate(ime.id)
+      c.send encodeZwpInputMethodV2Done(ime.id)
+      ime.inputMethodSerials.record(TextInputUpdate())
+    if update.generation == 0:
+      return
+    let activated = ime.inputMethodGeneration != update.generation
+    if not activated and ime.inputMethodSerial == update.serial:
+      return
+    if activated:
+      c.send encodeZwpInputMethodV2Activate(ime.id)
+    let fields = update.fields
+    if fields.surrounding.isSome:
+      let surrounding = fields.surrounding.get()
+      c.send encodeZwpInputMethodV2SurroundingText(
+        ime.id, surrounding.text, uint32(surrounding.cursor), uint32(surrounding.anchor)
+      )
+    c.send encodeZwpInputMethodV2TextChangeCause(ime.id, fields.changeCause)
+    if fields.content.isSome:
+      let content = fields.content.get()
+      c.send encodeZwpInputMethodV2ContentType(ime.id, content.hint, content.purpose)
+    c.send encodeZwpInputMethodV2Done(ime.id)
+    ime.inputMethodGeneration = update.generation
+    ime.inputMethodSerial = update.serial
+    ime.inputMethodSerials.record(update)
   except LameError:
     c.dropClient()
 
@@ -3863,6 +3923,73 @@ func validTextIndex(text: string, index: int32): bool =
   index >= 0 and index <= text.len and
     (index == text.len or (ord(text[int(index)]) and 0xc0) != 0x80)
 
+proc handleInputMethodManager(
+    c: Client, manager: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "get_input_method":
+    let req = packet.decode(decodeZwpInputMethodManagerV2GetInputMethod)
+    discard c.nullable(req.seat, inputSeat)
+    let ime = c.register(req.inputMethod, inputMethod)
+    if c.seat.inputMethodClient != 0:
+      c.send encodeZwpInputMethodV2Unavailable(ime.id)
+    else:
+      c.seat.inputMethodClient = c.id
+      c.activeInputMethod = ime
+  else:
+    discard packet.decode(decodeZwpInputMethodManagerV2Destroy)
+    c.retire(manager.id)
+
+proc handleInputMethod(
+    c: Client, ime: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let owned = c.activeInputMethod == ime
+  case name
+  of "commit_string":
+    let req = packet.decode(decodeZwpInputMethodV2CommitString)
+    if owned and req.text.len <= 4000 and req.text.validateUtf8() == -1:
+      ime.inputMethodPending.hasCommit = true
+      ime.inputMethodPending.committed = some(req.text)
+  of "set_preedit_string":
+    let req = packet.decode(decodeZwpInputMethodV2SetPreeditString)
+    if owned and req.text.len <= 4000 and req.text.validateUtf8() == -1 and (
+      (req.cursorBegin == -1 and req.cursorEnd == -1) or (
+        req.text.validTextIndex(req.cursorBegin) and
+        req.text.validTextIndex(req.cursorEnd)
+      )
+    ):
+      ime.inputMethodPending.hasPreedit = true
+      ime.inputMethodPending.preedit = some(req.text)
+      ime.inputMethodPending.cursorBegin = req.cursorBegin
+      ime.inputMethodPending.cursorEnd = req.cursorEnd
+  of "delete_surrounding_text":
+    let req = packet.decode(decodeZwpInputMethodV2DeleteSurroundingText)
+    if owned and uint64(req.beforeLength) + uint64(req.afterLength) <= 4000:
+      ime.inputMethodPending.hasDelete = true
+      ime.inputMethodPending.beforeLength = req.beforeLength
+      ime.inputMethodPending.afterLength = req.afterLength
+  of "commit":
+    let req = packet.decode(decodeZwpInputMethodV2Commit)
+    if owned:
+      var batch = move(ime.inputMethodPending)
+      ime.inputMethodPending = TextInputBatch()
+      let input = c.seat.activeTextInput(c.scene)
+      if input != nil and ime.inputMethodSerials.resolve(req.serial, batch) and
+          batch.generation == input.update.generation:
+        c.seat.inputMethodEdits.add(move(batch))
+  of "get_input_popup_surface":
+    let req = packet.decode(decodeZwpInputMethodV2GetInputPopupSurface)
+    discard c.register(req.id, inputMethodPopupSurface)
+  of "grab_keyboard":
+    let req = packet.decode(decodeZwpInputMethodV2GrabKeyboard)
+    discard c.register(req.keyboard, inputMethodKeyboardGrab)
+  else:
+    discard packet.decode(decodeZwpInputMethodV2Destroy)
+    if owned:
+      c.seat.inputMethodClient = 0
+      c.seat.inputMethodEdits.setLen(0)
+      c.activeInputMethod = nil
+    c.retire(ime.id)
+
 proc commitTextInput(c: Client, input: TextInputObject) =
   input.update.serial = nextTextInputSerial(input.update.serial)
   if c.textInputFocus != nil:
@@ -4585,6 +4712,9 @@ proc handleSessionLockManager(
       c.activeLock = lock
       lock.lockCanCancel = not c.scene.sessionLocked
       c.scene.sessionLocked = true
+      if c.seat != nil:
+        c.seat.textInputActive = nil
+        c.seat.inputMethodEdits.setLen(0)
       c.scene.lockClient = c.id
       c.scene.invalidateLockFrame()
       c.scene.sessionLockChanged()
@@ -4995,6 +5125,16 @@ proc dispatch(
     c.handleTextInputManager(resource, name, packet)
   of textInput:
     c.handleTextInput(resource, name, packet)
+  of inputMethodManager:
+    c.handleInputMethodManager(resource, name, packet)
+  of inputMethod:
+    c.handleInputMethod(resource, name, packet)
+  of inputMethodKeyboardGrab:
+    discard packet.decode(decodeZwpInputMethodKeyboardGrabV2Release)
+    c.retire(resource.id)
+  of inputMethodPopupSurface:
+    discard packet.decode(decodeZwpInputPopupSurfaceV2Destroy)
+    c.retire(resource.id)
   of relativePointerManager:
     if name == "destroy":
       discard packet.decode(decodeZwpRelativePointerManagerV1Destroy)

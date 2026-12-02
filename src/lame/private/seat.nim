@@ -90,6 +90,8 @@ type
     activationTokens*: ActivationTokens
     textInputActive*: TextInputObject
     textInputGeneration*: uint64
+    inputMethodClient*: uint64
+    inputMethodEdits*: seq[TextInputBatch]
     switchingWindow*: bool
     selection*, primarySelection*: DataSource
     primarySelectionSerial*: uint32
@@ -105,6 +107,16 @@ const
 
 func pointerLocation*(seat: Seat): PointerLocation =
   (seat.pointerX, seat.pointerY)
+
+func activeTextInput*(seat: Seat, scene: Scene): TextInputObject =
+  if seat == nil or scene.sessionLocked or not scene.textInputEnabled:
+    return nil
+  let input = seat.textInputActive
+  let focus = seat.keyboardFocus
+  if input != nil and focus.visible() and focus.identity.alive and
+      focus.identity.clientId == input.clientId:
+    return input
+  nil
 
 proc endConstraint*(seat: Seat, scene: Scene, useHint = false) =
   let constraint = seat.constraint

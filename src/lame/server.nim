@@ -34,6 +34,7 @@ type
     nextClient: uint64
     onCommit: CommitHandler
     stepping, experimentalXdgShell, presentationInFlight: bool
+    hostTextInputAvailable: bool
     idleResetOnUnlock: bool
     retryAcceptAt: MonoTime
 
@@ -45,8 +46,8 @@ type
 
 const
   MaxListeningClients = 64
-  MaxAttachedClients = MaxListeningClients + 3
-    # Reserve slots for locker, clipboard manager and capture peer.
+  MaxAttachedClients = MaxListeningClients + 4
+    # Reserve slots for locker, clipboard manager, capture peer and input method.
 
 proc newDisplayServer*(
     socketPath: string,
@@ -98,24 +99,26 @@ proc setIdleInhibitAvailable*(server: DisplayServer, available: bool) {.lameRais
     for i in 0 ..< server.clients.len:
       server.clients[i].idleInhibitAvailabilityChanged()
 
-proc setTextInputAvailable*(server: DisplayServer, available: bool) {.lameRaises.} =
-  ## Publishes text-input v3 while an upstream text-input bridge is available.
-  if server.endpoint.fd < 0 or server.seat == nil or server.stepping:
-    failWire("change text-input availability on an open input display outside step")
+proc updateTextInputAvailability(server: DisplayServer) =
+  let available = server.hostTextInputAvailable or server.seat.inputMethodClient != 0
   if server.scene.textInputEnabled != available:
     server.scene.textInputEnabled = available
     for i in 0 ..< server.clients.len:
       server.clients[i].textInputAvailabilityChanged()
 
+proc setTextInputAvailable*(server: DisplayServer, available: bool) {.lameRaises.} =
+  ## Publishes text-input v3 while an upstream text-input bridge is available.
+  if server.endpoint.fd < 0 or server.seat == nil or server.stepping:
+    failWire("change text-input availability on an open input display outside step")
+  server.hostTextInputAvailable = available
+  server.updateTextInputAvailability()
+
 func textInputUpdate*(server: DisplayServer): TextInputUpdate =
   ## Reports the active field and its cursor rectangle in output coordinates.
-  if server.scene.sessionLocked or not server.scene.textInputEnabled or
-      server.seat == nil:
+  let input = server.seat.activeTextInput(server.scene)
+  if input == nil:
     return TextInputUpdate()
-  let input = server.seat.textInputActive
   let layer = server.seat.keyboardFocus
-  if input == nil or not layer.visible():
-    return TextInputUpdate()
   result = input.update
   if result.fields.rectangle.isSome:
     var rectangle = result.fields.rectangle.get()
@@ -125,17 +128,31 @@ func textInputUpdate*(server: DisplayServer): TextInputUpdate =
     rectangle.y = int32(clamp(y, int64(low(int32)), int64(high(int32))))
     result.fields.rectangle = some(rectangle)
 
-proc sendTextInput*(server: DisplayServer, batch: TextInputBatch) {.lameRaises.} =
-  ## Delivers one upstream edit transaction to the active downstream field.
-  if server.endpoint.fd < 0 or server.seat == nil or server.stepping:
-    failWire("deliver text input on an open input display outside step")
-  let input = server.seat.textInputActive
-  if not server.scene.sessionLocked and server.scene.textInputEnabled and input != nil and
-      batch.generation == input.update.generation:
+proc deliverTextInput(server: DisplayServer, batch: TextInputBatch) =
+  let input = server.seat.activeTextInput(server.scene)
+  if input != nil and batch.generation == input.update.generation:
     for i in 0 ..< server.clients.len:
       if server.clients[i].connected(input.clientId):
         server.clients[i].deliverTextInput(batch)
         break
+
+proc sendTextInput*(server: DisplayServer, batch: TextInputBatch) {.lameRaises.} =
+  ## Delivers one upstream edit transaction to the active downstream field.
+  if server.endpoint.fd < 0 or server.seat == nil or server.stepping:
+    failWire("deliver text input on an open input display outside step")
+  server.deliverTextInput(batch)
+
+proc updateInputMethod(server: DisplayServer) =
+  let seat = server.seat
+  if seat.inputMethodClient != 0:
+    let input = seat.activeTextInput(server.scene)
+    for i in 0 ..< server.clients.len:
+      if server.clients[i].connected(seat.inputMethodClient):
+        server.clients[i].syncInputMethod(input)
+        break
+  let edits = move(seat.inputMethodEdits)
+  for i in 0 ..< edits.len:
+    server.deliverTextInput(edits[i])
 
 proc close*(server: DisplayServer) =
   ## Disconnects clients and removes the listening socket. Safe to call again.
@@ -162,8 +179,10 @@ proc attachClient(
 ) {.lameRaises.} =
   let peer = newTransport(fd)
   if server.endpoint.fd < 0 or server.stepping or
-      server.clients.len >= MaxAttachedClients or
-      (dataControlCapability in capabilities and server.seat == nil):
+      server.clients.len >= MaxAttachedClients or (
+    server.seat == nil and
+    (dataControlCapability in capabilities or inputMethodCapability in capabilities)
+  ):
     peer.close()
     failWire(
       "attach a privileged peer outside step on an open display with its required seat and space"
@@ -187,6 +206,11 @@ proc attachOutputCapturePeer*(server: DisplayServer, fd: cint) {.lameRaises.} =
   ## Gives an explicitly authorized client private access to output pixels.
   ## The display takes ownership of fd, including on failure.
   server.attachClient(fd, {outputCaptureCapability})
+
+proc attachInputMethod*(server: DisplayServer, fd: cint) {.lameRaises.} =
+  ## Attaches a trusted input method to the seat using a connected Unix stream.
+  ## The display takes ownership of fd, including on failure.
+  server.attachClient(fd, {inputMethodCapability})
 
 proc updateOutputCapture(server: DisplayServer) =
   for i in 0 ..< server.clients.len:
@@ -309,6 +333,7 @@ proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
   if server.stepping:
     failWire("cannot deliver input during a display step")
   routeInput(server.scene, seat, server.clients, event)
+  server.updateInputMethod()
   let gestureActivity =
     server.scene.pointerGesturesVersion != 0 and event.kind == pointerGesture and
     not event.gesture.cancelled
@@ -386,7 +411,9 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
     for i in 0 ..< server.clients.len:
       server.clients[i].updateSuspension()
   if server.seat != nil:
+    server.updateTextInputAvailability()
     refreshInput(server.scene, server.seat, server.clients)
+    server.updateInputMethod()
   if server.scene.sessionLocked:
     server.idleResetOnUnlock = true
   server.updateIdleNotifications(
