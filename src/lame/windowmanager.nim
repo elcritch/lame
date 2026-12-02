@@ -7,7 +7,7 @@ else:
   import std/[nativesockets, posix]
   import ./private/errors
 
-import std/[os, oserrors]
+import std/[algorithm, os, oserrors]
 import ./server
 import ./private/[displaysocket, oscompat, windowmanagerwire]
 include ./private/errorpragmas
@@ -33,7 +33,8 @@ type
     sent: int
     wasLocked: bool
     state: WindowManagerState
-    issuedRevision: uint64
+    issuedRevision, activityToken: uint64
+    waiting: bool
 
   WindowManagerClient* = ref object
     peer: Peer
@@ -107,6 +108,7 @@ proc dropPeer(host: WindowManagerHost) =
   host.sent = 0
   host.state = WindowManagerState()
   host.issuedRevision = 0
+  host.waiting = false
 
 proc close*(host: WindowManagerHost) =
   if host != nil:
@@ -189,24 +191,45 @@ proc transmit(peer: Peer, data: string, sent: var int): bool {.lameRaises.} =
   sent += transferred(count)
   sent == data.len
 
+proc refreshState(host: WindowManagerHost, display: DisplayServer) =
+  let locked = display.sessionLocked()
+  let workArea = display.windowWorkArea()
+  let token = display.windowActivityToken()
+  if host.state.revision != 0 and host.activityToken == token and
+      host.state.locked == locked and host.state.workArea == workArea:
+    return
+  host.activityToken = token
+  var windows = display.managedWindows()
+  windows.sort(
+    proc(a, b: ManagedWindow): int =
+      cmp(a.id, b.id)
+  )
+  if host.state.revision == 0 or host.state.locked != locked or
+      host.state.workArea != workArea or host.state.windows != windows:
+    host.state = WindowManagerState(
+      revision: host.state.revision + 1,
+      locked: locked,
+      workArea: workArea,
+      windows: windows,
+    )
+
+proc queueState(host: WindowManagerHost) {.lameRaises.} =
+  try:
+    host.outgoing = framed(encodeManagerState(host.state))
+    host.issuedRevision = host.state.revision
+    host.waiting = false
+  except CborException as error:
+    failWire(error.msg)
+
 proc respond(host: WindowManagerHost, display: DisplayServer) {.lameRaises.} =
   try:
     let command = decodeManagerCommand(move host.incoming.data)
     host.incoming = Frame()
-    let locked = display.sessionLocked()
-    let workArea = display.windowWorkArea()
-    let windows = display.managedWindows()
-    if host.state.revision == 0 or host.state.locked != locked or
-        host.state.workArea != workArea or host.state.windows != windows:
-      host.state = WindowManagerState(
-        revision: host.state.revision + 1,
-        locked: locked,
-        workArea: workArea,
-        windows: windows,
-      )
-    if command.placement:
+    host.refreshState(display)
+    case command.kind
+    of requestPlacement:
       let status =
-        if locked:
+        if host.state.locked:
           placementLocked
         elif host.issuedRevision == 0 or command.revision != host.issuedRevision or
           command.revision != host.state.revision:
@@ -216,17 +239,36 @@ proc respond(host: WindowManagerHost, display: DisplayServer) {.lameRaises.} =
         else:
           placementUnavailable
       host.outgoing = framed(encodePlacementStatus(status))
-    else:
-      host.outgoing = framed(encodeManagerState(host.state))
-      host.issuedRevision = host.state.revision
+    of requestState, waitForState:
+      if command.kind == waitForState and command.revision == host.issuedRevision and
+          command.revision == host.state.revision:
+        host.waiting = true
+      else:
+        host.queueState()
   except CborException as error:
     failWire(error.msg)
 
 proc service(host: WindowManagerHost, display: DisplayServer) {.lameRaises.} =
-  if host.outgoing.len == 0:
+  if host.waiting:
+    # While the sole request is pending, readability means the manager left
+    # or sent another request before the response.
+    var status = TPollfd(fd: host.peer.fd, events: POLLIN)
+    let ready = poll(addr status, 1, 0)
+    if ready < 0 and cint(osLastError()) != EINTR:
+      failOs(osLastError())
+    if ready > 0:
+      host.dropPeer()
+      return
+    host.refreshState(display)
+    if host.issuedRevision == host.state.revision:
+      return
+    host.queueState()
+  elif host.outgoing.len == 0:
     if not host.peer.receive(host.incoming, MaxManagerRequest):
       return
     host.respond(display)
+    if host.waiting:
+      return
   if host.peer.transmit(host.outgoing, host.sent):
     host.outgoing = ""
     host.sent = 0
@@ -273,6 +315,15 @@ proc snapshot*(client: WindowManagerClient): WindowManagerState {.lameRaises.} =
   ## Requests and waits for the current revision, work area, and mapped windows.
   try:
     decodeManagerState(client.exchange(encodeStateRequest()))
+  except CborException as error:
+    failWire(error.msg)
+
+proc waitForChange*(
+    client: WindowManagerClient, revision: uint64
+): WindowManagerState {.lameRaises.} =
+  ## Waits for a different snapshot. Pass zero to get the first snapshot.
+  try:
+    decodeManagerState(client.exchange(encodeWaitRequest(revision)))
   except CborException as error:
     failWire(error.msg)
 

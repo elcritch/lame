@@ -23,11 +23,22 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential ca-certificates curl xz-utils pkg-config \
             libseat-dev libdrm-dev libinput-dev libxkbcommon-dev \
-            libgbm-dev libegl-dev libgles-dev libxcursor-dev libglib2.0-dev libpng-dev
+            libgbm-dev libegl-dev libgles-dev libxcursor-dev libglib2.0-dev libpng-dev \
+            foot fonts-dejavu-core
       - name: Install Nimony
         run: sh tools/install-ci-nimony.sh "$RUNNER_TEMP/nimony-toolchain"
       - name: Build and test
         run: NIMONY="$RUNNER_TEMP/nimony-toolchain/nimony/bin/nimony" sh tools/check-nimony.sh
+      - name: Replay the Atlas lock and test the external manager
+        env:
+          NIMONY: ${{ runner.temp }}/nimony-toolchain/nimony/bin/nimony
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/atlas.tar.gz" \
+            https://github.com/nim-lang/atlas/releases/download/0.16.3/atlas-linux-amd64.tar.gz
+          echo "2515b80219fac42996db2583858233671e562cd430c1d0e8ff3e9819dd95d58e  $RUNNER_TEMP/atlas.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/atlas.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/atlas-linux-amd64/atlas" --project:. rep atlas.lock
+          sh tools/check-window-manager.sh
 
   freebsd:
     name: FreeBSD amd64

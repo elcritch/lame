@@ -35,12 +35,19 @@
       "url": "https://github.com/treeform/vmath",
       "commit": "7bd9f6e6b23ca3b751be42f20c8025d320881a00",
       "version": ""
+    },
+    "thetos": {
+      "dir": "$deps/thetos",
+      "url": "https://github.com/elcritch/thetos",
+      "commit": "13459742830305ce627924826c2c00be03d86e40",
+      "version": ""
     }
   },
   "nimcfg": [
     "############# begin Atlas config section ##########",
     "--noNimblePath",
     "--path:\"deps/cborious/src\"",
+    "--path:\"deps/thetos/src\"",
     "--path:\"deps/chroma/src\"",
     "--path:\"deps/darwin\"",
     "--path:\"deps/metalx/src\"",
@@ -59,6 +66,7 @@
       "",
       "requires \"nim >= 2.2.12\"",
       "requires \"https://github.com/elcritch/cborious >= 0.7.2\"",
+      "requires \"https://github.com/elcritch/thetos >= 0.11.0\"",
       "",
       "when defined(macosx):",
       "  # The local display test presents a frame in a native Cocoa window.",

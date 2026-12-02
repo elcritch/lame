@@ -19,8 +19,13 @@ type
     placementUnavailable
     placementLocked
 
+  ManagerCommandKind* = enum
+    requestState
+    requestPlacement
+    waitForState
+
   ManagerCommand* = object
-    placement*: bool
+    kind*: ManagerCommandKind
     revision*, id*: uint64
     bounds*: Rect
 
@@ -28,6 +33,7 @@ const
   Version = 1'u64
   StateOpcode = 0'u64
   PlacementOpcode = 1'u64
+  WaitOpcode = 2'u64
   MaxManagerRequest* = 128
   MaxManagerResponse* = 4 * 1024 * 1024
 
@@ -78,6 +84,12 @@ proc encodeStateRequest*(): string {.wmCodecRaises.} =
   s.writePrefix(2, StateOpcode)
   move s.data
 
+proc encodeWaitRequest*(revision: uint64): string {.wmCodecRaises.} =
+  let s = CborStream.init()
+  s.writePrefix(3, WaitOpcode)
+  s.cborPack(revision)
+  move s.data
+
 proc encodePlacementRequest*(
     revision, id: uint64, bounds: Rect
 ): string {.wmCodecRaises.} =
@@ -95,10 +107,13 @@ proc decodeManagerCommand*(data: sink string): ManagerCommand {.wmCodecRaises.} 
   s.readVersion()
   let opcode = s.readUint()
   if opcode == PlacementOpcode and count == 5:
-    result.placement = true
+    result.kind = requestPlacement
     result.revision = s.readUint()
     result.id = s.readUint()
     result.bounds = s.readBounds()
+  elif opcode == WaitOpcode and count == 3:
+    result.kind = waitForState
+    result.revision = s.readUint()
   elif opcode != StateOpcode or count != 2:
     failCbor(CborException, "invalid window manager command")
   s.requireEnd()

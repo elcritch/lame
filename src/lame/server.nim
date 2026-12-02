@@ -38,7 +38,7 @@ type
     seat: Seat
     toplevels: ToplevelRegistry
     clients: seq[Client]
-    nextClient: uint64
+    nextClient, clientDispatches: uint64
     onCommit: CommitHandler
     stepping, experimentalXdgShell: bool
     hostTextInputAvailable: bool
@@ -508,6 +508,7 @@ proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.}
     if events == 0 and not c.bufferedWork and not c.hasBufferCopies:
       continue
     let readable = (events and (POLLIN or POLLHUP)) != 0
+    inc server.clientDispatches
     let keep = (events and (POLLERR or POLLNVAL)) == 0 and c.service(readable, onCommit)
     if server.endpoint.fd < 0:
       return # The commit handler closed the display.
@@ -555,6 +556,11 @@ proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
       server.clients.delete(i)
   if server.seat != nil:
     refreshInput(server.scene, server.seat, server.clients)
+
+func windowActivityToken*(server: DisplayServer): uint64 =
+  ## A conservative hint for observers. A client may change its title or size
+  ## constraints without damaging any pixels. Compare snapshots after activity.
+  server.clientDispatches + server.scene.revision
 
 proc managedWindows*(server: DisplayServer): seq[ManagedWindow] =
   ## Returns mapped xdg_toplevels for a host-side window manager. Popups and

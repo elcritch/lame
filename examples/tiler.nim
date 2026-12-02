@@ -6,7 +6,7 @@ when defined(nimony):
   {.feature: "assumeSync".}
 else:
   import lame/private/errors
-import lame/[server, windowmanager]
+import lame/[server, windowindex, windowmanager]
 include ../src/lame/private/errorpragmas
 
 proc fit(size: int64, maximum: int32): int64 =
@@ -15,19 +15,20 @@ proc fit(size: int64, maximum: int32): int64 =
   else:
     min(size, int64(maximum))
 
-proc tile(manager: WindowManagerClient, state: WindowManagerState) {.lameRaises.} =
+proc tile(
+    manager: WindowManagerClient, state: WindowManagerState, index: WindowIndex
+) {.lameRaises.} =
   let area = state.workArea
   if state.locked or area.width < 1 or area.height < 1:
     return
   var windows = default(array[2, ManagedWindow])
-  for window in state.windows:
-    if window.parentId != 0:
-      continue
-    if windows[0].id == 0 or window.id < windows[0].id:
-      windows[1] = windows[0]
-      windows[0] = window
-    elif windows[1].id == 0 or window.id < windows[1].id:
-      windows[1] = window
+  var count = 0
+  for window in index.values:
+    if window.parentId == 0:
+      windows[count] = window
+      inc count
+      if count == windows.len:
+        break
   let split =
     if windows[1].id != 0:
       area.width div 2
@@ -53,13 +54,13 @@ proc main() {.lameRaises.} =
   let manager = connectWindowManager(paramStr(1))
   defer:
     manager.close()
-  var lastRevision = 0'u64
+  var index = default(WindowIndex)
+  var revision = 0'u64
   while true:
-    let state = manager.snapshot()
-    if lastRevision != state.revision:
-      manager.tile(state)
-      lastRevision = state.revision
-    sleep(100)
+    let state = manager.waitForChange(revision)
+    index = index.indexedWindows(state)
+    manager.tile(state, index)
+    revision = state.revision
 
 try:
   main()

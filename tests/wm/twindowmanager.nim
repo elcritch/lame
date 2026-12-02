@@ -6,8 +6,8 @@ else:
   import std/[nativesockets, posix, tempfiles, unittest]
   {.pragma: untypedTemplate.}
 
-import std/os
-import lame/[server, transport, windowmanager, wire]
+import std/[options, os]
+import lame/[server, transport, windowindex, windowmanager, wire]
 import lame/private/windowmanagerwire
 import ../fixtures/localclient
 include ../../src/lame/private/errorpragmas
@@ -54,10 +54,17 @@ proc closedByHost(fd: cint): bool =
   var octet = '\0'
   posix.read(fd, addr octet, 1) == 0
 
+proc sendRequest(fd: cint, data: string) =
+  fd.sendBytes("\0\0\0" & char(data.len) & data)
+
+proc expectsNoReply(fd: cint): bool =
+  var status = TPollfd(fd: fd, events: POLLIN)
+  poll(addr status, 1, 0) == 0
+
 proc exchange(
     manager: WindowManagerHost, display: DisplayServer, fd: cint, request: string
 ): string =
-  fd.sendBytes("\0\0\0" & char(request.len) & request)
+  fd.sendRequest(request)
   manager.step(display)
   fd.readReply()
 
@@ -127,17 +134,20 @@ suite "Private window manager":
   test "CBOR commands require the version, shape, and full frame":
     try:
       check encodeStateRequest() == "\x82\x01\x00"
+      check encodeWaitRequest(10) == "\x83\x01\x02\x0a"
+      check decodeManagerCommand(encodeWaitRequest(10)) ==
+        ManagerCommand(kind: waitForState, revision: 10)
       let rect = Rect(x: -1, y: 1, width: 3, height: 2)
       let encoded = encodePlacementRequest(1, 2, rect)
       check encoded == "\x85\x01\x01\x01\x02\x84\x20\x01\x03\x02"
       check decodeManagerCommand(encoded) ==
-        ManagerCommand(placement: true, revision: 1, id: 2, bounds: rect)
+        ManagerCommand(kind: requestPlacement, revision: 1, id: 2, bounds: rect)
       check encodePlacementStatus(placementLocked) == "\x83\x01\x01\x03"
     except CborException as error:
       quit error.msg, 1
     for malformed in [
       "\x82\x02\x00", "\x82\x01\x00\x00", "\x85\x01\x01", "\x82\x01\x03",
-      "\x9f\x01\x00\xff",
+      "\x9f\x01\x00\xff", "\x82\x01\x02", "\x83\x01\x02\x20",
     ]:
       expect CborException:
         discard decodeManagerCommand(malformed)
@@ -249,3 +259,99 @@ suite "Private window manager":
       let hidden =
         decodeManagerState(manager.exchange(display, fd, encodeStateRequest()))
       check hidden.locked and hidden.windows.len == 0 and hidden.workArea == Rect()
+
+  test "a watch coalesces changes and ignores unrelated display activity":
+    withManager:
+      let fd = connectManager(managerPath)
+      defer:
+        discard posix.close(fd)
+      let initial =
+        decodeManagerState(manager.exchange(display, fd, encodeWaitRequest(0)))
+      fd.sendRequest(encodeWaitRequest(initial.revision))
+      manager.step(display)
+      check fd.expectsNoReply()
+      peer.request(6, 6)
+      peer.exchange(display)
+      manager.step(display)
+      check fd.expectsNoReply()
+      for value in ["intermediate", "latest"]:
+        var title = initWireMessage(8, 2)
+        title.addString(value)
+        title.finishMessage()
+        peer.enqueue(title.bytes)
+      peer.exchange(display)
+      manager.step(display)
+      let renamed = decodeManagerState(fd.readReply())
+      check renamed.revision > initial.revision and renamed.windows[0].title == "latest"
+      display.setOutputMode(16, 10, 60_000)
+      let resized = decodeManagerState(
+        manager.exchange(display, fd, encodeWaitRequest(renamed.revision))
+      )
+      check resized.workArea == Rect(width: 16, height: 10)
+      let stale = decodeManagerState(
+        manager.exchange(display, fd, encodeWaitRequest(initial.revision))
+      )
+      check stale == resized
+      fd.sendRequest(encodeWaitRequest(resized.revision))
+      manager.step(display)
+      check fd.expectsNoReply()
+      peer.request(6, 1, [0'u32, 0, 0])
+      peer.request(6, 6)
+      peer.exchange(display)
+      manager.step(display)
+      check decodeManagerState(fd.readReply()).windows.len == 0
+
+  test "a pending watch wakes on lock and unlock and releases a disconnected manager":
+    withManager:
+      let fd = connectManager(managerPath)
+      let initial =
+        decodeManagerState(manager.exchange(display, fd, encodeStateRequest()))
+      fd.sendRequest(encodeWaitRequest(initial.revision))
+      manager.step(display)
+      let locker = display.connectLocker()
+      defer:
+        locker.close()
+      locker.request(3, 1, [4'u32])
+      locker.exchange(display)
+      manager.step(display)
+      let hidden = decodeManagerState(fd.readReply())
+      check hidden.locked and hidden.windows.len == 0 and hidden.workArea == Rect()
+      fd.sendRequest(encodeWaitRequest(hidden.revision))
+      manager.step(display)
+      display.confirmSessionLock(display.sessionLockFrame())
+      locker.exchange(display)
+      discard locker.event(4, 0)
+      manager.step(display)
+      check fd.expectsNoReply()
+      locker.request(4, 2)
+      locker.exchange(display)
+      manager.step(display)
+      let restored = decodeManagerState(fd.readReply())
+      check restored.revision > hidden.revision and restored.windows == initial.windows
+      fd.sendRequest(encodeWaitRequest(restored.revision))
+      manager.step(display)
+      discard posix.close(fd)
+      manager.step(display)
+      let replacement = connectManager(managerPath)
+      defer:
+        discard posix.close(replacement)
+      let fresh =
+        decodeManagerState(manager.exchange(display, replacement, encodeWaitRequest(1)))
+      check fresh.windows == initial.windows
+
+  test "an external policy can retain and update immutable window indexes":
+    var state = WindowManagerState(
+      windows:
+        @[ManagedWindow(id: 5, title: "five"), ManagedWindow(id: 2, title: "two")]
+    )
+    let original = default(WindowIndex).indexedWindows(state)
+    var ordered: seq[uint64] = @[]
+    for window in original.values:
+      ordered.add(window.id)
+    check ordered == @[2'u64, 5]
+    state.windows = @[ManagedWindow(id: 5, title: "updated"), ManagedWindow(id: 3)]
+    let updated = original.indexedWindows(state)
+    check updated.len == 2 and updated.get(2'u64).isNone
+    check updated.get(5'u64).get().title == "updated"
+    check original.get(5'u64).get().title == "five" and original.get(2'u64).isSome
+    check updated.indexedWindows(WindowManagerState(locked: true)).len == 0

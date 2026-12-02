@@ -5,6 +5,7 @@ srcDir = "src"
 
 requires "nim >= 2.2.12"
 requires "https://github.com/elcritch/cborious >= 0.7.2"
+requires "https://github.com/elcritch/thetos >= 0.11.0"
 
 when defined(macosx):
   # The local display test presents a frame in a native Cocoa window.

@@ -21,8 +21,8 @@ parent. Superseding a pending placement prevents an older acknowledgment
 from moving the window back. While the session is locked the inventory is
 empty and placement requests return false.
 
-Run `atlas --project:. rep atlas.lock` to fetch the tested Nimony-compatible cborious
-revision. A host can `import lame/windowcbor` and call
+Run `atlas --project:. rep atlas.lock` to fetch the pinned Nimony-compatible cborious and Thetos
+revisions. A host can `import lame/windowcbor` and call
 `encodeWindowInventory(display.managedWindows())`.
 `decodeWindowInventory(data)` reads the resulting array of canonical CBOR maps.
 Run `nimony c -r --outdir:build tests/wm/twindowcbor.nim` to check the round-trip.
@@ -48,16 +48,34 @@ build/lame-headless --window-manager-socket "$runtime/wm" "$runtime/wayland"
 
 In another terminal, set `runtime` to the printed directory and run
 `build/lame-tiler "$runtime/wm"`. Launch Wayland apps with
-`XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=wayland`. The tiler polls the
-snapshot, uses the primary output's logical work area, and splits it into two
+`XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=wayland`. The tiler waits for a changed snapshot, uses the primary output's
+logical work area, and splits it into two
 columns for the two oldest mapped windows without parents. One window gets the
 full work area. The tiler respects client size limits and can be exited and
 started again while the applications keep running.
 
 Embedders can `import lame/windowmanager`, call `openWindowManager(path)`, and
 call `manager.step(display)` after each `display.step()` with a short timeout.
-Close the endpoint with `manager.close()`. Managers can use
-`connectWindowManager(path)`, `snapshot()` and `place(revision, id, bounds)`.
+Close the endpoint with `manager.close()`. Managers can use `connectWindowManager(path)`, `snapshot()`,
+`waitForChange(revision)` and `place(revision, id, bounds)`. Pass zero on first
+connection to get the current state immediately. Subsequent waits block the
+manager until the host has a newer snapshot. Intermediate changes may coalesce.
+
+Nimony policies can import `lame/windowindex` to build a Thetos persistent
+sorted map of mapped windows. Keys are stable window IDs. Updating an index
+shares unchanged entries and preserves previous versions for layout comparisons.
+The sample tiler uses the ascending ID order to select its oldest root windows.
+The wire representation is ordinary CBOR and works with other languages.
+
+```nim
+var windows = default(WindowIndex)
+var revision = 0'u64
+while true:
+  let state = manager.waitForChange(revision)
+  windows = windows.indexedWindows(state)
+  # Apply the manager's layout policy using state.workArea and windows.values.
+  revision = state.revision
+```
 
 ### Private window manager protocol v1
 
@@ -65,11 +83,16 @@ Messages travel over a Unix stream socket. Each frame consists of an unsigned
 32-bit big-endian payload length and one definite-length CBOR array. Requests
 are limited to 128 bytes and replies to 4 MiB. Send one request at a time and
 read its reply before sending another. Each message starts with the version and
-opcode.
+opcode. A wait with zero, a stale revision, or a revision never issued on this
+connection returns current state immediately. A wait on the current revision
+completes on changes to window metadata, mapping, committed bounds, work area,
+or lock state. Unrelated repaints leave the wait pending. After a disconnect,
+a replacement manager can acquire the socket and request a fresh snapshot.
 
 | Direction | CBOR array | Meaning |
 | --- | --- | --- |
 | Manager to host | `[1, 0]` | Request a snapshot. |
+| Manager to host | `[1, 2, revision]` | Wait for a change to the last snapshot on this connection. The reply uses opcode 0. |
 | Host to manager | `[1, 0, revision, locked, workArea, windows]` | Current snapshot. `workArea` is `[x, y, width, height]` in global logical coordinates. `windows` is the canonical CBOR inventory described above. |
 | Manager to host | `[1, 1, revision, windowId, [x, y, width, height]]` | Request one placement using a revision from this connection. |
 | Host to manager | `[1, 1, status]` | `0` accepted, `1` stale revision, `2` unavailable window or geometry, `3` locked. |
@@ -86,10 +109,9 @@ effect when the client acknowledges its configure and commits its surface.
 While locked, the snapshot contains an empty inventory and a zero work area.
 Malformed frames and unsupported versions close the manager connection.
 
-Run the protocol and lock regressions with
-`nimony c -r --outdir:build tests/wm/twindowmanager.nim`. To check crash recovery
-with two Wayland terminals and their live PTYs, install Foot and run
-`python3 tests/wm/restart.py build/lame-headless build/lame-tiler`.
+After replaying the Atlas lock, install Foot and run `sh tools/check-window-manager.sh`
+to build both programs, run the protocol and lock tests, and verify that two
+Wayland terminals keep their PTYs when the tiler is restarted.
 
 ## Wayland client protocols
 
