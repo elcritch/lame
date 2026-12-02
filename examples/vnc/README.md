@@ -63,7 +63,7 @@ mkdir -p build/vnc
 vnc_cflags="$(pkg-config --cflags xkbcommon zlib)"
 vnc_libs="$(pkg-config --libs xkbcommon zlib)"
 nimony c -d:release --path:src --nimcache:build/vnc/cache \
-  --passC:"$vnc_cflags" --passL:"$vnc_libs" \
+  ${vnc_cflags:+--passC:"$vnc_cflags"} --passL:"$vnc_libs" \
   -o:build/vnc/headless-vnc examples/vnc/headless.nim
 
 runtime_dir="$(mktemp -d /tmp/lame-vnc.XXXXXX)"

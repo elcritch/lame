@@ -14,15 +14,19 @@ vnc_libs=$(pkg-config --libs xkbcommon zlib)
 viewer_cflags=$(pkg-config --cflags libvncclient)
 viewer_libs=$(pkg-config --libs libvncclient)
 mkdir -p "$build"
+set -- --passL:"$vnc_libs"
+if [ -n "$vnc_cflags" ]; then
+  set -- --passC:"$vnc_cflags" "$@"
+fi
 
 "$nimony" c -r --path:src --nimcache:"$build/cache" --outdir:"$build" \
   tests/vnc/trfbpixels.nim
 "$nimony" c --path:src --nimcache:"$build/cache" \
-  --passC:"$vnc_cflags" --passL:"$vnc_libs" -o:"$build/tvnc" tests/vnc/tvnc.nim
+  "$@" -o:"$build/tvnc" tests/vnc/tvnc.nim
 "$nimony" c --path:src --nimcache:"$build/cache" \
-  --passC:"$vnc_cflags" --passL:"$vnc_libs" -o:"$build/headless-vnc" examples/vnc/headless.nim
+  "$@" -o:"$build/headless-vnc" examples/vnc/headless.nim
 "$nimony" c --path:src --nimcache:"$build/cache" \
-  --passC:"$vnc_cflags" --passL:"$vnc_libs" -o:"$build/seat-control" tests/vnc/seat_control.nim
+  "$@" -o:"$build/seat-control" tests/vnc/seat_control.nim
 "$nimony" c --path:src --nimcache:"$build/cache" \
   -o:"$build/wayland-app" tests/vnc/wayland_app.nim
 
