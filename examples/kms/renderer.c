@@ -45,6 +45,7 @@ struct lame_renderer {
   GLuint read_fbo;
   struct lame_image *cursor;
   int width, height;
+  struct lame_damage clip;
   unsigned references;
   struct lame_dmabuf_format formats[max_formats];
   int format_count, format_table;
@@ -376,11 +377,12 @@ struct lame_renderer *lame_renderer_create(int card) {
   glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
   glGenFramebuffers(1, &renderer->read_fbo);
 
-  uint32_t cursor[16 * 8];
-  for (int y = 0; y < 16; y++)
-    for (int x = 0; x < 8; x++)
-      cursor[y * 8 + x] = lame_cursor_pixel(x, y);
-  renderer->cursor = allocate_image(cursor, 8, 16);
+  const int w = LAME_NATIVE_CURSOR_WIDTH, h = LAME_NATIVE_CURSOR_HEIGHT;
+  uint32_t cursor[LAME_NATIVE_CURSOR_WIDTH * LAME_NATIVE_CURSOR_HEIGHT];
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+      cursor[y * w + x] = lame_cursor_pixel(x, y);
+  renderer->cursor = allocate_image(cursor, w, h);
   if (!renderer->cursor)
     goto failed;
   host_channels(renderer->cursor);
@@ -504,8 +506,10 @@ static bool attach_image(GLuint fbo, const struct lame_image *image) {
 static void begin_draw(struct lame_renderer *renderer, GLuint fbo, int width, int height) {
   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
   glViewport(0, 0, width, height);
+  glDisable(GL_SCISSOR_TEST);
   renderer->width = width;
   renderer->height = height;
+  renderer->clip = (struct lame_damage){.width = width, .height = height};
 }
 
 struct lame_image *lame_renderer_snapshot(struct lame_renderer *renderer,
@@ -647,11 +651,25 @@ void lame_gpu_target_destroy(struct lame_gpu_target *target, int preserve) {
 }
 
 int lame_gpu_target_begin(struct lame_gpu_target *target) {
-  if (!make_current(target->renderer))
+  return lame_gpu_target_begin_damage(target, NULL);
+}
+
+int lame_gpu_target_begin_damage(struct lame_gpu_target *target, const struct lame_damage *damage) {
+  struct lame_renderer *renderer = target->renderer;
+  if (!make_current(renderer))
     return -1;
-  begin_draw(target->renderer, target->fbo, target->width, target->height);
-  glClearColor(0, 0, 0, 1);
-  glClear(GL_COLOR_BUFFER_BIT);
+  begin_draw(renderer, target->fbo, target->width, target->height);
+  if (damage)
+    renderer->clip = *damage;
+  if (renderer->clip.width > 0 && renderer->clip.height > 0) {
+    if (renderer->clip.width != renderer->width || renderer->clip.height != renderer->height) {
+      // The vertices already map logical y=0 to GL's bottom row.
+      glScissor(renderer->clip.x, renderer->clip.y, renderer->clip.width, renderer->clip.height);
+      glEnable(GL_SCISSOR_TEST);
+    }
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+  }
   glEnable(GL_BLEND);
   return 0;
 }
@@ -677,7 +695,9 @@ void lame_renderer_draw_surface(struct lame_renderer *renderer, const struct lam
   if (width <= 0 || height <= 0 || opacity == 0)
     return;
   int64_t right = x + width, bottom = y + height;
-  if (right <= 0 || bottom <= 0 || x >= renderer->width || y >= renderer->height)
+  struct lame_damage clip = renderer->clip;
+  if (clip.width <= 0 || clip.height <= 0 || right <= clip.x || bottom <= clip.y ||
+      x >= clip.x + clip.width || y >= clip.y + clip.height)
     return;
   double adjust = 0;
   if (source_width <= 0) {
@@ -720,10 +740,14 @@ void lame_renderer_draw(struct lame_renderer *renderer, const struct lame_image 
 
 int lame_gpu_target_end(struct lame_gpu_target *target, int cursor_x, int cursor_y) {
   struct lame_renderer *renderer = target->renderer;
-  if (cursor_x >= 0 && cursor_y >= 0)
-    lame_renderer_draw(renderer, renderer->cursor, cursor_x, cursor_y, 8, 16, 1, 0);
-  // Complete writes before handing this BO to legacy KMS page flip.
-  glFinish();
+  if (renderer->clip.width > 0 && renderer->clip.height > 0) {
+    if (cursor_x >= 0 && cursor_y >= 0)
+      lame_renderer_draw(renderer, renderer->cursor, cursor_x, cursor_y,
+                         LAME_NATIVE_CURSOR_WIDTH, LAME_NATIVE_CURSOR_HEIGHT, 1, 0);
+    glDisable(GL_SCISSOR_TEST);
+    // Complete writes before handing this BO to legacy KMS page flip.
+    glFinish();
+  }
   if (glGetError() == GL_NO_ERROR)
     return 0;
   errno = EIO;

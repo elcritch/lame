@@ -42,6 +42,13 @@ printf '\nRunning the KMS lifecycle test\n'
 "$build/test-kms-output"
 LAME_MOCK_REALTIME_TIMESTAMP=1 "$build/test-kms-output"
 
+printf '\nTesting GPU scanout damage across rotating buffers\n'
+# shellcheck disable=SC2086
+"$cc" -std=gnu17 -Wall -Wextra -Werror -DLAME_GPU $kms_cflags -Iexamples/kms \
+  examples/kms/output.c tests/kms/mock_drm.c tests/kms/test_gpu_damage.c \
+  $kms_libs -o "$build/test-kms-gpu-damage"
+"$build/test-kms-gpu-damage"
+
 printf '\nBuilding the GPU renderer test\n'
 # Running this test requires access to a DRM device with a GBM/EGL renderer.
 # shellcheck disable=SC2086

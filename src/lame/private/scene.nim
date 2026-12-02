@@ -38,6 +38,10 @@ type
     source*: Rect # In 24.8 fixed-point units after buffer transform and scale.
     width*, height*: int32
 
+  SurfaceDamage* = object
+    surface*, buffer*: Rect
+    full*: bool
+
   IdleInhibition* = ref object
     count*: int
 
@@ -97,6 +101,7 @@ type
     lockClient*, lockFrame*: uint64
     lockLayer*: Layer
     revision*: uint64
+    damage: Rect
     manageWindows*, enableIdleInhibit*, idleNotificationsEnabled*: bool
     presentationEnabled*: bool
     relativePointerEnabled*, pointerConstraintsEnabled*, textInputEnabled*: bool
@@ -112,8 +117,36 @@ const
   maxSceneBytes = 2 * MaxShmFrameBytes
   FixedUnit* = 256
 
+func width*(scene: Scene): int32 {.inline.} =
+  scene.output.logicalWidth
+
+func height*(scene: Scene): int32 {.inline.} =
+  scene.output.logicalHeight
+
+func outputBounds(scene: Scene): Rect =
+  Rect(width: scene.width, height: scene.height)
+
+proc addDamage*(bounds: var Rect, damage: Rect) =
+  if damage.width > 0 and damage.height > 0:
+    if bounds.width == 0 or bounds.height == 0:
+      bounds = damage
+    else:
+      let x = min(bounds.x, damage.x)
+      let y = min(bounds.y, damage.y)
+      bounds = Rect(
+        x: x,
+        y: y,
+        width: max(bounds.x + bounds.width, damage.x + damage.width) - x,
+        height: max(bounds.y + bounds.height, damage.y + damage.height) - y,
+      )
+
 proc markChanged*(scene: Scene) =
   inc scene.revision
+  scene.damage = scene.outputBounds()
+
+proc takeDamage*(scene: Scene): Rect =
+  result = scene.damage
+  scene.damage = Rect()
 
 proc sessionLockChanged*(scene: Scene) =
   scene.markChanged()
@@ -191,6 +224,66 @@ func surfaceDimensions*(layer: Layer): tuple[width, height: int] =
   let scale = int(layer.scale)
   (transformedWidth div scale, transformedHeight div scale)
 
+func hasDamage*(damage: SurfaceDamage): bool =
+  damage.full or damage.surface.width > 0 or damage.buffer.width > 0
+
+func bufferDamage(layer: Layer, damage: Rect, bounds: Rect): Rect =
+  let (width, height) = layer.bufferDimensions()
+  let (w, h) = (int64(width), int64(height))
+  let area = intersect(damage, Rect(width: w, height: h))
+  if area.width == 0 or area.height == 0:
+    return Rect()
+  if layer.viewport.width > 0 or layer.viewport.source.width > 0:
+    return bounds
+
+  # Invert the transform used when sampling the buffer, in edge coordinates.
+  let (x, y) = (area.x, area.y)
+  let (right, bottom) = (x + area.width, y + area.height)
+  let (left, top, endX, endY) =
+    case layer.transform
+    of 1:
+      (h - bottom, x, h - y, right)
+    of 2:
+      (w - right, h - bottom, w - x, h - y)
+    of 3:
+      (y, w - right, bottom, w - x)
+    of 4:
+      (w - right, y, w - x, bottom)
+    of 5:
+      (y, x, bottom, right)
+    of 6:
+      (x, h - bottom, right, h - y)
+    of 7:
+      (h - bottom, w - right, h - y, w - x)
+    else:
+      (x, y, right, bottom)
+  let scale = int64(layer.scale)
+  let dx = left div scale
+  let dy = top div scale
+  Rect(
+    x: dx,
+    y: dy,
+    width: (endX + scale - 1) div scale - dx,
+    height: (endY + scale - 1) div scale - dy,
+  )
+
+proc markSurfaceChanged*(scene: Scene, layer: Layer, damage: SurfaceDamage) =
+  let (width, height) = layer.surfaceDimensions()
+  let bounds = Rect(width: width, height: height)
+  var dirty = bounds
+  if damage.hasDamage() and not damage.full:
+    var surface = damage.surface
+    surface.x -= layer.x - layer.originX
+    surface.y -= layer.y - layer.originY
+    dirty = intersect(surface, bounds)
+    dirty.addDamage(layer.bufferDamage(damage.buffer, bounds))
+  dirty.x += layer.x
+  dirty.y += layer.y
+  let visible = intersect(dirty, scene.outputBounds())
+  if visible.width > 0 and visible.height > 0:
+    inc scene.revision
+    scene.damage.addDamage(visible)
+
 func sourcePixels(layer: Layer, width, height: int): Rect =
   # Keep crop coordinates precise in transformed buffer pixels, before normalizing for GLES.
   let source = layer.viewport.source
@@ -230,8 +323,6 @@ proc storeFrame*(scene: Scene, current: var Layer, frame: sink ShmFrame): bool =
     frame.pixels = @[]
   if current == nil:
     current = Layer()
-  elif current.visible():
-    scene.markChanged()
   current.frame = frame
   current.image = image
   scene.bytes = retainedBytes + bytes
@@ -261,21 +352,10 @@ proc storeImage*(scene: Scene, current: var Layer, image: RenderImage): bool =
 
   if current == nil:
     current = Layer()
-  elif current.visible():
-    scene.markChanged()
   current.frame = ShmFrame(width: width, height: height)
   current.image = image
   scene.bytes = retainedBytes + bytes
   true
-
-func width*(scene: Scene): int32 {.inline.} =
-  scene.output.logicalWidth
-
-func height*(scene: Scene): int32 {.inline.} =
-  scene.output.logicalHeight
-
-func outputBounds(scene: Scene): Rect =
-  Rect(width: scene.width, height: scene.height)
 
 func workArea*(scene: Scene): Rect =
   if scene.hasWorkArea:
@@ -703,6 +783,15 @@ func cursorPosition(scene: Scene): tuple[x, y: int64] =
     scene.cursorX - scene.cursorHotspotX + scene.cursorOffsetX,
     scene.cursorY - scene.cursorHotspotY + scene.cursorOffsetY,
   )
+
+func cursorBounds*(scene: Scene): Rect =
+  let layer = scene.cursorLayer
+  if scene.showsCursor() and layer != nil and layer.opacity != 0:
+    let (x, y) = scene.cursorPosition()
+    let (width, height) = layer.surfaceDimensions()
+    intersect(Rect(x: x, y: y, width: width, height: height), scene.outputBounds())
+  else:
+    Rect()
 
 func accepts*(region: InputRegion, x, y: int64): bool =
   if region == nil:

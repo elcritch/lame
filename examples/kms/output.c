@@ -23,6 +23,7 @@ struct scanout {
   void *map;
 #ifdef LAME_GPU
   struct lame_gpu_target *gpu;
+  struct lame_damage damage;
 #endif
 };
 
@@ -36,6 +37,9 @@ struct lame_output {
   int saved_count;
   struct scanout buffers[2];
   struct lame_renderer *renderer;
+#ifdef LAME_GPU
+  int cursor_x, cursor_y;
+#endif
   unsigned front;
   uint64_t flips, sequence;
   int timestamp_clock;
@@ -71,6 +75,7 @@ static int create_buffer(const struct lame_output *output, const drmModeModeInfo
     if (!buffer->gpu)
       return -1;
     buffer->fb = lame_gpu_target_fb(buffer->gpu);
+    buffer->damage = (struct lame_damage){.width = mode->hdisplay, .height = mode->vdisplay};
     return 0;
   }
 #endif
@@ -292,6 +297,9 @@ static int install_mode(struct lame_output *output, drmModeModeInfo *mode, bool 
     output->buffers[i] = candidate[i];
   }
   output->front = 0;
+#ifdef LAME_GPU
+  output->cursor_x = output->cursor_y = -1;
+#endif
   output->mode = *mode;
   output->powered = power;
   output->modeset |= power;
@@ -525,6 +533,19 @@ bool lame_output_powered(const struct lame_output *output) {
   return output && output->powered;
 }
 
+static void invalidate_scanout(struct lame_output *output) {
+#ifdef LAME_GPU
+  if (output->renderer) {
+    for (unsigned i = 0; i < 2; i++)
+      output->buffers[i].damage = (struct lame_damage){
+        .width = output->mode.hdisplay, .height = output->mode.vdisplay,
+      };
+  }
+#else
+  (void)output;
+#endif
+}
+
 int lame_output_set_power(struct lame_output *output, bool power) {
   if (output->powered == power)
     return 0;
@@ -535,6 +556,7 @@ int lame_output_set_power(struct lame_output *output, bool power) {
   if (power) {
     if (set_crtc(output, output->buffers[output->front].fb, &output->mode) < 0)
       return -1;
+    invalidate_scanout(output);
   } else if (drmModeSetCrtc(output->fd, output->crtc, 0, 0, 0, NULL, 0, NULL) < 0) {
     return -1;
   }
@@ -561,6 +583,7 @@ int lame_output_resume(struct lame_output *output) {
   } else if (output->powered) {
     if (set_crtc(output, output->buffers[output->front].fb, &output->mode) < 0)
       return -1;
+    invalidate_scanout(output);
   } else if (lame_output_set_power(output, true) < 0) {
     return -1;
   }
@@ -771,23 +794,67 @@ static int flip(struct lame_output *output, const struct scanout *buffer) {
 }
 
 #ifdef LAME_GPU
-int lame_output_begin_gpu(struct lame_output *output) {
+static void add_damage(struct lame_damage *bounds, struct lame_damage damage,
+                       int width, int height) {
+  int x = damage.x < 0 ? 0 : damage.x;
+  int y = damage.y < 0 ? 0 : damage.y;
+  int64_t right = (int64_t)damage.x + damage.width;
+  int64_t bottom = (int64_t)damage.y + damage.height;
+  if (right > width)
+    right = width;
+  if (bottom > height)
+    bottom = height;
+  if (right <= x || bottom <= y)
+    return;
+  if (bounds->width > 0) {
+    int old_right = bounds->x + bounds->width;
+    int old_bottom = bounds->y + bounds->height;
+    x = x < bounds->x ? x : bounds->x;
+    y = y < bounds->y ? y : bounds->y;
+    right = right > old_right ? right : old_right;
+    bottom = bottom > old_bottom ? bottom : old_bottom;
+  }
+  *bounds = (struct lame_damage){x, y, right - x, bottom - y};
+}
+
+int lame_output_begin_gpu(struct lame_output *output, struct lame_damage *damage,
+                          int cursor_x, int cursor_y) {
   if (!lame_output_can_present(output) || !output->renderer) {
     errno = EBUSY;
     return -1;
   }
-  return lame_gpu_target_begin(output->buffers[output->front ^ 1].gpu);
+  int width = output->mode.hdisplay, height = output->mode.vdisplay;
+  struct lame_damage changes = {0};
+  add_damage(&changes, *damage, width, height);
+  if (cursor_x != output->cursor_x || cursor_y != output->cursor_y) {
+    const int w = LAME_NATIVE_CURSOR_WIDTH, h = LAME_NATIVE_CURSOR_HEIGHT;
+    if (output->cursor_x >= 0 && output->cursor_y >= 0)
+      add_damage(&changes, (struct lame_damage){output->cursor_x, output->cursor_y, w, h},
+                 width, height);
+    if (cursor_x >= 0 && cursor_y >= 0)
+      add_damage(&changes, (struct lame_damage){cursor_x, cursor_y, w, h}, width, height);
+    output->cursor_x = cursor_x;
+    output->cursor_y = cursor_y;
+  }
+  // Both scanout buffers miss this scene change until rendered individually.
+  for (unsigned i = 0; i < 2; i++)
+    add_damage(&output->buffers[i].damage, changes, width, height);
+  struct scanout *buffer = &output->buffers[output->front ^ 1];
+  *damage = buffer->damage;
+  return lame_gpu_target_begin_damage(buffer->gpu, damage);
 }
 
-int lame_output_present_gpu(struct lame_output *output, int cursor_x, int cursor_y) {
+int lame_output_present_gpu(struct lame_output *output) {
   if (!lame_output_can_present(output) || !output->renderer) {
     errno = EBUSY;
     return -1;
   }
   struct scanout *buffer = &output->buffers[output->front ^ 1];
-  if (lame_gpu_target_end(buffer->gpu, cursor_x, cursor_y) < 0)
+  if (lame_gpu_target_end(buffer->gpu, output->cursor_x, output->cursor_y) < 0 ||
+      flip(output, buffer) < 0)
     return -1;
-  return flip(output, buffer);
+  buffer->damage = (struct lame_damage){0};
+  return 0;
 }
 #endif
 

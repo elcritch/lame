@@ -201,6 +201,9 @@ buffers for DRM scanout. It advertises `zwp_linux_dmabuf_v1` v5 when the rendere
 import client buffers. It selects CPU rendering if GPU initialization fails at
 startup. The output presents when the scene, cursor, or KMS configuration changes
 and can deliver frame callbacks to idle clients without forcing a page flip.
+The GPU backend tracks surface and cursor damage for each scanout buffer. It
+redraws only the affected area for content updates and cursor motion. Changes to
+scene geometry, stacking, and output configuration trigger a full redraw.
 
 In a Linux guest with a VirtIO GPU, the standalone compositor presented changing
 frames at 1280×800 and delivered evdev pointer motion and key events to a client.
@@ -220,6 +223,18 @@ cc -std=gnu17 -Wall -Wextra -Werror $(pkg-config --cflags libseat libdrm libinpu
   tests/kms/mock_drm.c tests/kms/test_live_output.c \
   $(pkg-config --libs libseat libdrm libinput xkbcommon) -o build/test-kms-output
 build/test-kms-output
+```
+
+On a host with a GBM/EGL render device, the GPU regression test can also measure
+4K redraw and DMA-BUF snapshot times without changing the display mode. It
+alternates two scanout targets and reports median and p95 rendering times.
+
+```sh
+mkdir -p build
+cc -std=gnu17 -O2 -Wall -Wextra -Werror $(pkg-config --cflags libdrm gbm egl glesv2) \
+  -Iexamples examples/kms/renderer.c tests/kms/test_gpu_renderer.c \
+  $(pkg-config --libs libdrm gbm egl glesv2) -o build/test-gpu-renderer
+build/test-gpu-renderer /dev/dri/card0 --benchmark-4k
 ```
 
 ## Try experimental xdg-shell

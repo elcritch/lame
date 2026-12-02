@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "presentation.h"
 #include "cursor.h"
+#include "damage.h"
 
 struct lame_session;
 struct lame_renderer;
@@ -59,8 +60,9 @@ int lame_session_presentation_pending(const struct lame_session *session);
 int lame_session_take_presentation(struct lame_session *session, struct lame_presentation_sample *sample);
 #ifdef LAME_GPU
 struct lame_renderer *lame_session_renderer(const struct lame_session *session);
-int lame_session_begin_gpu(struct lame_session *session);
-int lame_session_present_gpu(struct lame_session *session, int cursor_x, int cursor_y);
+int lame_session_begin_gpu(struct lame_session *session, struct lame_damage *damage,
+                           int cursor_x, int cursor_y);
+int lame_session_present_gpu(struct lame_session *session);
 #endif
 int lame_session_present(struct lame_session *session, const uint32_t *pixels,
                          int cursor_x, int cursor_y);
