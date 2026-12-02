@@ -39,6 +39,7 @@ struct lame_renderer {
   struct gbm_device *gbm;
   EGLDisplay display;
   EGLContext context;
+  bool fence_sync;
   PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target;
   GLuint program;
   GLint channels, opacity;
@@ -373,6 +374,7 @@ struct lame_renderer *lame_renderer_create(int card) {
   if (renderer->display == EGL_NO_DISPLAY || !eglInitialize(renderer->display, NULL, NULL))
     goto failed;
   const char *ext = eglQueryString(renderer->display, EGL_EXTENSIONS);
+  renderer->fence_sync = has_extension(ext, "EGL_KHR_fence_sync");
   if (!has_extension(ext, "EGL_EXT_image_dma_buf_import") ||
       !has_extension(ext, "EGL_EXT_image_dma_buf_import_modifiers") ||
       !has_extension(ext, "EGL_KHR_no_config_context") ||
@@ -536,8 +538,11 @@ static void begin_draw(struct lame_renderer *renderer, GLuint fbo, int width, in
   renderer->clip = (struct lame_damage){.width = width, .height = height};
 }
 
-struct lame_image *lame_renderer_snapshot(struct lame_renderer *renderer,
-                                          struct lame_image *image, int32_t width, int32_t height) {
+struct lame_image *lame_renderer_snapshot_fenced(struct lame_renderer *renderer,
+                                                 struct lame_image *image, int32_t width,
+                                                 int32_t height, void **fence) {
+  if (fence)
+    *fence = NULL;
   if (!make_current(renderer))
     return NULL;
   struct lame_image *copy = allocate_image(NULL, width, height);
@@ -550,15 +555,35 @@ struct lame_image *lame_renderer_snapshot(struct lame_renderer *renderer,
   begin_draw(renderer, renderer->read_fbo, width, height);
   glDisable(GL_BLEND);
   lame_renderer_draw(renderer, image, 0, 0, width, height, 1, 0);
-  // A wl_buffer release lets the producer immediately overwrite its DMA-BUF.
-  glFinish();
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
   if (glGetError() != GL_NO_ERROR) {
     lame_renderer_delete(renderer, copy);
     errno = EIO;
     return NULL;
   }
+  if (fence && renderer->fence_sync)
+    *fence = eglCreateSync(renderer->display, EGL_SYNC_FENCE, NULL);
+  if (fence && *fence)
+    glFlush();
+  else
+    glFinish();
   return retain_image(renderer, copy);
+}
+
+struct lame_image *lame_renderer_snapshot(struct lame_renderer *renderer,
+                                          struct lame_image *image, int32_t width, int32_t height) {
+  return lame_renderer_snapshot_fenced(renderer, image, width, height, NULL);
+}
+
+int lame_renderer_fence_ready(struct lame_renderer *renderer, void *fence) {
+  EGLint status = eglClientWaitSync(renderer->display, fence, 0, 0);
+  if (status == EGL_CONDITION_SATISFIED)
+    return 1;
+  return status == EGL_TIMEOUT_EXPIRED ? 0 : -1;
+}
+
+void lame_renderer_destroy_fence(struct lame_renderer *renderer, void *fence) {
+  eglDestroySync(renderer->display, fence);
 }
 
 struct lame_gpu_target *lame_gpu_target_create(struct lame_renderer *renderer, int card,

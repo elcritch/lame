@@ -139,6 +139,7 @@ type
     of buffer:
       storage: ShmBuffer
       dmaImage: RenderImage
+      pendingReads: int
       dmaInverted: bool
       singlePixel: Option[uint32]
     of dmaBufParams:
@@ -264,6 +265,11 @@ type
     exports: Table[string, Resource]
     suspensionChanged*: bool
 
+  BufferCopy = object
+    source: Resource
+    fence: pointer
+    bytes: int
+
   Client* = ref object
     id: uint64
     nextObject, nextServerObject, configureSerial: uint32
@@ -292,6 +298,7 @@ type
     textInputAdvertised: bool
     idleNotifications: seq[Resource]
     nextSelectionSerial, pendingDmaBufPlanes: int
+    bufferCopies: seq[BufferCopy]
 
 when defined(nimony):
   type ProtocolError = ref object of LameError
@@ -820,8 +827,46 @@ proc hideSubsurfaces(c: Client, core: Resource) {.lameRaises.} =
       c.hideSubsurfaces(child)
 
 proc releaseBuffer(c: Client, attached: Resource) {.lameRaises.} =
-  if attached != nil and c.objects.getOrDefault(attached.id) == attached:
+  if attached != nil and attached.pendingReads == 0 and
+      c.objects.getOrDefault(attached.id) == attached:
     c.send encodeWlBufferRelease(attached.id)
+
+func hasBufferCopies*(c: Client): bool =
+  c.bufferCopies.len > 0
+
+proc retireCopy(c: Client, index: int) =
+  let copy = c.bufferCopies[index]
+  c.scene.renderer.dmaBuf.destroyFence(c.scene.renderer.context, copy.fence)
+  dec copy.source.pendingReads
+  dec c.scene.pendingCopies
+  c.scene.pendingCopyBytes -= copy.bytes
+  c.bufferCopies.delete(index)
+
+proc pollBufferCopies(c: Client) {.lameRaises.} =
+  for i in countdown(c.bufferCopies.high, 0):
+    let copy = c.bufferCopies[i]
+    let ready = c.scene.renderer.dmaBuf.fenceReady(c.scene.renderer.context, copy.fence)
+    if ready < 0:
+      failWire("unable to verify DMA-BUF copy completion")
+    if ready > 0:
+      c.retireCopy(i)
+      c.releaseBuffer(copy.source)
+
+proc copyBuffer(c: Client, attached: Resource): RenderImage =
+  let renderer = c.scene.renderer
+  let (width, height) = attached.dmaImage.dimensions()
+  let bytes = width * height * 4
+  if renderer.dmaBuf.snapshotFenced == nil or renderer.dmaBuf.fenceReady == nil or
+      renderer.dmaBuf.destroyFence == nil or c.scene.pendingCopies >= 64 or
+      bytes > MaxShmFrameBytes - c.scene.pendingCopyBytes:
+    return renderer.snapshotFrame(attached.dmaImage)
+  var fence: pointer = nil
+  result = renderer.snapshotFencedFrame(attached.dmaImage, fence)
+  if fence != nil:
+    c.bufferCopies.add(BufferCopy(source: attached, fence: fence, bytes: bytes))
+    inc attached.pendingReads
+    inc c.scene.pendingCopies
+    c.scene.pendingCopyBytes += bytes
 
 func attachmentDimensions(attached: Resource): tuple[width, height: int] =
   if attached == nil:
@@ -976,7 +1021,7 @@ proc applySurfaceState(
     # A client may destroy a buffer after attach and reuse its numeric ID.
     if attached.dmaImage != nil:
       let renderer = c.scene.renderer
-      let image = renderer.snapshotFrame(attached.dmaImage)
+      let image = c.copyBuffer(attached)
       if image == nil or not c.scene.storeImage(core.layer, image):
         fail(1, 2, "unable to allocate the committed GPU surface")
       if changes.observer != nil:
@@ -2174,6 +2219,8 @@ proc clearDmaBufPlanes(c: Client, params: DmaBufParams) =
   c.scene.pendingDmaBufPlanes -= closed
 
 proc clearOwnedResources(c: Client) =
+  for i in countdown(c.bufferCopies.high, 0):
+    c.retireCopy(i)
   let cursor = c.scene.cursorSurface
   if cursor != nil and cursor.clientId == c.id:
     c.scene.setCursorShape(1)
@@ -4590,6 +4637,7 @@ proc service*(c: Client, readable: bool, onCommit: CommitHandler): bool =
   try:
     if not c.closing:
       try:
+        c.pollBufferCopies()
         if readable and not c.eof and not c.bufferedWork:
           c.eof = not c.transport.readAvailable()
         c.dispatchAvailable(onCommit)

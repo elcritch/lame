@@ -106,7 +106,7 @@ type
     pointerGesturesVersion*: uint32
     presentationClock*: uint32
     renderer*: Renderer
-    pendingDmaBufPlanes*: int
+    pendingDmaBufPlanes*, pendingCopies*, pendingCopyBytes*: int
     nextWindow, modalSurfaces: int
     bytes: int
     layers, dragLayers: seq[Layer]

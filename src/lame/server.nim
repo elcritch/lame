@@ -273,6 +273,8 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
       events = events or POLLOUT
     if c.bufferedWork and not c.closing:
       timeout = 0
+    if c.hasBufferCopies and (timeout < 0 or timeout > 4):
+      timeout = 4
     timeout = c.idlePollTimeout(now, timeout)
     polls[i + 1] = TPollfd(fd: c.transport.socketFd, events: events)
   if systemPosix.poll(addr polls[0], Tnfds(polls.len), timeout) < 0:
@@ -288,7 +290,7 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   for i in countdown(server.clients.high, 0):
     let c = server.clients[i]
     let events = polls[i + 1].revents
-    if events == 0 and not c.bufferedWork:
+    if events == 0 and not c.bufferedWork and not c.hasBufferCopies:
       continue
     let readable = (events and (POLLIN or POLLHUP)) != 0
     let keep = (events and (POLLERR or POLLNVAL)) == 0 and c.service(readable, onCommit)
