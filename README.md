@@ -336,9 +336,9 @@ cc -std=gnu17 -O2 -Wall -Wextra -Werror $(pkg-config --cflags libdrm gbm egl gle
 build/test-gpu-renderer /dev/dri/card0 --benchmark-4k
 ```
 
-### Repeat the FreeBSD physical display and terminal checks
+### Repeat the physical display and terminal checks
 
-Run the harness from a separate login as the ordinary user who owns the active
+On FreeBSD or Linux, run the harness from a separate login as the user who owns the active
 Wayland desktop. It needs Python 3.8 or later, seatd, `wayland-info`, Foot,
 Alacritty, and working noninteractive `sudo` for the console and controlled
 evdev helper. Select two unused VTs with getty at the login prompt. The harness
@@ -373,6 +373,10 @@ python3 -B tests/real-apps/physical.py \
   --initial-mode 1920x1080@60 --alternate-mode 3840x2160@60 \
   --logs build/physical-smoke
 ```
+
+On Linux the console defaults to `/dev/tty0`. Use VTs with an idle getty
+and select the seatd socket and evdev paths on that machine. The recorded
+physical runs below used FreeBSD. The Linux helper was cross-compiled for amd64.
 
 The command above checks the current desktop, spare VTs, and named devices.
 Repeat it with `--run` to hand off the display to LAME. The harness tests mode

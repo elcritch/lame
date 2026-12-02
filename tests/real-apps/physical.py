@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Foot and Alacritty across FreeBSD DRM/KMS transitions on spare VTs."""
+"""Exercise Foot and Alacritty across Linux or FreeBSD DRM/KMS transitions on spare VTs."""
 
 import argparse
 import fcntl
@@ -32,19 +32,28 @@ def write_json(path, value):
 def console_vt(args, number=None):
   # SSH stdin cannot service VT ioctls. The explicit console device is used for
   # both queries and switches, and timeout also bounds a stalled sudo child.
-  command = ["sudo", "-n", "/usr/bin/timeout", "-k", "2", "4", "/bin/sh", "-c",
-             'console=$1; shift; exec /usr/sbin/vidcontrol "$@" < "$console"',
-             "vidcontrol", args.console_device]
+  command = ["sudo", "-n", "/usr/bin/timeout", "-k", "2", "4"]
+  if platform.system() == "Linux":
+    command += [args.evdev_input, args.console_device]
+    query, switch = ["active"], ["switch"]
+  else:
+    command += ["/bin/sh", "-c", 'console=$1; shift; exec /usr/sbin/vidcontrol "$@" < "$console"',
+                "vidcontrol", args.console_device]
+    query, switch = ["-i", "active"], ["-s"]
   if number is None:
-    return int(subprocess.check_output([*command, "-i", "active"], text=True, timeout=7))
-  subprocess.run([*command, "-s", str(number)], check=True, timeout=7)
+    return int(subprocess.check_output([*command, *query], text=True, timeout=7))
+  subprocess.run([*command, *switch, str(number)], check=True, timeout=7)
   wait_for(lambda: console_vt(args) == number, f"active VT {number}")
 
 
+def tty_name(number):
+  return f"tty{number}" if platform.system() == "Linux" else f"ttyv{number - 1:x}"
+
+
 def idle_getty(number):
-  result = subprocess.run(["ps", "-t", f"ttyv{number - 1:x}", "-o", "comm="],
+  result = subprocess.run(["ps", "-t", tty_name(number), "-o", "comm="],
                           capture_output=True, timeout=5, text=True)
-  return result.returncode == 0 and result.stdout.split() == ["getty"]
+  return result.returncode == 0 and result.stdout.split() in (["getty"], ["agetty"])
 
 
 def output_state(args):
@@ -64,7 +73,7 @@ def desktop_session_active(args):
   if not args.consolekit:
     return None
   output = subprocess.check_output(["ck-list-sessions"], timeout=5, text=True)
-  device = f"/dev/ttyv{args.baseline_vt - 1:x}"
+  device = f"/dev/{tty_name(args.baseline_vt)}"
   return any(re.search(rf"(?m)^\s*display-device = '?{device}'?\s*$", block) and
              re.search(r"(?m)^\s*active = TRUE\s*$", block)
              for block in re.split(r"(?=^Session\S*:\s*$)", output, flags=re.MULTILINE))
@@ -565,7 +574,7 @@ def main():
   parser.add_argument("--desktop-process", action="append", default=[],
                       help="baseline desktop process name to verify after restoration, repeat as needed")
   parser.add_argument("--consolekit", action="store_true", help="verify ConsoleKit handoff and restoration")
-  parser.add_argument("--console-device", default="/dev/ttyv0")
+  parser.add_argument("--console-device", default="/dev/tty0" if platform.system() == "Linux" else "/dev/ttyv0")
   parser.add_argument("--seatd-socket", default="/var/run/seatd.sock")
   parser.add_argument("--keyboard-device", required=True)
   parser.add_argument("--keyboard-name", required=True, help="identifying fragment of the evdev device name")
@@ -581,8 +590,8 @@ def main():
   parser.add_argument("--soak-interval", type=int, default=300)
   parser.add_argument("--logs", required=True, help="new log directory for a live run")
   args = parser.parse_args()
-  if platform.system() != "FreeBSD" or os.geteuid() == 0:
-    parser.error("The physical smoke check requires an unprivileged user on FreeBSD")
+  if platform.system() not in ("FreeBSD", "Linux") or os.geteuid() == 0:
+    parser.error("The physical smoke check requires an unprivileged user on FreeBSD or Linux")
   vts = (args.baseline_vt, args.vt, args.away_vt)
   if len(set(vts)) != 3 or any(not 1 <= vt <= 16 for vt in vts):
     parser.error("Use three distinct VT numbers between 1 and 16")
