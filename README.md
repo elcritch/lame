@@ -578,20 +578,32 @@ revokes captures for that output, and session lock revokes them across all outpu
 
 The standalone KMS host can serve screen, region, and window PNGs through the
 desktop session's XDG Screenshot portal. Build with Nimony,
-`-d:lameScreenshotPortal`, Gio, PangoFT2, libpng, and an installed sans-serif font.
+`-d:lameScreenshotPortal`, Gio, and libpng. Interactive selection also uses
+the `lame-screenshot-panel` FigDraw helper.
 Enable it with `--screenshot-portal-native`. The host needs
 `DBUS_SESSION_BUS_ADDRESS` and a user-owned, mode-0700 `XDG_RUNTIME_DIR`.
 
 ```sh
 kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor'
-portal_packages='gio-2.0 pangoft2 libpng'
+portal_packages='gio-2.0 libpng'
 nimony c -d:lameScreenshotPortal --path:src --nimcache:build/nimony-cache \
   --passC:"$(pkg-config --cflags $kms_packages $portal_packages)" \
   --passL:"$(pkg-config --libs $kms_packages $portal_packages)" \
   -o:build/lame-standalone examples/standalone.nim
+FIGDRAW_DIR=../figdraw sh tools/build-screenshot-panel.sh build/lame-screenshot-panel
 build/lame-standalone --drm /dev/dri/card0 --input /dev/input/eventN \
   --screenshot-portal-native
 ```
+
+Build the panel with Nim 2 and a FigDraw Atlas checkout. In a fresh FigDraw
+checkout, run `atlas --project:. --feature:figdraw.harfbuzz install` first.
+The helper uses FigDraw's text layout and glyph rasterizer with HarfBuzz and
+FriBidi. Install a sans-serif font discoverable by Fontconfig. Install the
+helper beside the compositor executable or pass its absolute path with
+`--screenshot-panel-helper`. It receives the panel dimensions and labels and
+writes panel pixels to a pipe. LAME owns input, frame presentation, the capture
+decision, and the screenshot pixels. Whole-screen noninteractive capture uses
+the compositor alone.
 
 Make `examples/portal/lame.portal` available in the frontend's backend directory
 and add `org.freedesktop.impl.portal.Screenshot=lame` under `[preferred]` in the
@@ -654,7 +666,7 @@ fixture and sets an explicit permission in the isolated store for capture.
 
 ```sh
 mkdir -p build/portal
-portal_packages='gio-2.0 pangoft2 libpng'
+portal_packages='gio-2.0 libpng'
 nimony c --path:src --nimcache:build/portal/cache \
   --passC:"$(pkg-config --cflags $portal_packages)" \
   --passL:"$(pkg-config --libs $portal_packages)" \
@@ -667,8 +679,9 @@ python3 tests/portal/screenshot.py --host build/portal/host \
 Add `--grim /usr/local/bin/grim` to test the explicit helper mode.
 
 To exercise the region and window selector through the same frontend, build the
-fixture app and add `--interactive-window build/portal/window` to the Python
-command. The fixture uses overlapping Wayland windows and local input on a
+fixture app and add `--interactive-window build/portal/window` and
+`--panel-helper build/lame-screenshot-panel` to the Python command.
+The fixture uses overlapping Wayland windows and local input on a
 private headless host.
 
 ```sh
@@ -677,7 +690,7 @@ nimony c --path:src --nimcache:build/portal/cache \
 ```
 
 To test the standalone entry point, use the mock KMS build above, adding
-`-d:lameScreenshotPortal` to the build flags and `gio-2.0 pangoft2 libpng` to the package list.
+`-d:lameScreenshotPortal` to the build flags and `gio-2.0 libpng` to the package list.
 Pass `--mock-standalone build/kms-capture/mock-standalone` in place of `--host`
 to the same test. Native capture also checks the pixels of a held page flip
 after the scene changes, cancellation on session lock, and capture after
