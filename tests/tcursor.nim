@@ -47,13 +47,13 @@ proc fakeTheme(): CursorTheme =
 
 type CursorDraw = object
   x, y, width, height: int64
-  draws: int
+  draws, deletes: int
 
 proc uploadCursor(context: pointer, pixels: ptr uint32, width, height: int32): pointer =
   context
 
 proc deleteCursor(context, image: pointer) =
-  discard
+  inc cast[ptr CursorDraw](context).deletes
 
 proc drawCursor(
     context, image: pointer,
@@ -142,6 +142,26 @@ proc enter(peer: Transport, host: DisplayServer, x, y: int32): uint32 {.lameRais
   peer.eventWord(pointerId, 0)
 
 suite "Wayland cursor shape":
+  test "replacing an uploaded theme and closing a live display release its textures":
+    var first = CursorDraw()
+    var second = CursorDraw()
+    withHost(peer, host):
+      host.setRenderer(
+        Renderer(context: addr first, upload: uploadCursor, delete: deleteCursor)
+      )
+      host.setCursorTheme(fakeTheme())
+      host.setRenderer(
+        Renderer(context: addr second, upload: uploadCursor, delete: deleteCursor)
+      )
+      check first.deletes == 3
+      host.setCursorTheme(fakeTheme())
+      check second.deletes == 0
+      host.close()
+      check second.deletes == 3
+      host.close()
+      check first.deletes == 3 and second.deletes == 3
+      check host.clientCount == 0
+
   test "the texture backend draws the themed cursor at its hotspot":
     var draw = CursorDraw()
     let geometry = initOutputGeometry(8, 8, 60_000, OutputScaleUnit)

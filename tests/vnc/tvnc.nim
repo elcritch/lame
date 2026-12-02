@@ -126,11 +126,16 @@ proc main() {.lameRaises.} =
     peer.close()
   peer.setUpScene(host, source)
 
-  var vnc = VncOutput()
-  if not vnc.openOutput():
+  var initial = VncOutput()
+  if not initial.openOutput():
     quit "could not start Neat VNC", 1
-  defer:
-    vnc.close()
+  let fd = initial.eventFd()
+  var vnc = move(initial)
+  assert initial.eventFd() == -1
+  initial.dispatch()
+  initial.close()
+  assert not initial.openOutput()
+  assert fd >= 0 and vnc.eventFd() == fd
   vnc.publishScene(peer, host, source, 0)
   if not vnc.listenPrivate(runtime / "rfb"):
     quit "could not open the private RFB socket", 1
@@ -155,6 +160,9 @@ proc main() {.lameRaises.} =
       assert count == 1 and command == 'n' and stage == 0
       stage = 1
       vnc.publishScene(peer, host, source, stage)
+  vnc.close()
+  vnc.close()
+  assert vnc.eventFd() == -1
 
 try:
   main()

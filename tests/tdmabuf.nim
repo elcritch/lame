@@ -10,7 +10,7 @@ else:
 
 import std/[options, os, tables]
 import lame/[server, transport, wire]
-import lame/private/rendering
+import lame/private/[dmabuf, rendering]
 import fixtures/localclient
 
 const
@@ -21,24 +21,24 @@ const
   params = 4'u32
 
 type TestRenderer = object
-  fenced: bool
+  fenced, closeOnCommit: bool
   issued, signaled, destroyed: int
   importedFd: cint
   deletedSources, deletedSnapshots: int
+  deletedOnClose: tuple[sources, snapshots, fences: int]
 
 proc importImage(
     context: pointer,
     width, height: int32,
     format: uint32,
     modifier: uint64,
-    plane: ptr DmaBufPlane,
-    count: cint,
+    planes: openArray[DmaBufPlane],
     flags: uint32,
 ): pointer =
-  assert width == 1 and height == 1 and count == 1
+  assert width == 1 and height == 1 and planes.len == 1
   assert format == fourcc and modifier == 0 and flags == 0
-  assert plane[].offset == 0 and plane[].stride == 4
-  cast[ptr TestRenderer](context)[].importedFd = plane[].fd
+  assert planes[0].offset == 0 and planes[0].stride == 4
+  cast[ptr TestRenderer](context)[].importedFd = planes[0].fd
   cast[pointer](2)
 
 proc snapshot(context, source: pointer, width, height: int32): pointer =
@@ -86,10 +86,16 @@ template withDisplay(
     var commits: seq[SurfaceCommit] = @[]
     var state = TestRenderer(importedFd: -1)
     let path = directory / "display"
-    let host = newDisplayServer(
+    var host: DisplayServer = nil
+    host = newDisplayServer(
       path,
       onCommit = proc(change: SurfaceCommit) =
-        commits.add(change),
+        commits.add(change)
+        if state.closeOnCommit:
+          host.close()
+          state.deletedOnClose =
+            (state.deletedSources, state.deletedSnapshots, state.destroyed)
+      ,
     )
     defer:
       host.close()
@@ -99,7 +105,7 @@ template withDisplay(
         delete: deleteImage,
         read: readImage,
         dmaBuf: DmaBufRenderer(
-          importImage: importImage,
+          importPlanes: importImage,
           snapshot: snapshot,
           snapshotFenced: snapshotFenced,
           fenceReady: fenceReady,
@@ -145,6 +151,12 @@ proc readEventId(
   readUint(event, pos)
 
 suite "linux-dmabuf":
+  test "plane counts must fit the backing array before slicing":
+    let planes = DmaBufParams(mask: 0b1111'u32)
+    check planes.matchesPlanes(4)
+    for invalid in [-1.cint, 0, 5, 36]:
+      check not planes.matchesPlanes(invalid)
+
   test "a CPU display omits the DMA-BUF global":
     let directory = createTempDir("lame-dmabuf-", "")
     defer:
@@ -274,6 +286,39 @@ suite "linux-dmabuf":
         host.step(0)
         check host.clientCount == 0
         check state.destroyed == 1 and state.deletedSources == 1
+
+  test "closing from an observer retires fences and imports held by destroyed IDs":
+    withBacking(file):
+      withDisplay(peer, host, commits, state, -1):
+        state.fenced = true
+        state.closeOnCommit = true
+        for i in 0 ..< 2:
+          peer.request(factory, 1, [params])
+          peer.addPlane(getFileHandle(file))
+          peer.request(params, 2, [1'u32, 1, fourcc, 0])
+          peer.request(params, 0)
+        peer.exchange(host)
+        discard peer.event(factory, 1)
+        let committed = peer.readEventId(params, 0)
+        discard peer.event(1, 1)
+        let pending = peer.readEventId(params, 0)
+        discard peer.event(1, 1)
+        peer.bindGlobal(1, "wl_compositor", params, 4)
+        peer.request(params, 0, [5'u32])
+        peer.request(params, 0, [6'u32])
+        peer.request(5, 1, [committed, 0, 0])
+        peer.request(committed, 0)
+        peer.request(6, 1, [pending, 0, 0])
+        peer.request(pending, 0)
+        peer.request(5, 6)
+        peer.flush()
+        host.step(0)
+        check host.clientCount == 0
+        check state.issued == 1 and state.signaled == 0
+        check state.deletedOnClose == (2, 1, 1)
+        host.close()
+        check (state.deletedSources, state.deletedSnapshots, state.destroyed) ==
+          (2, 1, 1)
 
   test "asynchronous import failure preserves the connection":
     withBacking(file):

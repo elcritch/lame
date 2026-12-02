@@ -178,13 +178,16 @@ proc updateInputMethod(server: DisplayServer) =
     server.deliverTextInput(edits[i])
 
 proc close*(server: DisplayServer) =
-  ## Disconnects clients and removes the listening socket. Safe to call again.
-  if server == nil:
+  ## Disconnects clients, removes the listening socket and releases renderer
+  ## resources. The host may release its renderer context after this returns.
+  ## Safe to call again, including from the frame observer during dispatch.
+  if server == nil or server.endpoint.fd < 0:
     return
   server.endpoint.close()
   for i in 0 ..< server.clients.len:
     server.clients[i].close()
   server.clients.setLen(0)
+  server.scene.detachRenderer()
   server.seat = nil
   server.onCommit = nil
 
@@ -898,8 +901,11 @@ func hasPendingFrames*(server: DisplayServer): bool =
 
 proc setRenderer*(server: DisplayServer, renderer: Renderer) {.lameRaises.} =
   ## Installs the host's texture backend before the first client connects.
+  ## Keep the context valid until `close` returns or the backend is replaced.
+  ## Replacing the backend releases any cursor theme uploaded to it.
   if server.endpoint.fd < 0 or server.stepping or server.nextClient != 0:
     failWire("set the renderer before accepting clients")
+  server.scene.detachRenderer()
   server.scene.renderer = renderer
 
 proc setCursorTheme*(server: DisplayServer, theme: sink CursorTheme) {.lameRaises.} =

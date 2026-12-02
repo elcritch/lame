@@ -2,6 +2,8 @@
 
 when defined(nimony):
   {.feature: "lenientnils".}
+else:
+  {.experimental: "views".}
 
 import ../shm
 when not defined(nimony):
@@ -50,6 +52,14 @@ type
     count: cint,
     flags: uint32,
   ): pointer {.nimcall, raises: [].}
+  ImportPlanes* = proc(
+    context: pointer,
+    width, height: int32,
+    fourcc: uint32,
+    modifier: uint64,
+    planes: openArray[DmaBufPlane],
+    flags: uint32,
+  ): pointer {.nimcall, raises: [].}
   SnapshotImage* = proc(context, source: pointer, width, height: int32): pointer {.
     nimcall, raises: []
   .}
@@ -60,12 +70,15 @@ type
     tableFd*: cint = -1
     tableSize*: uint32
     importImage*: ImportImage
+    importPlanes*: ImportPlanes ## Synchronous. Plane descriptors are borrowed.
     snapshot*: SnapshotImage
     # A non-nil fence retains the client buffer until fenceReady returns positive.
     snapshotFenced*: proc(
       context, source: pointer, width, height: int32, fence: var pointer
     ): pointer {.nimcall, raises: [].}
     fenceReady*: proc(context, fence: pointer): cint {.nimcall, raises: [].}
+    # Also called on disconnect, before releasing the source image of a
+    # pending copy. Finish the read or retain its native resources independently.
     destroyFence*: proc(context, fence: pointer) {.nimcall, raises: [].}
 
   Renderer* = object
@@ -94,6 +107,13 @@ proc `=wasMoved`(state: var ImageState) =
 proc `=copy`(dest: var ImageState, src: ImageState) {.error.}
 proc `=dup`(src: ImageState): ImageState {.error.}
 
+proc close*(image: RenderImage) =
+  ## Release the native image even if another internal reference outlives close.
+  if image != nil and image.image != nil:
+    let handle = image.image
+    image.image = nil
+    image.delete(image.context, handle)
+
 func enabled*(renderer: Renderer): bool =
   renderer.context != nil
 
@@ -109,18 +129,24 @@ proc ownImage(renderer: Renderer, image: pointer, width, height: int32): RenderI
   )
 
 proc uploadFrame*(renderer: Renderer, frame: ShmFrame): RenderImage =
+  let pixels = frame.packedPixels()
+  if pixels.len == 0 or frame.width > high(int32) or frame.height > high(int32):
+    return nil
   let width = int32(frame.width)
   let height = int32(frame.height)
-  let image = renderer.upload(renderer.context, addr frame.pixels[0], width, height)
+  let image = renderer.upload(renderer.context, unsafeAddr pixels[0], width, height)
   renderer.ownImage(image, width, height)
 
 proc updateFrame*(
     renderer: Renderer, image: RenderImage, patch: ShmFrame, x, y: int32
 ): bool =
+  let pixels = patch.packedPixels()
+  if pixels.len == 0 or patch.width > high(int32) or patch.height > high(int32):
+    return false
   renderer.update(
     renderer.context,
     image.image,
-    addr patch.pixels[0],
+    unsafeAddr pixels[0],
     x,
     y,
     int32(patch.width),
@@ -157,13 +183,27 @@ proc importDmaBuf*(
     width, height: int32,
     fourcc: uint32,
     modifier: uint64,
-    planes: var array[4, DmaBufPlane],
-    count: cint,
+    planes: openArray[DmaBufPlane],
     flags: uint32,
 ): RenderImage =
-  let image = renderer.dmaBuf.importImage(
-    renderer.context, width, height, fourcc, modifier, addr planes[0], count, flags
-  )
+  if planes.len < 1 or planes.len > 4:
+    return nil
+  var image: pointer = nil
+  if renderer.dmaBuf.importPlanes != nil:
+    image = renderer.dmaBuf.importPlanes(
+      renderer.context, width, height, fourcc, modifier, planes, flags
+    )
+  elif renderer.dmaBuf.importImage != nil:
+    image = renderer.dmaBuf.importImage(
+      renderer.context,
+      width,
+      height,
+      fourcc,
+      modifier,
+      unsafeAddr planes[0],
+      cint(planes.len),
+      flags,
+    )
   renderer.ownImage(image, width, height)
 
 proc snapshotFrame*(renderer: Renderer, source: RenderImage): RenderImage =

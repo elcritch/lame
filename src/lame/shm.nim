@@ -3,6 +3,10 @@
 
 when defined(nimony):
   {.feature: "lenientnils".}
+else:
+  {.experimental: "views".}
+  {.pragma: establishesBorrow.}
+  {.pragma: readonlyView.}
 
 import std/oserrors
 when defined(nimony):
@@ -54,6 +58,20 @@ type
     ## Packed, top-down pixels in host uint32 values with premultiplied ARGB.
     width*, height*: int
     pixels*: seq[uint32]
+
+func lastPackedPixel(frame: ShmFrame): int =
+  if frame.width <= 0 or frame.height <= 0 or
+      frame.width > frame.pixels.len div frame.height or
+      frame.width * frame.height != frame.pixels.len:
+    return -1
+  frame.pixels.high
+
+func packedPixels*(
+    frame: ShmFrame
+): openArray[uint32] {.establishesBorrow, readonlyView.} =
+  ## Borrow the pixels of a nonempty frame whose row stride equals its width.
+  ## An inconsistent layout yields an empty view.
+  result = frame.pixels.toOpenArray(0, frame.lastPackedPixel())
 
 proc `=destroy`(pool: PoolState) =
   if pool.fd >= 0:
@@ -222,7 +240,8 @@ proc writeFrame*(buffer: ShmBuffer, frame: ShmFrame) {.lameRaises.} =
     fail(ShmInvalidFd, "missing capture buffer")
   let width = int(buffer.width)
   let height = int(buffer.height)
-  if frame.width != width or frame.height != height or frame.pixels.len != width * height:
+  let pixels = frame.packedPixels()
+  if frame.width != width or frame.height != height or pixels.len == 0:
     fail(ShmInvalidStride, "capture frame dimensions differ from destination")
   let fd = buffer.pool.fd
   checkBacking(fd, buffer.pool.size)
@@ -234,13 +253,13 @@ proc writeFrame*(buffer: ShmBuffer, frame: ShmFrame) {.lameRaises.} =
     var row = newSeqUninit[uint32](width)
     for y in 0 ..< height:
       for x in 0 ..< width:
-        littleEndian32(addr row[x], addr frame.pixels[y * width + x])
+        littleEndian32(addr row[x], unsafeAddr pixels[y * width + x])
       let offset = Off(buffer.offset) + Off(y) * Off(buffer.stride)
       writeExactly(fd, addr row[0], rowBytes, offset)
   else:
     if rowBytes == buffer.stride:
-      writeExactly(fd, addr frame.pixels[0], rowBytes * height, Off(buffer.offset))
+      writeExactly(fd, unsafeAddr pixels[0], rowBytes * height, Off(buffer.offset))
     else:
       for y in 0 ..< height:
         let offset = Off(buffer.offset) + Off(y) * Off(buffer.stride)
-        writeExactly(fd, addr frame.pixels[y * width], rowBytes, offset)
+        writeExactly(fd, unsafeAddr pixels[y * width], rowBytes, offset)
