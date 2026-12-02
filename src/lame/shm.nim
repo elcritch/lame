@@ -162,24 +162,32 @@ func bufferDimensions*(buffer: ShmBuffer): tuple[width, height: int] =
   ## Reports the pixel dimensions of an existing shared-memory buffer.
   (int(buffer.width), int(buffer.height))
 
-proc readFrame*(buffer: ShmBuffer): ShmFrame {.lameRaises.} =
-  ## Copies the current pixel contents without changing the descriptor's seek
-  ## offset. A truncated file raises ShmError. Reuse of the client buffer
-  ## leaves frames already returned to the compositor intact.
+func pixelFormat*(buffer: ShmBuffer): uint32 =
+  buffer.format
+
+proc checkShmBacking*(buffer: ShmBuffer) {.lameRaises.} =
+  ## Validates the pool even when the compositor needs no new pixels.
   if buffer == nil or buffer.pool == nil:
     fail(ShmInvalidFd, "missing shared-memory buffer")
   checkBacking(buffer.pool.fd, buffer.pool.size)
-  let
-    width = int(buffer.width)
-    height = int(buffer.height)
-    rowBytes = width * sizeof(uint32)
+
+proc readFrameRegion*(
+    buffer: ShmBuffer, x, y, width, height: int
+): ShmFrame {.lameRaises.} =
+  ## Copies a nonempty buffer-coordinate rectangle into packed host-order pixels.
+  buffer.checkShmBacking()
+  if x < 0 or y < 0 or width <= 0 or height <= 0 or x > int(buffer.width) - width or
+      y > int(buffer.height) - height:
+    fail(ShmInvalidStride, "shared-memory read extends past the buffer")
+  let rowBytes = width * sizeof(uint32)
+  let offset = Off(buffer.offset) + Off(y) * Off(buffer.stride) + Off(x) * 4
   var pixels = newSeqUninit[uint32](width * height)
   if rowBytes == buffer.stride:
-    readExactly(buffer.pool.fd, addr pixels[0], rowBytes * height, Off(buffer.offset))
+    readExactly(buffer.pool.fd, addr pixels[0], rowBytes * height, offset)
   else:
-    for y in 0 ..< height:
-      let offset = Off(buffer.offset) + Off(y) * Off(buffer.stride)
-      readExactly(buffer.pool.fd, addr pixels[y * width], rowBytes, offset)
+    for row in 0 ..< height:
+      let rowOffset = offset + Off(row) * Off(buffer.stride)
+      readExactly(buffer.pool.fd, addr pixels[row * width], rowBytes, rowOffset)
   # Both wl_shm formats store little-endian pixels in shared memory.
   when swapPixelBytes:
     for pixel in pixels.mitems:
@@ -189,3 +197,11 @@ proc readFrame*(buffer: ShmBuffer): ShmFrame {.lameRaises.} =
     for pixel in pixels.mitems:
       pixel = pixel or 0xff000000'u32
   ShmFrame(width: width, height: height, pixels: pixels)
+
+proc readFrame*(buffer: ShmBuffer): ShmFrame {.lameRaises.} =
+  ## Copies the current pixel contents without changing the descriptor's seek
+  ## offset. A truncated file raises ShmError. Reuse of the client buffer
+  ## leaves frames already returned to the compositor intact.
+  if buffer == nil:
+    fail(ShmInvalidFd, "missing shared-memory buffer")
+  buffer.readFrameRegion(0, 0, int(buffer.width), int(buffer.height))

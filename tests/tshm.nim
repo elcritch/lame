@@ -52,6 +52,29 @@ suite "Wayland shared-memory buffers":
     check frame.pixels ==
       @[0x80441002'u32, 0xff010203'u32, 0x04030201'u32, 0xff060708'u32]
 
+  test "copies a packed region across padded rows and checks an empty read":
+    withBacking(fd, path):
+      writeAt(
+        fd,
+        0,
+        [
+          0'u8, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 99, 4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0,
+          0, 99,
+        ],
+      )
+      let pool = initShmPool(fd, 27)
+      let buffer = pool.createBuffer(1, 3, 2, 13, ShmXrgb8888)
+      let patch = buffer.readFrameRegion(1, 0, 2, 2)
+      check patch.width == 2 and patch.height == 2
+      check patch.pixels ==
+        @[0xff000002'u32, 0xff000003'u32, 0xff000005'u32, 0xff000006'u32]
+      expectShmError ShmInvalidStride:
+        discard buffer.readFrameRegion(2, 0, 2, 2)
+      buffer.checkShmBacking()
+      require ftruncate(fd, 26) == 0
+      expectShmError ShmInvalidFd:
+        buffer.checkShmBacking()
+
   test "XRGB becomes opaque and later client writes preserve the previous frame":
     withBacking(fd, path):
       writeAt(fd, 0, [0x47'u8, 0x34, 0x24, 0x00, 0xef, 0xcd, 0xab, 0x55])

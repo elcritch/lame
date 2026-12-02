@@ -23,6 +23,13 @@ proc upload(
   renderer: ptr NativeRenderer, pixels: ptr uint32, width, height: int32
 ): nil ptr NativeImage {.importc: "lame_renderer_upload".}
 
+proc update(
+  renderer: ptr NativeRenderer,
+  image: ptr NativeImage,
+  pixels: ptr uint32,
+  x, y, width, height: int32,
+): cint {.importc: "lame_renderer_update".}
+
 proc delete(
   renderer: ptr NativeRenderer, image: ptr NativeImage
 ) {.importc: "lame_renderer_delete".}
@@ -73,6 +80,19 @@ proc snapshot(
 
 proc uploadImage(context: pointer, pixels: ptr uint32, width, height: int32): pointer =
   cast[pointer](upload(cast[ptr NativeRenderer](context), pixels, width, height))
+
+proc updateImage(
+    context, image: pointer, pixels: ptr uint32, x, y, width, height: int32
+): bool =
+  update(
+    cast[ptr NativeRenderer](context),
+    cast[ptr NativeImage](image),
+    pixels,
+    x,
+    y,
+    width,
+    height,
+  ) == 0
 
 proc deleteImage(context, image: pointer) =
   delete(cast[ptr NativeRenderer](context), cast[ptr NativeImage](image))
@@ -163,6 +183,7 @@ proc backend*(renderer: ptr NativeRenderer): Renderer =
   Renderer(
     context: cast[pointer](renderer),
     upload: uploadImage,
+    update: updateImage,
     delete: deleteImage,
     read: readImage,
     draw: drawImage,

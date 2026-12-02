@@ -1041,6 +1041,12 @@ proc applySurfaceState(
 
   let attached = state.buffer
   let previousSize = core.layer.bufferDimensions()
+  let geometryChanged =
+    core.layer != nil and (
+      core.layer.scale != state.scale or core.layer.transform != state.transform or
+      core.layer.viewport != state.viewportState or core.layer.opacity != state.opacity or
+      state.dx != 0 or state.dy != 0 or state.resetOffset
+    )
   var commit = SurfaceCommit(clientId: c.id, surfaceId: core.id, x: state.x, y: state.y)
   if state.attaching and attached != nil:
     # A client may destroy a buffer after attach and reuse its numeric ID.
@@ -1053,19 +1059,35 @@ proc applySurfaceState(
         commit.frame = some(renderer.readFrame(image))
     else:
       let live = c.objects.getOrDefault(attached.id) == attached
-      var frame = ShmFrame()
+      var stored = false
       try:
-        if attached.singlePixel.isSome:
-          frame = ShmFrame(width: 1, height: 1, pixels: @[attached.singlePixel.get])
+        if attached.singlePixel.isSome or changes.observer != nil:
+          let frame =
+            if attached.singlePixel.isSome:
+              ShmFrame(width: 1, height: 1, pixels: @[attached.singlePixel.get])
+            else:
+              readFrame(attached.storage)
+          if changes.observer != nil:
+            commit.frame = some(frame)
+          stored = c.scene.storeFrame(core.layer, frame)
         else:
-          frame = readFrame(attached.storage)
+          var damage = Rect()
+          # Surface damage covers every texel at unit scale without a viewport.
+          # Keep the complete buffer when later geometry-only commits could
+          # reveal pixels outside the previously sampled area.
+          if not geometryChanged and not state.damage.full and state.scale == 1 and
+              state.transform == 0 and state.viewportState == BufferViewport():
+            damage = state.damage.buffer
+            var surface = state.damage.surface
+            surface.x -= core.content.x
+            surface.y -= core.content.y
+            damage.addDamage(surface)
+          stored = c.scene.storeShmBuffer(core.layer, attached.storage, damage)
       except ShmError as err:
         if live:
           fail(attached.id, err.code, err.msg)
         fail(1, 3, "unable to read a destroyed buffer: " & err.msg)
-      if changes.observer != nil:
-        commit.frame = some(frame)
-      if not c.scene.storeFrame(core.layer, frame):
+      if not stored:
         fail(1, 2, "display surface memory limit reached")
     core.layer.identity = core.identity
     core.layer.idleInhibition = core.idleInhibition
@@ -1088,12 +1110,8 @@ proc applySurfaceState(
     core.content.x += state.dx
     core.content.y += state.dy
   if core.layer != nil:
-    if core.layer.visible() and (
-      core.layer.bufferDimensions() != previousSize or core.layer.scale != state.scale or
-      core.layer.transform != state.transform or
-      core.layer.viewport != state.viewportState or core.layer.opacity != state.opacity or
-      state.dx != 0 or state.dy != 0 or state.resetOffset
-    ):
+    if core.layer.visible() and
+        (core.layer.bufferDimensions() != previousSize or geometryChanged):
       c.scene.markChanged()
     core.layer.scale = state.scale
     core.layer.transform = state.transform

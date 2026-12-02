@@ -12,6 +12,9 @@ type
   UploadImage* = proc(
     context: pointer, pixels: ptr uint32, width, height: int32
   ): pointer {.nimcall, raises: [].}
+  UpdateImage* = proc(
+    context, image: pointer, pixels: ptr uint32, x, y, width, height: int32
+  ): bool {.nimcall, raises: [].}
   DeleteImage* = proc(context, image: pointer) {.nimcall, raises: [].}
   ReadImage* = proc(
     context, image: pointer, pixels: ptr uint32, width, height: int32
@@ -62,6 +65,7 @@ type
   Renderer* = object
     context*: pointer
     upload*: UploadImage
+    update*: UpdateImage
     delete*: DeleteImage
     read*: ReadImage
     draw*: DrawImage
@@ -103,6 +107,19 @@ proc uploadFrame*(renderer: Renderer, frame: ShmFrame): RenderImage =
   let height = int32(frame.height)
   let image = renderer.upload(renderer.context, addr frame.pixels[0], width, height)
   renderer.ownImage(image, width, height)
+
+proc updateFrame*(
+    renderer: Renderer, image: RenderImage, patch: ShmFrame, x, y: int32
+): bool =
+  renderer.update(
+    renderer.context,
+    image.image,
+    addr patch.pixels[0],
+    x,
+    y,
+    int32(patch.width),
+    int32(patch.height),
+  )
 
 func dimensions*(image: RenderImage): tuple[width, height: int] =
   (int(image.width), int(image.height))

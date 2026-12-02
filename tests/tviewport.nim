@@ -10,6 +10,7 @@ else:
 
 import std/[endians, options, os]
 import lame/[server, shm, transport, wire]
+import lame/private/rendering
 import fixtures/localclient
 
 const
@@ -60,7 +61,9 @@ proc createBuffer(peer: Transport) {.lameRaises.} =
   peer.request(shmId, 0, [pool, uint32(sizeof(pixels))], [getFileHandle(file)])
   peer.request(pool, 0, [buffer, 0, 8, 4, 32, ShmArgb8888])
 
-template withViewportClient(peer, display, body: untyped) {.untypedTemplate.} =
+template withViewportRenderer(
+    peer, display, backend, body: untyped
+) {.untypedTemplate.} =
   block:
     let dir = createTempDir("lame-viewport-", "")
     defer:
@@ -70,6 +73,7 @@ template withViewportClient(peer, display, body: untyped) {.untypedTemplate.} =
       newDisplayServer(path, 8, 6, experimentalXdgShell = true, enableInput = true)
     defer:
       display.close()
+    display.setRenderer(backend)
     display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
     let peer = connectClient(path)
     defer:
@@ -105,6 +109,10 @@ template withViewportClient(peer, display, body: untyped) {.untypedTemplate.} =
     peer.createBuffer()
     peer.exchange(display)
     check peer.peekHeader().isNone
+    body
+
+template withViewportClient(peer, display, body: untyped) {.untypedTemplate.} =
+  withViewportRenderer(peer, display, Renderer()):
     body
 
 proc attachAndCommit(peer: Transport, surfaceId: uint32) {.lameRaises.} =
@@ -315,7 +323,109 @@ suite "Wayland viewporter and fractional scale":
       peer.exchange(display)
       peer.expectError(viewport, 3)
 
+type UploadTrace = object
+  uploads, updates: int
+  rect: Rect
+  pixels: array[32, uint32]
+  rejectUpdate: bool
+
+proc traceUpload(context: pointer, pixels: ptr uint32, width, height: int32): pointer =
+  let trace = cast[ptr UploadTrace](context)
+  let source = cast[ptr UncheckedArray[uint32]](pixels)
+  inc trace.uploads
+  for i in 0 ..< int(width * height):
+    trace.pixels[i] = source[i]
+  context
+
+proc traceUpdate(
+    context, image: pointer, pixels: ptr uint32, x, y, width, height: int32
+): bool =
+  let trace = cast[ptr UploadTrace](context)
+  let source = cast[ptr UncheckedArray[uint32]](pixels)
+  inc trace.updates
+  trace.rect = Rect(x: x, y: y, width: width, height: height)
+  if trace.rejectUpdate:
+    return false
+  for row in 0 ..< int(height):
+    for col in 0 ..< int(width):
+      trace.pixels[(int(y) + row) * 8 + int(x) + col] = source[row * int(width) + col]
+  true
+
+proc traceDelete(context, image: pointer) =
+  discard
+
 suite "Wayland surface damage":
+  test "SHM updates reuse the surface texture across buffers and fall back for geometry":
+    var trace = default(UploadTrace)
+    let renderer = Renderer(
+      context: addr trace, upload: traceUpload, update: traceUpdate, delete: traceDelete
+    )
+    withViewportRenderer(peer, display, renderer):
+      peer.attachAndCommit(core)
+      peer.exchange(display)
+      discard peer.event(buffer, 0)
+      check trace.uploads == 1 and trace.updates == 0
+
+      let (file, path) = createTempFile("lame-shm-update-", "")
+      defer:
+        file.close()
+        removeFile(path)
+      let fd = getFileHandle(file)
+      var storage = default(array[32, uint32])
+      let blue = 0xff00_00ff'u32
+      for i in 0 ..< storage.len:
+        let x = i mod 8
+        let y = i div 8
+        let pixel =
+          if x < 2 and y >= 1 and y < 3:
+            blue
+          else:
+            patternPixel(x, y)
+        littleEndian32(addr storage[i], addr pixel)
+      require file.writeBuffer(addr storage[0], sizeof(storage)) == sizeof(storage)
+      file.flushFile()
+      const newPool = 18'u32
+      const newBuffer = 19'u32
+      peer.request(shmId, 0, [newPool, uint32(sizeof(storage))], [fd])
+      peer.request(newPool, 0, [newBuffer, 0, 8, 4, 32, ShmArgb8888])
+      peer.request(core, 2, [minusOne, 1, 2, 2])
+      peer.request(core, 9, [1'u32, 1, 1, 2])
+      peer.request(core, 1, [newBuffer, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(newBuffer, 0)
+      check trace.uploads == 1 and trace.updates == 1
+      check trace.rect == Rect(y: 1, width: 2, height: 2)
+      check trace.pixels[7] == patternPixel(7, 0)
+      check trace.pixels[8] == blue and trace.pixels[17] == blue
+      check trace.pixels[18] == patternPixel(2, 2)
+
+      peer.request(core, 9, [32'u32, 20, 1, 1])
+      peer.request(core, 1, [newBuffer, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(newBuffer, 0)
+      check trace.uploads == 1 and trace.updates == 1
+
+      trace.rejectUpdate = true
+      peer.request(core, 9, [0'u32, 2, 2, 1])
+      peer.request(core, 1, [newBuffer, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(newBuffer, 0)
+      check trace.uploads == 2 and trace.updates == 2
+
+      trace.rejectUpdate = false
+      discard display.takeSceneDamage()
+      peer.request(core, 7, [1'u32])
+      peer.request(core, 9, [0'u32, 1, 2, 2])
+      peer.request(core, 1, [newBuffer, 0, 0])
+      peer.request(core, 6)
+      peer.exchange(display)
+      discard peer.event(newBuffer, 0)
+      check trace.uploads == 3 and trace.updates == 2
+      check display.takeSceneDamage() == Rect(width: 8, height: 6)
+
   test "surface and buffer damage are combined and consumed on commit":
     withViewportClient(peer, display):
       peer.attachAndCommit(core)
