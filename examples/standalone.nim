@@ -21,6 +21,8 @@ import lame/private/[oscompat, posixcompat]
 from lame/private/scene import addDamage
 import ./kms/[cursortheme, renderer]
 import ./waylandhelper
+when defined(lameScreenshotPortal):
+  import ./portal/screenshotportal
 include ../src/lame/private/errorpragmas
 
 type
@@ -57,7 +59,7 @@ type
 
   Configuration = object
     card, connector, mode, socket, outputControl: string
-    clipboardManager, sessionLocker, captureHelper: string
+    clipboardManager, sessionLocker, captureHelper, portalGrim: string
     devices, clipboardArgs, lockerArgs, captureArgs: seq[string]
     lockOnStart: bool
     scale: uint32
@@ -182,7 +184,8 @@ const usage =
   "[--input /dev/input/eventN] [--socket path] " &
   "[--clipboard-manager absolute-path] [--clipboard-arg argument] " &
   "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start] " &
-  "[--capture-helper absolute-path] [--capture-arg argument]"
+  "[--capture-helper absolute-path] [--capture-arg argument] " &
+  "[--screenshot-portal absolute-grim-path]"
 
 let SIGUSR1 {.importc, header: "<signal.h>".}: cint
 
@@ -264,6 +267,17 @@ proc configuration(): Configuration {.lameRaises.} =
       result.captureHelper = value
     of "--capture-arg":
       result.captureArgs.add(value)
+    of "--screenshot-portal":
+      when defined(lameScreenshotPortal):
+        if result.portalGrim.len != 0 or value.len == 0 or value[0] != '/':
+          failWire(
+            "Specify one absolute grim executable path for the screenshot portal."
+          )
+        result.portalGrim = value
+      else:
+        failWire(
+          "Build with -d:lameScreenshotPortal and gio-2.0 to enable the screenshot portal."
+        )
     of "--input":
       for existing in result.devices:
         if existing == value:
@@ -552,15 +566,22 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     display.attachSessionLocker(
       locker.launch(config.sessionLocker, socketPath, config.lockerArgs)
     )
-  let captureConfigured = config.captureHelper.len > 0
+  let captureConfigured = config.captureHelper.len > 0 or config.portalGrim.len > 0
   var captureHelper = WaylandHelper()
   defer:
     captureHelper.terminate()
   if captureConfigured:
     display.setOutputCaptureAvailable(session.canCapture(outputWidth, outputHeight))
+  if config.captureHelper.len > 0:
     display.attachOutputCapturePeer(
       captureHelper.launch(config.captureHelper, socketPath, config.captureArgs)
     )
+  when defined(lameScreenshotPortal):
+    var portal = ScreenshotPortal()
+    defer:
+      portal.close()
+    if config.portalGrim.len > 0:
+      portal.start(config.portalGrim, socketPath)
   echo "WAYLAND_DISPLAY=", socketPath
   stdout.flushFile()
   let start = getMonoTime()
@@ -668,7 +689,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     let epoch = session.outputEpoch()
     if captureConfigured:
       # An output restart can keep the same dimensions but replace the scanout.
-      if epoch != captureEpoch:
+      let changed = epoch != captureEpoch
+      if changed:
         display.setOutputCaptureAvailable(false)
         captureEpoch = epoch
         captured = CaptureSubmission()
@@ -692,6 +714,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
               withCursor = withCursor,
             )
         captured = CaptureSubmission()
+      when defined(lameScreenshotPortal):
+        portal.step(display, available and not changed)
     if session.canPresent() != 0:
       let visible = display.pointerState().visible
       let x =

@@ -75,14 +75,16 @@ proc complete(portal: var ScreenshotPortal, bus: ptr NativeBus, response: cuint)
     discard unlink(portal.image.toCString)
   portal.image = ""
 
-proc step*(portal: var ScreenshotPortal, display: DisplayServer) =
+proc step*(portal: var ScreenshotPortal, display: DisplayServer, available = true) =
   ## Dispatch from the display thread, outside DisplayServer.step.
+  ## Report unavailable or replaced outputs so any in-flight image is discarded.
   let bus = portal.bus
   if bus == nil:
     return
   dispatch(bus)
+  let canCapture = available and not display.sessionLocked()
   if portal.child.running():
-    if cancelled(bus) != 0 or display.sessionLocked():
+    if cancelled(bus) != 0 or not canCapture:
       portal.child.terminate()
       portal.complete(bus, 1)
     elif getMonoTime() >= portal.deadline:
@@ -104,7 +106,7 @@ proc step*(portal: var ScreenshotPortal, display: DisplayServer) =
     return
   if cancelled(bus) != 0:
     portal.complete(bus, 1)
-  elif interactive != 0 or checked == 0 or target != 1 or display.sessionLocked():
+  elif interactive != 0 or checked == 0 or target != 1 or not canCapture:
     # The frontend checks its permission store for interactive requests too.
     # Interactive capture requires its own confirmation and selection UI.
     portal.complete(bus, 2)

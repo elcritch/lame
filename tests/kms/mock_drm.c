@@ -295,7 +295,8 @@ int drmModePageFlip(int fd, uint32_t id, uint32_t fb, uint32_t flags, void *data
 }
 
 int drmHandleEvent(int fd, drmEventContextPtr ctx) {
-  if (flip_data && getenv("LAME_MOCK_HOLD_FLIP"))
+  const char *hold = getenv("LAME_MOCK_HOLD_FLIP_PATH");
+  if (flip_data && (getenv("LAME_MOCK_HOLD_FLIP") || (hold && access(hold, F_OK) == 0)))
     return 0;
   if (flip_data && getenv("LAME_MOCK_DELAY_FLIP") && pending_polls++ < 10)
     return 0;

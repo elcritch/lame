@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import resource
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -49,9 +50,10 @@ def wait_for_name(bus, process, name):
 
 
 @contextmanager
-def start(command, log):
+def start(command, log, env=None):
   with log.open("wb") as output:
-    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+    process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                               stdout=output, stderr=output)
   try:
     yield process
   finally:
@@ -100,7 +102,7 @@ def screenshot(bus, token, interactive=False):
     bus.signal_unsubscribe(subscription)
 
 
-def expect_png(uri, runtime):
+def expect_png(uri, runtime, mock_kms):
   url = urlsplit(uri)
   assert (url.scheme, url.netloc, url.query, url.fragment) == ("file", "", "", ""), uri
   assert "%20" in uri and "%23" in uri, uri
@@ -109,13 +111,19 @@ def expect_png(uri, runtime):
   assert stat.S_IMODE(path.stat().st_mode) == 0o600
   assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
   png = GdkPixbuf.Pixbuf.new_from_file(str(path))
-  assert (png.get_width(), png.get_height()) == (8, 4)
-  pixels, stride = png.get_pixels(), png.get_rowstride()
-  for y in range(4):
-    for x in range(8):
-      offset = y * stride + x * png.get_n_channels()
-      expected = b"\x11\x22\x33" if (x + y) % 2 == 0 else b"\xa0\xb0\xc0"
-      assert pixels[offset:offset + 3] == expected, (x, y, pixels[offset:offset + 3])
+  width, height = (640, 480) if mock_kms else (8, 4)
+  assert (png.get_width(), png.get_height()) == (width, height)
+  pixels, stride, channels = png.get_pixels(), png.get_rowstride(), png.get_n_channels()
+  if mock_kms:
+    black = (b"\0\0\0\xff" if channels == 4 else b"\0\0\0") * width
+    for y in range(height):
+      assert pixels[y * stride:y * stride + len(black)] == black
+  else:
+    for y in range(height):
+      for x in range(width):
+        offset = y * stride + x * channels
+        expected = b"\x11\x22\x33" if (x + y) % 2 == 0 else b"\xa0\xb0\xc0"
+        assert pixels[offset:offset + 3] == expected, (x, y, pixels[offset:offset + 3])
   return path
 
 
@@ -150,8 +158,19 @@ def run(args):
               "RequestName", GLib.Variant("(su)", (TEST_ACCESS, 4))) == (1,)
 
 
+  hold = Path(f"{socket}.hold")
+  control = root / "output-control"
+  if args.mock_standalone:
+    host_command = [args.mock_standalone, "--drm", "/dev/null", "--connector", "DP-3",
+                    "--socket", socket, "--output-control", control,
+                    "--screenshot-portal", args.grim]
+    host_env = dict(os.environ, LAME_MOCK_HOLD_FLIP_PATH=str(hold))
+  else:
+    host_command = [args.host, socket, args.grim]
+    host_env = None
+  host_log = root / "host.log"
   with ExitStack() as processes:
-    host = processes.enter_context(start([args.host, socket, args.grim], root / "host.log"))
+    host = processes.enter_context(start(host_command, host_log, host_env))
     wait_for_name(bus, host, BACKEND)
     store = processes.enter_context(start([args.store], root / "store.log"))
     wait_for_name(bus, store, STORE)
@@ -189,7 +208,6 @@ def run(args):
     assert interactive == (2, {}), interactive
     assert not list(runtime.glob("lame-screenshots-*/*.png"))
 
-    hold = Path(f"{socket}.hold")
     hold.touch()
     handle = request_screenshot(bus, "cancel", interactive=False)
     deadline = time.monotonic() + 3
@@ -208,11 +226,23 @@ def run(args):
     assert not list(runtime.glob("lame-screenshots-*/*.png")), "Cancelled image was retained"
     hold.unlink()
 
+    def set_output(command, log_line):
+      control.write_text(f"{command}\n")
+      host.send_signal(signal.SIGHUP)
+      deadline = time.monotonic() + 3
+      while time.monotonic() < deadline and log_line not in host_log.read_text():
+        time.sleep(0.01)
+      assert log_line in host_log.read_text(), f"Output did not turn {command}"
+
     paths = []
     for token in ("allow", "allow_again"):
+      if args.mock_standalone and token == "allow_again":
+        set_output("off", "power off")
+        assert screenshot(bus, "output_off") == (2, {})
+        set_output("on", "power on")
       response, results = screenshot(bus, token)
       assert response == 0 and "uri" in results, (response, results)
-      paths.append(expect_png(results["uri"], runtime))
+      paths.append(expect_png(results["uri"], runtime, args.mock_standalone))
     assert paths[0] != paths[1]
     set_permission("no")
     assert screenshot(bus, "revoked") == (2, {})
@@ -221,11 +251,15 @@ def run(args):
   assert not list(runtime.glob("lame-screenshots-*"))
   print("Verified authorized PNG pixels, repeat capture, permission denial and revocation, "
         "interactive denial, cancellation, and private Wayland and D-Bus access")
+  if args.mock_standalone:
+    print("Verified denial while the mock KMS output is off and capture after power-on")
 
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--host", required=True, type=lambda s: str(Path(s).resolve()))
+  host = parser.add_mutually_exclusive_group(required=True)
+  host.add_argument("--host", type=lambda s: str(Path(s).resolve()))
+  host.add_argument("--mock-standalone", type=lambda s: str(Path(s).resolve()))
   parser.add_argument("--grim", required=True, type=lambda s: str(Path(s).resolve()))
   parser.add_argument("--frontend", required=True, type=lambda s: str(Path(s).resolve()))
   parser.add_argument("--store", required=True, type=lambda s: str(Path(s).resolve()))
@@ -249,7 +283,7 @@ def main():
     <allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/>
   </policy>
 </busconfig>""")
-    env = dict(os.environ)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LAME_MOCK_")}
     for key in ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "WAYLAND_DISPLAY",
                 "WAYLAND_SOCKET", "DISPLAY", "XDG_CURRENT_DESKTOP"):
       env.pop(key, None)

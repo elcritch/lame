@@ -35,6 +35,14 @@ printf '\nBuilding standalone\n'
   --passC:"$kms_cflags" --passL:"$kms_libs" \
   -o:"$build/standalone" examples/standalone.nim
 
+if pkg-config --exists gio-2.0; then
+  printf '\nBuilding standalone with Screenshot portal support\n'
+  "$nimony" c -d:release -d:lameScreenshotPortal --path:src --nimcache:"$build/cache" \
+    --passC:"$kms_cflags $(pkg-config --cflags gio-2.0)" \
+    --passL:"$kms_libs $(pkg-config --libs gio-2.0)" \
+    -o:"$build/standalone-portal" examples/standalone.nim
+fi
+
 printf '\nLoading cursor theme fixtures\n'
 "$nimony" c -r --path:src --nimcache:"$build/cache" --outdir:"$build" \
   --passC:"$kms_cflags" --passL:"$kms_libs" tests/kms/tcursortheme.nim
