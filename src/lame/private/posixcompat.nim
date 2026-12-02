@@ -128,6 +128,8 @@ let
   F_GETFD* {.importc.}: cint
   F_SETFD* {.importc.}: cint
   FD_CLOEXEC* {.importc.}: cint
+  O_ACCMODE* {.importc.}: cint
+  O_APPEND* {.importc.}: cint
 # Keep libc's variadic prototype for the mode argument on Apple arm64.
 proc open*(path: cstring, flags: cint): cint {.importc, varargs.}
 proc fcntl*(fd, command: cint): cint {.importc, varargs.}
@@ -135,6 +137,10 @@ proc fcntl*(fd, command: cint): cint {.importc, varargs.}
 proc fstat*(fd: cint, info: var Stat): cint {.importc, header: "<sys/stat.h>".}
 proc lstat*(path: cstring, info: var Stat): cint {.importc, header: "<sys/stat.h>".}
 proc pread*(
+  fd: cint, address: pointer, count: int, offset: Off
+): int {.importc, header: "<unistd.h>".}
+
+proc pwrite*(
   fd: cint, address: pointer, count: int, offset: Off
 ): int {.importc, header: "<unistd.h>".}
 

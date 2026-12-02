@@ -105,6 +105,7 @@ type
     lastOutputId*: OutputId
     revision*: uint64
     damage: Rect
+    outputCaptureEpoch*, outputCaptureSequence*: uint64
     manageWindows*, enableIdleInhibit*, idleNotificationsEnabled*: bool
     presentationEnabled*: bool
     relativePointerEnabled*, pointerConstraintsEnabled*, textInputEnabled*: bool
@@ -154,6 +155,9 @@ proc takeDamage*(scene: Scene): Rect =
 proc sessionLockChanged*(scene: Scene) =
   scene.markChanged()
   inc scene.cursorRevision
+  inc scene.outputCaptureEpoch
+  for i in 0 ..< scene.outputs.len:
+    inc scene.outputs[i].captureEpoch
 
 proc invalidateLockFrame*(scene: Scene) =
   inc scene.lockFrame

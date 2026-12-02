@@ -31,22 +31,31 @@ export
   physicalPointer
 export TextInputUpdate, TextInputBatch
 
-type DisplayServer* = ref object
-  endpoint: DisplaySocket
-  scene: Scene
-  seat: Seat
-  toplevels: ToplevelRegistry
-  clients: seq[Client]
-  nextClient: uint64
-  onCommit: CommitHandler
-  stepping, experimentalXdgShell: bool
-  idleResetOnUnlock: bool
-  retryAcceptAt: MonoTime
+type
+  DisplayServer* = ref object
+    endpoint: DisplaySocket
+    scene: Scene
+    seat: Seat
+    toplevels: ToplevelRegistry
+    clients: seq[Client]
+    nextClient: uint64
+    onCommit: CommitHandler
+    stepping, experimentalXdgShell: bool
+    hostTextInputAvailable: bool
+    idleResetOnUnlock: bool
+    retryAcceptAt: MonoTime
+
+  OutputCaptureRequest* = object
+    ## Pending copies to associate with one frame submitted to the output.
+    source: Scene
+    output: DisplayOutput
+    epoch, sequence: uint64
+    cursors: set[bool]
 
 const
   MaxListeningClients = 64
-  MaxAttachedClients = MaxListeningClients + 2
-    # Reserve slots for locker and clipboard manager.
+  MaxAttachedClients = MaxListeningClients + 4
+    # Reserve slots for locker, clipboard manager, capture peer and input method.
 
 proc newDisplayServer*(
     socketPath: string,
@@ -113,24 +122,26 @@ proc setIdleInhibitAvailable*(server: DisplayServer, available: bool) {.lameRais
     for i in 0 ..< server.clients.len:
       server.clients[i].idleInhibitAvailabilityChanged()
 
-proc setTextInputAvailable*(server: DisplayServer, available: bool) {.lameRaises.} =
-  ## Publishes text-input v3 while an upstream text-input bridge is available.
-  if server.endpoint.fd < 0 or server.seat == nil or server.stepping:
-    failWire("change text-input availability on an open input display outside step")
+proc updateTextInputAvailability(server: DisplayServer) =
+  let available = server.hostTextInputAvailable or server.seat.inputMethodClient != 0
   if server.scene.textInputEnabled != available:
     server.scene.textInputEnabled = available
     for i in 0 ..< server.clients.len:
       server.clients[i].textInputAvailabilityChanged()
 
+proc setTextInputAvailable*(server: DisplayServer, available: bool) {.lameRaises.} =
+  ## Publishes text-input v3 while an upstream text-input bridge is available.
+  if server.endpoint.fd < 0 or server.seat == nil or server.stepping:
+    failWire("change text-input availability on an open input display outside step")
+  server.hostTextInputAvailable = available
+  server.updateTextInputAvailability()
+
 func textInputUpdate*(server: DisplayServer): TextInputUpdate =
   ## Reports the active field and its cursor rectangle in output coordinates.
-  if server.scene.sessionLocked or not server.scene.textInputEnabled or
-      server.seat == nil:
+  let input = server.seat.activeTextInput(server.scene)
+  if input == nil:
     return TextInputUpdate()
-  let input = server.seat.textInputActive
   let layer = server.seat.keyboardFocus
-  if input == nil or not layer.visible():
-    return TextInputUpdate()
   result = input.update
   if result.fields.rectangle.isSome:
     var rectangle = result.fields.rectangle.get()
@@ -140,17 +151,31 @@ func textInputUpdate*(server: DisplayServer): TextInputUpdate =
     rectangle.y = int32(clamp(y, int64(low(int32)), int64(high(int32))))
     result.fields.rectangle = some(rectangle)
 
-proc sendTextInput*(server: DisplayServer, batch: TextInputBatch) {.lameRaises.} =
-  ## Delivers one upstream edit transaction to the active downstream field.
-  if server.endpoint.fd < 0 or server.seat == nil or server.stepping:
-    failWire("deliver text input on an open input display outside step")
-  let input = server.seat.textInputActive
-  if not server.scene.sessionLocked and server.scene.textInputEnabled and input != nil and
-      batch.generation == input.update.generation:
+proc deliverTextInput(server: DisplayServer, batch: TextInputBatch) =
+  let input = server.seat.activeTextInput(server.scene)
+  if input != nil and batch.generation == input.update.generation:
     for i in 0 ..< server.clients.len:
       if server.clients[i].connected(input.clientId):
         server.clients[i].deliverTextInput(batch)
         break
+
+proc sendTextInput*(server: DisplayServer, batch: TextInputBatch) {.lameRaises.} =
+  ## Delivers one upstream edit transaction to the active downstream field.
+  if server.endpoint.fd < 0 or server.seat == nil or server.stepping:
+    failWire("deliver text input on an open input display outside step")
+  server.deliverTextInput(batch)
+
+proc updateInputMethod(server: DisplayServer) =
+  let seat = server.seat
+  if seat.inputMethodClient != 0:
+    let input = seat.activeTextInput(server.scene)
+    for i in 0 ..< server.clients.len:
+      if server.clients[i].connected(seat.inputMethodClient):
+        server.clients[i].syncInputMethod(input)
+        break
+  let edits = move(seat.inputMethodEdits)
+  for i in 0 ..< edits.len:
+    server.deliverTextInput(edits[i])
 
 proc close*(server: DisplayServer) =
   ## Disconnects clients and removes the listening socket. Safe to call again.
@@ -177,8 +202,10 @@ proc attachClient(
 ) {.lameRaises.} =
   let peer = newTransport(fd)
   if server.endpoint.fd < 0 or server.stepping or
-      server.clients.len >= MaxAttachedClients or
-      (dataControlCapability in capabilities and server.seat == nil):
+      server.clients.len >= MaxAttachedClients or (
+    server.seat == nil and
+    (dataControlCapability in capabilities or inputMethodCapability in capabilities)
+  ):
     peer.close()
     failWire(
       "attach a privileged peer outside step on an open display with its required seat and space"
@@ -197,6 +224,20 @@ proc attachClipboardManager*(server: DisplayServer, fd: cint) {.lameRaises.} =
   ## to both selections, independent of focus. Requires an enabled seat.
   ## The display takes ownership of fd, including on failure.
   server.attachClient(fd, {dataControlCapability})
+
+proc attachOutputCapturePeer*(server: DisplayServer, fd: cint) {.lameRaises.} =
+  ## Gives an explicitly authorized client private access to output pixels.
+  ## The display takes ownership of fd, including on failure.
+  server.attachClient(fd, {outputCaptureCapability})
+
+proc attachInputMethod*(server: DisplayServer, fd: cint) {.lameRaises.} =
+  ## Attaches a trusted input method to the seat using a connected Unix stream.
+  ## The display takes ownership of fd, including on failure.
+  server.attachClient(fd, {inputMethodCapability})
+
+proc updateOutputCapture(server: DisplayServer) =
+  for i in 0 ..< server.clients.len:
+    server.clients[i].outputCaptureChanged()
 
 func sessionLocked*(server: DisplayServer): bool =
   ## True from when the lock request is accepted until authorized unlock.
@@ -320,6 +361,7 @@ proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
     failWire("cannot deliver input during a display step")
   let previousRevision = server.scene.revision
   routeInput(server.scene, seat, server.clients, event)
+  server.updateInputMethod()
   if previousRevision != server.scene.revision:
     for i in 0 ..< server.clients.len:
       server.clients[i].syncSurfaceOutputs()
@@ -396,13 +438,16 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
       server.clients.delete(i)
   if (polls[0].revents and POLLIN) != 0:
     server.acceptClients()
+  server.updateOutputCapture()
   server.layoutDesktop()
   if server.toplevels.suspensionChanged:
     server.toplevels.suspensionChanged = false
     for i in 0 ..< server.clients.len:
       server.clients[i].updateSuspension()
   if server.seat != nil:
+    server.updateTextInputAvailability()
     refreshInput(server.scene, server.seat, server.clients)
+    server.updateInputMethod()
   if previousRevision != server.scene.revision:
     for i in 0 ..< server.clients.len:
       server.clients[i].syncSurfaceOutputs()
@@ -594,6 +639,11 @@ proc addOutput*(
   server.syncOutputLayout()
   id
 
+proc invalidateCapture(server: DisplayServer, output: DisplayOutput) =
+  inc output.captureEpoch
+  inc server.scene.outputCaptureEpoch
+  server.updateOutputCapture()
+
 proc removeOutput*(server: DisplayServer, id: OutputId) {.lameRaises.} =
   ## Withdraws a host output. Clients can release its existing bindings.
   server.requireOutputChange()
@@ -606,6 +656,7 @@ proc removeOutput*(server: DisplayServer, id: OutputId) {.lameRaises.} =
       scene.outputs.delete(i)
       break
   removed.active = false
+  server.invalidateCapture(removed)
   for i in 0 ..< server.clients.len:
     server.clients[i].outputRemoved(removed)
   let primary = scene.primaryOutput()
@@ -622,6 +673,7 @@ proc setOutputGeometry(
     return
   let previous = DisplayOutput(geometry: changed.geometry, x: changed.x, y: changed.y)
   changed.geometry = geometry
+  server.invalidateCapture(changed)
   changed.x = x
   changed.y = y
   let scene = server.scene
@@ -651,6 +703,25 @@ proc configureOutput*(
   let geometry =
     initOutputGeometry(int32(width), int32(height), int32(refreshMilliHz), scale)
   server.setOutputGeometry(changed, geometry, x, y)
+
+proc setOutputCaptureAvailable*(
+    server: DisplayServer, id: OutputId, available: bool
+) {.lameRaises.} =
+  ## Enable capture when the host can report realized frames in monotonic time.
+  ## Disabling capture revokes this output's sessions and pending submissions.
+  server.requireOutputChange()
+  let output = server.requireOutput(id)
+  if available and not canCompose(output.geometry.modeWidth, output.geometry.modeHeight):
+    failWire("output dimensions exceed the shared-memory capture limit")
+  if output.captureAvailable != available:
+    output.captureAvailable = available
+    server.invalidateCapture(output)
+
+proc setOutputCaptureAvailable*(server: DisplayServer, available: bool) {.lameRaises.} =
+  let output = server.scene.primaryOutput()
+  if output == nil:
+    failWire("display has no active output")
+  server.setOutputCaptureAvailable(output.id, available)
 
 proc setOutputMode*(
     server: DisplayServer, width, height: Positive, refreshMilliHz: Natural = 60_000
@@ -684,6 +755,66 @@ proc setOutputScale*(server: DisplayServer, scale: uint32) {.lameRaises.} =
     changed.x,
     changed.y,
   )
+
+proc prepareOutputCapture(
+    server: DisplayServer, output: DisplayOutput
+): OutputCaptureRequest =
+  ## Take a request alongside the frame being submitted. Capture requests that
+  ## arrive later wait for a subsequent submission.
+  let scene = server.scene
+  if server.endpoint.fd < 0 or server.stepping or output == nil or
+      not output.captureAvailable or scene.sessionLocked:
+    return OutputCaptureRequest()
+  result = OutputCaptureRequest()
+  for i in 0 ..< server.clients.len:
+    result.cursors = result.cursors + server.clients[i].pendingOutputCapture(output)
+  if result.cursors != {}:
+    result.source = scene
+    result.output = output
+    result.epoch = output.captureEpoch
+    result.sequence = scene.outputCaptureSequence
+
+proc prepareOutputCapture*(server: DisplayServer, id: OutputId): OutputCaptureRequest =
+  server.prepareOutputCapture(server.scene.findOutput(id))
+
+proc prepareOutputCapture*(server: DisplayServer): OutputCaptureRequest =
+  server.prepareOutputCapture(server.scene.primaryOutput())
+
+func captures*(request: OutputCaptureRequest, includeCursor = false): bool =
+  ## Whether the host should retain output pixels for this cursor mode.
+  includeCursor in request.cursors
+
+func matchesOutput(frame: ShmFrame, width, height: int): bool =
+  frame.width == width and frame.height == height and frame.pixels.len == width * height
+
+proc finishOutputCapture*(
+    server: DisplayServer,
+    request: OutputCaptureRequest,
+    sample: PresentationSample,
+    withoutCursor = ShmFrame(),
+    withCursor = ShmFrame(),
+) {.lameRaises.} =
+  ## Supply the exact pixels and system monotonic timestamp of the realized
+  ## frame. Omit a pixel variant unless it was requested. Discard a token if
+  ## the frame was dropped. Requests that still apply can use the next frame.
+  if server.endpoint.fd < 0 or server.stepping:
+    failWire("finish capture outside step on an open display")
+  let scene = server.scene
+  let output = request.output
+  if request.source != scene or output == nil or not output.active or
+      request.epoch != output.captureEpoch or scene.sessionLocked or
+      not output.captureAvailable:
+    return
+  let width = int(output.geometry.modeWidth)
+  let height = int(output.geometry.modeHeight)
+  if sample.nanoseconds >= 1_000_000_000 or
+      (request.captures() and not withoutCursor.matchesOutput(width, height)) or
+      (request.captures(true) and not withCursor.matchesOutput(width, height)):
+    failWire("invalid completed output capture")
+  for i in 0 ..< server.clients.len:
+    server.clients[i].completeOutputCapture(
+      output, request.sequence, sample, withoutCursor, withCursor
+    )
 
 proc compose(
     server: DisplayServer, output: DisplayOutput, includeCursor: bool

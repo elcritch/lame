@@ -112,6 +112,16 @@ type
     sessionLockManager = "ext_session_lock_manager_v1"
     sessionLock = "ext_session_lock_v1"
     sessionLockSurface = "ext_session_lock_surface_v1"
+    outputCaptureSourceManager = "ext_output_image_capture_source_manager_v1"
+    imageCaptureSource = "ext_image_capture_source_v1"
+    imageCopyCaptureManager = "ext_image_copy_capture_manager_v1"
+    imageCopyCaptureSession = "ext_image_copy_capture_session_v1"
+    imageCopyCaptureFrame = "ext_image_copy_capture_frame_v1"
+    imageCopyCaptureCursorSession = "ext_image_copy_capture_cursor_session_v1"
+    inputMethodManager = "zwp_input_method_manager_v2"
+    inputMethod = "zwp_input_method_v2"
+    inputMethodKeyboardGrab = "zwp_input_method_keyboard_grab_v2"
+    inputMethodPopupSurface = "zwp_input_popup_surface_v2"
 
   SurfaceRole = enum
     noRole
@@ -156,6 +166,11 @@ type
       listening: bool
     of textInput:
       textInputObject: TextInputObject
+    of inputMethod:
+      inputMethodGeneration: uint64
+      inputMethodSerial: uint32
+      inputMethodSerials: TextInputSerials
+      inputMethodPending: TextInputBatch
     of relativePointer:
       relativePointerBase: Resource
     of swipeGesture, pinchGesture, holdGesture:
@@ -235,6 +250,19 @@ type
     of sessionLockSurface:
       lockCore, lockOwner: Resource
       lockWidth, lockHeight: int32
+    of imageCaptureSource:
+      sourceOutput: DisplayOutput
+    of imageCopyCaptureSession:
+      captureOutput: DisplayOutput
+      captureEpoch: uint64
+      captureFrameId: uint32
+      captureWithCursor, captureStopped: bool
+    of imageCopyCaptureFrame:
+      captureSession, captureBuffer: Resource
+      captureRequested: bool
+      captureSequence: uint64
+    of imageCopyCaptureCursorSession:
+      cursorCaptureRequested: bool
     of viewport, fractionalScale, alphaModifierSurface:
       extensionCore: Resource
     of xdgWmBase:
@@ -287,6 +315,8 @@ type
   ClientCapability* = enum
     sessionLockerCapability
     dataControlCapability
+    outputCaptureCapability
+    inputMethodCapability
 
   BufferCopy = object
     source: Resource
@@ -304,6 +334,8 @@ type
     bufferedWork*, closing*: bool
     capabilities: set[ClientCapability]
     activeLock: Resource
+    activeInputMethod: Resource
+    captureSyncEpoch: uint64
     eof, experimentalXdgShell, idleInhibitAdvertised: bool
     mappedSurfaces, popupStack, desktopRoles: seq[Resource]
     scene: Scene
@@ -345,6 +377,7 @@ const
     relativePointerManager, alphaModifier, cursorShapeManager, idleNotifier,
     pointerConstraints, xdgExporter, xdgImporter, layerShell, pointerGestures,
     textInputManager, sessionLockManager, dataControlManager,
+    outputCaptureSourceManager, imageCopyCaptureManager, inputMethodManager,
   ]
   LockInvalidDestroy = 0'u32
   LockInvalidUnlock = 1'u32
@@ -381,6 +414,15 @@ const
   AlphaModifierNoSurface = 0'u32
   DataControlUsedSource = 1'u32
   DataControlInvalidOffer = 1'u32
+  CaptureInvalidOption = 1'u32
+  CaptureDuplicateFrame = 1'u32
+  CaptureNoBuffer = 1'u32
+  CaptureInvalidBufferDamage = 2'u32
+  CaptureAlreadyCaptured = 3'u32
+  CaptureDuplicateSession = 1'u32
+  CaptureFailedUnknown = 0'u32
+  CaptureFailedConstraints = 1'u32
+  CaptureFailedStopped = 2'u32
   DataDeviceRole = 0'u32
   DataDeviceUsedSource = 1'u32
   DataSourceInvalidMask = 0'u32
@@ -588,6 +630,10 @@ func advertises(c: Client, kind: Kind): bool =
     c.seat != nil
   of dataControlManager:
     c.seat != nil and dataControlCapability in c.capabilities
+  of outputCaptureSourceManager, imageCopyCaptureManager:
+    outputCaptureCapability in c.capabilities
+  of inputMethodManager:
+    c.seat != nil and inputMethodCapability in c.capabilities
   of dmaBufGlobal:
     c.scene.renderer.dmaBuf.formats.len > 0
   of presentationManager:
@@ -2391,6 +2437,11 @@ proc clearOwnedResources(c: Client) =
   if cursor != nil and cursor.clientId == c.id:
     c.scene.setCursorShape(1)
   if c.seat != nil:
+    if c.seat.inputMethodClient == c.id:
+      c.seat.inputMethodClient = 0
+      c.seat.inputMethodEdits.setLen(0)
+    if c.seat.textInputActive != nil and c.seat.textInputActive.clientId == c.id:
+      c.seat.textInputActive = nil
     if c.seat.constraint != nil and c.seat.constraint.clientId == c.id:
       c.seat.endConstraint(c.scene)
     for i in countdown(c.seat.popupGrabs.high, 0):
@@ -2607,7 +2658,8 @@ proc textInputAvailabilityChanged*(c: Client) =
           c.announceGlobal(resource.id, index)
         else:
           c.send encodeWlRegistryGlobalRemove(resource.id, uint32(index + 1))
-    c.updateTextInputFocus(c.seat.keyboardFocus)
+    let target: Layer = if c.scene.sessionLocked: nil else: c.seat.keyboardFocus
+    c.updateTextInputFocus(target)
   except LameError:
     c.dropClient()
 
@@ -2629,6 +2681,47 @@ proc deliverTextInput*(c: Client, batch: TextInputBatch) =
         input.id, batch.preedit, batch.cursorBegin, batch.cursorEnd
       )
     c.send encodeZwpTextInputV3Done(input.id, batch.serial)
+  except LameError:
+    c.dropClient()
+
+proc syncInputMethod*(c: Client, input: TextInputObject) =
+  let ime = c.activeInputMethod
+  if c.closing or ime == nil:
+    return
+  try:
+    let update =
+      if input == nil:
+        TextInputUpdate()
+      else:
+        input.update
+    if ime.inputMethodGeneration != 0 and ime.inputMethodGeneration != update.generation:
+      ime.inputMethodGeneration = 0
+      ime.inputMethodSerials.forgetPending()
+      ime.inputMethodPending = TextInputBatch()
+      c.send encodeZwpInputMethodV2Deactivate(ime.id)
+      c.send encodeZwpInputMethodV2Done(ime.id)
+      ime.inputMethodSerials.record(TextInputUpdate())
+    if update.generation == 0:
+      return
+    let activated = ime.inputMethodGeneration != update.generation
+    if not activated and ime.inputMethodSerial == update.serial:
+      return
+    if activated:
+      c.send encodeZwpInputMethodV2Activate(ime.id)
+    let fields = update.fields
+    if fields.surrounding.isSome:
+      let surrounding = fields.surrounding.get()
+      c.send encodeZwpInputMethodV2SurroundingText(
+        ime.id, surrounding.text, uint32(surrounding.cursor), uint32(surrounding.anchor)
+      )
+    c.send encodeZwpInputMethodV2TextChangeCause(ime.id, fields.changeCause)
+    if fields.content.isSome:
+      let content = fields.content.get()
+      c.send encodeZwpInputMethodV2ContentType(ime.id, content.hint, content.purpose)
+    c.send encodeZwpInputMethodV2Done(ime.id)
+    ime.inputMethodGeneration = update.generation
+    ime.inputMethodSerial = update.serial
+    ime.inputMethodSerials.record(update)
   except LameError:
     c.dropClient()
 
@@ -4072,6 +4165,73 @@ func validTextIndex(text: string, index: int32): bool =
   index >= 0 and index <= text.len and
     (index == text.len or (ord(text[int(index)]) and 0xc0) != 0x80)
 
+proc handleInputMethodManager(
+    c: Client, manager: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "get_input_method":
+    let req = packet.decode(decodeZwpInputMethodManagerV2GetInputMethod)
+    discard c.nullable(req.seat, inputSeat)
+    let ime = c.register(req.inputMethod, inputMethod)
+    if c.seat.inputMethodClient != 0:
+      c.send encodeZwpInputMethodV2Unavailable(ime.id)
+    else:
+      c.seat.inputMethodClient = c.id
+      c.activeInputMethod = ime
+  else:
+    discard packet.decode(decodeZwpInputMethodManagerV2Destroy)
+    c.retire(manager.id)
+
+proc handleInputMethod(
+    c: Client, ime: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let owned = c.activeInputMethod == ime
+  case name
+  of "commit_string":
+    let req = packet.decode(decodeZwpInputMethodV2CommitString)
+    if owned and req.text.len <= 4000 and req.text.validateUtf8() == -1:
+      ime.inputMethodPending.hasCommit = true
+      ime.inputMethodPending.committed = some(req.text)
+  of "set_preedit_string":
+    let req = packet.decode(decodeZwpInputMethodV2SetPreeditString)
+    if owned and req.text.len <= 4000 and req.text.validateUtf8() == -1 and (
+      (req.cursorBegin == -1 and req.cursorEnd == -1) or (
+        req.text.validTextIndex(req.cursorBegin) and
+        req.text.validTextIndex(req.cursorEnd)
+      )
+    ):
+      ime.inputMethodPending.hasPreedit = true
+      ime.inputMethodPending.preedit = some(req.text)
+      ime.inputMethodPending.cursorBegin = req.cursorBegin
+      ime.inputMethodPending.cursorEnd = req.cursorEnd
+  of "delete_surrounding_text":
+    let req = packet.decode(decodeZwpInputMethodV2DeleteSurroundingText)
+    if owned and uint64(req.beforeLength) + uint64(req.afterLength) <= 4000:
+      ime.inputMethodPending.hasDelete = true
+      ime.inputMethodPending.beforeLength = req.beforeLength
+      ime.inputMethodPending.afterLength = req.afterLength
+  of "commit":
+    let req = packet.decode(decodeZwpInputMethodV2Commit)
+    if owned:
+      var batch = move(ime.inputMethodPending)
+      ime.inputMethodPending = TextInputBatch()
+      let input = c.seat.activeTextInput(c.scene)
+      if input != nil and ime.inputMethodSerials.resolve(req.serial, batch) and
+          batch.generation == input.update.generation:
+        c.seat.inputMethodEdits.add(move(batch))
+  of "get_input_popup_surface":
+    let req = packet.decode(decodeZwpInputMethodV2GetInputPopupSurface)
+    discard c.register(req.id, inputMethodPopupSurface)
+  of "grab_keyboard":
+    let req = packet.decode(decodeZwpInputMethodV2GrabKeyboard)
+    discard c.register(req.keyboard, inputMethodKeyboardGrab)
+  else:
+    discard packet.decode(decodeZwpInputMethodV2Destroy)
+    if owned:
+      c.seat.inputMethodClient = 0
+      c.seat.inputMethodEdits.setLen(0)
+      c.activeInputMethod = nil
+    c.retire(ime.id)
+
 proc commitTextInput(c: Client, input: TextInputObject) =
   input.update.serial = nextTextInputSerial(input.update.serial)
   if c.textInputFocus != nil:
@@ -4599,6 +4759,207 @@ proc createIdleNotification(
   timer.inputIdleOnly = inputOnly
   c.idleNotifications.add(timer)
 
+func captureActive(c: Client, session: Resource): bool =
+  let output = session.captureOutput
+  not session.captureStopped and output != nil and output.active and
+    output.captureAvailable and not c.scene.sessionLocked and
+    session.captureEpoch == output.captureEpoch
+
+proc failCapture(c: Client, frame: Resource, reason: uint32) {.lameRaises.} =
+  frame.captureSequence = 0
+  frame.captureBuffer = nil
+  c.send encodeExtImageCopyCaptureFrameV1Failed(frame.id, reason)
+
+proc outputCaptureChanged*(c: Client) =
+  if c.closing or outputCaptureCapability notin c.capabilities or
+      c.captureSyncEpoch == c.scene.outputCaptureEpoch:
+    return
+  c.captureSyncEpoch = c.scene.outputCaptureEpoch
+  let objects = c.objects
+  try:
+    for _, resource in objects:
+      if resource.kind == imageCopyCaptureFrame and resource.captureSequence != 0 and
+          not c.captureActive(resource.captureSession):
+        c.failCapture(resource, CaptureFailedStopped)
+    for _, resource in objects:
+      if resource.kind == imageCopyCaptureSession and not resource.captureStopped and
+          not c.captureActive(resource):
+        resource.captureStopped = true
+        c.send encodeExtImageCopyCaptureSessionV1Stopped(resource.id)
+  except LameError:
+    c.dropClient()
+
+func pendingOutputCapture*(c: Client, output: DisplayOutput): set[bool] =
+  if c.closing or outputCaptureCapability notin c.capabilities:
+    return {}
+  result = {}
+  let objects = c.objects
+  for _, resource in objects:
+    if resource.kind == imageCopyCaptureFrame and resource.captureSequence != 0 and
+        resource.captureSession.captureOutput == output and
+        c.captureActive(resource.captureSession):
+      result.incl(resource.captureSession.captureWithCursor)
+
+proc completeCapture(
+    c: Client, frame: Resource, sample: PresentationSample, pixels: ShmFrame
+) {.lameRaises.} =
+  try:
+    frame.captureBuffer.storage.writeFrame(pixels)
+  except LameError:
+    c.failCapture(frame, CaptureFailedUnknown)
+    return
+  frame.captureSequence = 0
+  frame.captureBuffer = nil
+  c.send encodeExtImageCopyCaptureFrameV1Transform(frame.id, 0)
+  c.send encodeExtImageCopyCaptureFrameV1Damage(
+    frame.id, 0, 0, int32(pixels.width), int32(pixels.height)
+  )
+  c.send encodeExtImageCopyCaptureFrameV1PresentationTime(
+    frame.id,
+    uint32(sample.seconds shr 32),
+    uint32(sample.seconds and 0xffff_ffff'u64),
+    sample.nanoseconds,
+  )
+  c.send encodeExtImageCopyCaptureFrameV1Ready(frame.id)
+
+proc completeOutputCapture*(
+    c: Client,
+    output: DisplayOutput,
+    sequence: uint64,
+    sample: PresentationSample,
+    withoutCursor, withCursor: ShmFrame,
+) =
+  if c.closing or outputCaptureCapability notin c.capabilities:
+    return
+  let objects = c.objects
+  try:
+    for _, resource in objects:
+      if resource.kind == imageCopyCaptureFrame and resource.captureSequence != 0 and
+          resource.captureSequence <= sequence and
+          resource.captureSession.captureOutput == output and
+          c.captureActive(resource.captureSession):
+        if resource.captureSession.captureWithCursor:
+          c.completeCapture(resource, sample, withCursor)
+        else:
+          c.completeCapture(resource, sample, withoutCursor)
+  except LameError:
+    c.dropClient()
+
+proc handleOutputCaptureSourceManager(
+    c: Client, manager: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "create_source":
+    let req = packet.decode(decodeExtOutputImageCaptureSourceManagerV1CreateSource)
+    let binding = c.nullable(req.output, output)
+    if binding == nil:
+      fail(manager.id, 0, "missing capture output")
+    let source = c.register(req.source, imageCaptureSource)
+    source.sourceOutput = binding.attachedOutput
+  else:
+    discard packet.decode(decodeExtOutputImageCaptureSourceManagerV1Destroy)
+    c.retire(manager.id)
+
+proc handleImageCopyCaptureManager(
+    c: Client, manager: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  case name
+  of "create_session":
+    let req = packet.decode(decodeExtImageCopyCaptureManagerV1CreateSession)
+    let source = c.nullable(req.source, imageCaptureSource)
+    if source == nil:
+      fail(manager.id, 0, "missing capture source")
+    if req.options > 1:
+      fail(manager.id, CaptureInvalidOption, "unknown image copy capture options")
+    let session = c.register(req.session, imageCopyCaptureSession)
+    session.captureOutput = source.sourceOutput
+    session.captureEpoch = source.sourceOutput.captureEpoch
+    session.captureWithCursor = req.options == 1
+    if c.captureActive(session):
+      c.send encodeExtImageCopyCaptureSessionV1BufferSize(
+        session.id,
+        uint32(session.captureOutput.geometry.modeWidth),
+        uint32(session.captureOutput.geometry.modeHeight),
+      )
+      c.send encodeExtImageCopyCaptureSessionV1ShmFormat(session.id, ShmXrgb8888)
+      c.send encodeExtImageCopyCaptureSessionV1ShmFormat(session.id, ShmArgb8888)
+      c.send encodeExtImageCopyCaptureSessionV1Done(session.id)
+    else:
+      session.captureStopped = true
+      c.send encodeExtImageCopyCaptureSessionV1Stopped(session.id)
+  of "create_pointer_cursor_session":
+    let req =
+      packet.decode(decodeExtImageCopyCaptureManagerV1CreatePointerCursorSession)
+    discard c.nullable(req.source, imageCaptureSource)
+    discard c.nullable(req.pointer, inputPointer)
+    discard c.register(req.session, imageCopyCaptureCursorSession)
+  else:
+    discard packet.decode(decodeExtImageCopyCaptureManagerV1Destroy)
+    c.retire(manager.id)
+
+proc handleImageCopyCaptureCursorSession(
+    c: Client, cursor: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "get_capture_session":
+    let req = packet.decode(decodeExtImageCopyCaptureCursorSessionV1GetCaptureSession)
+    if cursor.cursorCaptureRequested:
+      fail(cursor.id, CaptureDuplicateSession, "cursor capture session already created")
+    cursor.cursorCaptureRequested = true
+    let session = c.register(req.session, imageCopyCaptureSession)
+    # This output only supports embedding the cursor in its captured image.
+    session.captureStopped = true
+    c.send encodeExtImageCopyCaptureSessionV1Stopped(session.id)
+  else:
+    discard packet.decode(decodeExtImageCopyCaptureCursorSessionV1Destroy)
+    c.retire(cursor.id)
+
+proc handleImageCopyCaptureSession(
+    c: Client, session: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "create_frame":
+    let req = packet.decode(decodeExtImageCopyCaptureSessionV1CreateFrame)
+    if session.captureFrameId != 0:
+      fail(session.id, CaptureDuplicateFrame, "a capture frame is already live")
+    let frame = c.register(req.frame, imageCopyCaptureFrame)
+    session.captureFrameId = frame.id
+    frame.captureSession = session
+  else:
+    discard packet.decode(decodeExtImageCopyCaptureSessionV1Destroy)
+    c.retire(session.id)
+
+proc handleImageCopyCaptureFrame(
+    c: Client, frame: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name != "destroy" and frame.captureRequested:
+    fail(frame.id, CaptureAlreadyCaptured, "frame capture already requested")
+  case name
+  of "destroy":
+    discard packet.decode(decodeExtImageCopyCaptureFrameV1Destroy)
+    frame.captureSession.captureFrameId = 0
+    c.retire(frame.id)
+  of "attach_buffer":
+    let req = packet.decode(decodeExtImageCopyCaptureFrameV1AttachBuffer)
+    frame.captureBuffer = c.nullable(req.buffer, buffer)
+  of "damage_buffer":
+    let req = packet.decode(decodeExtImageCopyCaptureFrameV1DamageBuffer)
+    if req.x < 0 or req.y < 0 or req.width <= 0 or req.height <= 0:
+      fail(frame.id, CaptureInvalidBufferDamage, "invalid capture buffer damage")
+  else:
+    discard packet.decode(decodeExtImageCopyCaptureFrameV1Capture)
+    if frame.captureBuffer == nil:
+      fail(frame.id, CaptureNoBuffer, "frame capture needs a buffer")
+    frame.captureRequested = true
+    if not c.captureActive(frame.captureSession):
+      c.failCapture(frame, CaptureFailedStopped)
+    elif frame.captureBuffer.storage == nil or
+        frame.captureBuffer.storage.bufferDimensions() != (
+          int(frame.captureSession.captureOutput.geometry.modeWidth),
+          int(frame.captureSession.captureOutput.geometry.modeHeight),
+        ):
+      c.failCapture(frame, CaptureFailedConstraints)
+    else:
+      inc c.scene.outputCaptureSequence
+      frame.captureSequence = c.scene.outputCaptureSequence
+
 proc handleSessionLockManager(
     c: Client, manager: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
@@ -4614,6 +4975,9 @@ proc handleSessionLockManager(
       c.activeLock = lock
       lock.lockCanCancel = not c.scene.sessionLocked
       c.scene.sessionLocked = true
+      if c.seat != nil:
+        c.seat.textInputActive = nil
+        c.seat.inputMethodEdits.setLen(0)
       c.scene.lockClient = c.id
       c.scene.invalidateLockFrame()
       c.scene.sessionLockChanged()
@@ -4938,6 +5302,19 @@ proc dispatch(
     c.handleSessionLock(resource, name, packet)
   of sessionLockSurface:
     c.handleSessionLockSurface(resource, name, packet)
+  of outputCaptureSourceManager:
+    c.handleOutputCaptureSourceManager(resource, name, packet)
+  of imageCaptureSource:
+    discard packet.decode(decodeExtImageCaptureSourceV1Destroy)
+    c.retire(resource.id)
+  of imageCopyCaptureManager:
+    c.handleImageCopyCaptureManager(resource, name, packet)
+  of imageCopyCaptureSession:
+    c.handleImageCopyCaptureSession(resource, name, packet)
+  of imageCopyCaptureFrame:
+    c.handleImageCopyCaptureFrame(resource, name, packet)
+  of imageCopyCaptureCursorSession:
+    c.handleImageCopyCaptureCursorSession(resource, name, packet)
   of layerShell:
     c.handleLayerShell(resource, name, packet)
   of layerSurface:
@@ -5019,6 +5396,16 @@ proc dispatch(
     c.handleTextInputManager(resource, name, packet)
   of textInput:
     c.handleTextInput(resource, name, packet)
+  of inputMethodManager:
+    c.handleInputMethodManager(resource, name, packet)
+  of inputMethod:
+    c.handleInputMethod(resource, name, packet)
+  of inputMethodKeyboardGrab:
+    discard packet.decode(decodeZwpInputMethodKeyboardGrabV2Release)
+    c.retire(resource.id)
+  of inputMethodPopupSurface:
+    discard packet.decode(decodeZwpInputPopupSurfaceV2Destroy)
+    c.retire(resource.id)
   of relativePointerManager:
     if name == "destroy":
       discard packet.decode(decodeZwpRelativePointerManagerV1Destroy)

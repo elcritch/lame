@@ -394,6 +394,27 @@ and capture kernel completion timestamps while the alternate mode renders 180
 frame callbacks. With 3840×2160 as the alternate mode, `4k-flips.tsv` contains
 the measured samples. Choose a new `--logs` directory for each live run.
 
+## Embed private output capture
+
+`attachOutputCapturePeer(fd)` takes ownership of a connected Unix stream and
+gives that peer access to `ext-image-capture-source-v1` and
+`ext-image-copy-capture-v1`. Give the other end only to a process authorized to
+read the output. Each session selects a published output and offers framebuffer-sized ARGB8888 and XRGB8888 SHM
+buffers, with the option to include the cursor in the image. Each completed
+capture reports full-frame damage.
+
+Call `setOutputCaptureAvailable(true)` once the host can report realized
+frames. Take a `prepareOutputCapture()` token alongside each submission and use
+`token.captures()` and `token.captures(true)` to check whether to keep pixels
+without or with the cursor. A software presenter can use `compose()` and
+`compose(includeCursor = true)` for those snapshots. Pass the corresponding
+pixels and system monotonic presentation timestamp to `finishOutputCapture`
+when the submitted frame is realized. Call `setOutputCaptureAvailable(false)`
+on output loss or power-off. A mode change, output loss, or session lock stops
+existing sessions and invalidates their pending submissions. Hosts with several outputs
+pass the output ID to both availability and preparation calls. An output change
+revokes captures for that output, and session lock revokes them across all outputs.
+
 ## Try experimental xdg-shell
 
 Pass `--xdg-shell` to the headless executable to enable the toplevel configure and acknowledgement handshake. The headless loop drives frame callbacks for mapped windows from a 60 Hz monotonic clock.

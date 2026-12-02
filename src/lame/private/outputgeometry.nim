@@ -25,7 +25,8 @@ type
     name*, description*: string
     x*, y*: int32
     geometry*: OutputGeometry
-    active*, presentationInFlight*: bool
+    active*, presentationInFlight*, captureAvailable*: bool
+    captureEpoch*: uint64
 
 func bounds*(output: DisplayOutput): Rect =
   Rect(

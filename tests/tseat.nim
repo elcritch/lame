@@ -3339,3 +3339,191 @@ suite "Wayland drag-and-drop":
       discard peer.event(sourceId, 2)
       check peer.expectWord(seatId, 0) == SeatKeyboard
       check peer.peekHeader().isNone
+
+const
+  imeManagerName = "zwp_input_method_manager_v2"
+  imeSeat = 3'u32
+  imeManager = 4'u32
+  imeObject = 5'u32
+
+proc connectInputMethod(display: DisplayServer): Transport {.lameRaises.} =
+  var pair = default(array[2, cint])
+  check socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0
+  display.attachInputMethod(pair[0])
+  newTransport(pair[1])
+
+proc bindInputMethod(
+    ime: Transport, display: DisplayServer, globals: Table[string, uint32]
+) {.lameRaises.} =
+  ime.bindGlobal(globals.globalId("wl_seat"), "wl_seat", imeSeat)
+  ime.bindGlobal(globals.globalId(imeManagerName), imeManagerName, imeManager)
+  ime.request(imeManager, 0, [imeSeat, imeObject])
+  ime.exchange(display)
+  discard ime.event(imeSeat, 0)
+
+proc methodString(
+    ime: Transport, opcode: uint16, value: string, positions: openArray[uint32] = []
+) {.lameRaises.} =
+  var message = initWireMessage(imeObject, opcode)
+  message.addString(value)
+  for position in positions:
+    message.addUint(position)
+  message.finishMessage()
+  ime.enqueue(message.bytes)
+
+proc readEdit(peer: Transport, text: string, serial: uint32) {.lameRaises.} =
+  var pos = HeaderSize
+  check peer.takeTextEvent(3).readNullableString(pos).get() == text
+  pos = HeaderSize
+  check peer.takeTextEvent(5).readUint(pos) == serial
+
+suite "Trusted Wayland input method":
+  test "only a private peer can bind the manager and only one method owns the seat":
+    withSeat(display, path):
+      let ime = display.connectInputMethod()
+      defer:
+        ime.close()
+      let trusted = ime.discover(display)
+      check "zwp_text_input_manager_v3" notin trusted
+      check "ext_data_control_manager_v1" notin trusted
+      check "ext_session_lock_manager_v1" notin trusted
+      let public = connectClient(path)
+      defer:
+        public.close()
+      check imeManagerName notin public.discover(display)
+      public.bindGlobal(trusted.globalId(imeManagerName), imeManagerName, 3)
+      public.exchange(display)
+      let denial = public.event(1, 0)
+      var pos = HeaderSize
+      check denial.readUint(pos) == 2
+      check denial.readUint(pos) == 0
+      ime.bindInputMethod(display, trusted)
+      let notice = ime.event(2, 0)
+      pos = HeaderSize
+      let textInputGlobal = notice.readUint(pos)
+      check notice.readString(pos) == "zwp_text_input_manager_v3"
+      ime.request(imeManager, 0, [imeSeat, 6'u32])
+      ime.exchange(display)
+      discard ime.event(6, 6)
+      ime.request(imeObject, 6)
+      ime.exchange(display)
+      discard ime.event(1, 1)
+      pos = HeaderSize
+      check ime.event(2, 1).readUint(pos) == textInputGlobal
+
+  test "negotiates text state and applies atomic edits only to their focus generation":
+    withSeatOutput(display, path, 240, 180, true):
+      let caps = SeatPointer or SeatKeyboard
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
+      let ime = display.connectInputMethod()
+      defer:
+        ime.close()
+      ime.bindInputMethod(display, ime.discover(display))
+      discard ime.event(2, 0)
+      let lower = connectClient(path)
+      defer:
+        lower.close()
+      let upper = connectClient(path)
+      defer:
+        upper.close()
+      lower.mapWindow(display, 120, caps, 100, bindTextInput = true)
+      upper.mapWindow(display, 120, caps, 100, bindTextInput = true)
+      display.installKeymap()
+      lower.receive(display)
+      lower.readKeymap()
+      upper.receive(display)
+      upper.readKeymap()
+      display.sendInput(point(pointerEnter, 10, 10))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      lower.receive(display)
+      discard lower.takeTextEvent(0)
+      lower.request(16, 1)
+      lower.setSurrounding("éx", 2, 3)
+      lower.request(16, 4, [1'u32])
+      lower.request(16, 5, [3'u32, 1])
+      lower.request(16, 7)
+      lower.exchange(display)
+      ime.receive(display)
+      discard ime.event(imeObject, 0)
+      let surrounding = ime.event(imeObject, 2)
+      var pos = HeaderSize
+      check surrounding.readString(pos) == "éx"
+      check surrounding.readUint(pos) == 2
+      check surrounding.readUint(pos) == 3
+      pos = HeaderSize
+      check ime.event(imeObject, 3).readUint(pos) == 1
+      let content = ime.event(imeObject, 4)
+      pos = HeaderSize
+      check content.readUint(pos) == 3
+      check content.readUint(pos) == 1
+      discard ime.event(imeObject, 5) # done serial 1
+
+      ime.request(imeObject, 2, [2'u32, 1])
+      ime.methodString(0, "猫")
+      ime.methodString(1, "é", [2'u32, 2])
+      ime.exchange(display)
+      lower.receive(display)
+      check lower.peekHeader().isNone
+      ime.request(imeObject, 3, [1'u32])
+      ime.exchange(display)
+      lower.receive(display)
+      pos = HeaderSize
+      let deleted = lower.takeTextEvent(4)
+      check deleted.readUint(pos) == 2
+      check deleted.readUint(pos) == 1
+      pos = HeaderSize
+      check lower.takeTextEvent(3).readNullableString(pos).get() == "猫"
+      pos = HeaderSize
+      let preedit = lower.takeTextEvent(2)
+      check preedit.readNullableString(pos).get() == "é"
+      check preedit.readUint(pos) == 2
+      check preedit.readUint(pos) == 2
+      pos = HeaderSize
+      check lower.takeTextEvent(5).readUint(pos) == 1
+
+      lower.setSurrounding("new", 3, 3)
+      lower.request(16, 7)
+      lower.exchange(display)
+      ime.receive(display)
+      discard ime.event(imeObject, 2)
+      discard ime.event(imeObject, 3)
+      discard ime.event(imeObject, 4)
+      discard ime.event(imeObject, 5) # done serial 2
+      ime.methodString(0, "same field")
+      ime.request(imeObject, 3, [1'u32])
+      ime.exchange(display)
+      lower.receive(display)
+      lower.readEdit("same field", 1)
+
+      display.sendInput(point(pointerMotion, 145, 80))
+      display.click(1)
+      display.click(0)
+      ime.receive(display)
+      discard ime.event(imeObject, 1)
+      discard ime.event(imeObject, 5) # done serial 3
+      upper.receive(display)
+      discard upper.takeTextEvent(0)
+      upper.request(16, 1)
+      upper.request(16, 7)
+      upper.exchange(display)
+      ime.receive(display)
+      discard ime.event(imeObject, 0)
+      discard ime.event(imeObject, 3)
+      discard ime.event(imeObject, 5) # done serial 4, no surrounding text from lower
+      discard upper.seatEvents()
+      ime.methodString(0, "stale")
+      ime.request(imeObject, 3, [2'u32])
+      ime.exchange(display)
+      upper.receive(display)
+      check upper.peekHeader().isNone
+      ime.methodString(0, "fresh")
+      ime.request(imeObject, 3, [4'u32])
+      ime.exchange(display)
+      upper.receive(display)
+      upper.readEdit("fresh", 1)
+      check upper.peekHeader().isNone
+
+      ime.close()
+      upper.exchange(display)
+      discard upper.takeTextEvent(1)
+      check display.textInputUpdate().generation == 0
