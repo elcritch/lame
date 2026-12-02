@@ -48,19 +48,23 @@ build/lame-headless --window-manager-socket "$runtime/wm" "$runtime/wayland"
 
 In another terminal, set `runtime` to the printed directory and run
 `build/lame-tiler "$runtime/wm"`. Launch Wayland apps with
-`XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=wayland`. The tiler arranges up
-to the three oldest mapped windows without parents on the primary output.
-A single window gets the full logical work area. Two or three windows share
-it in equal columns, oldest on the left. The tiler respects client size
-limits and adjusts the layout as windows open and close. You can restart it
-while the applications keep running.
+`XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=wayland`. On each output, the tiler
+arranges up to the three oldest mapped windows without parents. A single window
+gets the full logical work area. Two or three windows share it in equal columns,
+oldest on the left. The tiler respects client size limits and panel reservations.
+It assigns a window to the output with the largest overlap with its committed
+bounds. Ties go to the first matching output in the snapshot, with the primary
+output first. Opening or closing a window, changing a work area, or unplugging
+an output updates the layout. You can restart the tiler while the apps keep running.
 
 Embedders can `import lame/windowmanager`, call `openWindowManager(path)`, and
 call `manager.step(display)` after each `display.step()` with a short timeout.
-Close the endpoint with `manager.close()`. Managers can use `connectWindowManager(path)`, `snapshot()`,
-`waitForChange(revision)` and `place(revision, id, bounds)`. Pass zero on first
-connection to get the current state immediately. Subsequent waits block the
-manager until the host has a newer snapshot. Intermediate changes may coalesce.
+Close the endpoint with `manager.close()`. External managers connect with
+`connectWindowManager(path)`. Use `snapshotOutputs()` for an immediate snapshot,
+`waitForOutputs(revision)` to wait for changes, and `place(revision, id, bounds)`
+to position a window. Passing zero to a wait returns the current state immediately.
+Intermediate changes may coalesce. The original `snapshot()` and `waitForChange()`
+methods provide the primary work area.
 
 Nimony policies can import `lame/windowindex` to build a Thetos persistent
 sorted map of mapped windows. Keys are stable window IDs. Updating an index
@@ -72,9 +76,9 @@ The wire representation is ordinary CBOR and works with other languages.
 var windows = default(WindowIndex)
 var revision = 0'u64
 while true:
-  let state = manager.waitForChange(revision)
+  let state = manager.waitForOutputs(revision)
   windows = windows.indexedWindows(state)
-  # Apply the manager's layout policy using state.workArea and windows.values.
+  # Apply the layout policy using state.outputs and windows.values.
   revision = state.revision
 ```
 
@@ -95,6 +99,9 @@ a replacement manager can acquire the socket and request a fresh snapshot.
 | Manager to host | `[1, 0]` | Request a snapshot. |
 | Manager to host | `[1, 2, revision]` | Wait for a change to the last snapshot on this connection. The reply uses opcode 0. |
 | Host to manager | `[1, 0, revision, locked, workArea, windows]` | Current snapshot. `workArea` is `[x, y, width, height]` in global logical coordinates. `windows` is the canonical CBOR inventory described above. |
+| Manager to host | `[1, 3]` | Request a snapshot with all active outputs. |
+| Manager to host | `[1, 4, revision]` | Wait for a change to the window or output inventory. The reply uses opcode 3. |
+| Host to manager | `[1, 3, revision, locked, outputs, windows]` | Each output is `[id, bounds, workArea]`, primary first. Both rectangles are `[x, y, width, height]` in global logical coordinates. The ID is stable until the host removes the output. |
 | Manager to host | `[1, 1, revision, windowId, [x, y, width, height]]` | Request one placement using a revision from this connection. |
 | Host to manager | `[1, 1, status]` | `0` accepted, `1` stale revision, `2` unavailable window or geometry, `3` locked. |
 
@@ -103,17 +110,21 @@ an integer `bounds` map with `x`, `y`, `width` and `height`, and integer
 `minWidth`, `minHeight`, `maxWidth` and `maxHeight` size limits. A `parentId` of
 zero means no mapped parent. A zero size limit means the client left it unset.
 
-Revisions change with the inventory, work area, and lock transitions. Placement
+Both snapshot types track window changes, the primary work area, and lock
+transitions. The all-output snapshot also tracks output additions and removals
+and changes to any output's logical bounds or work area. Switching snapshot
+types returns the requested state immediately. Placement
 requires the last revision returned to the manager to still be current. The
 compositor evaluates each placement independently. An accepted placement takes
 effect when the client acknowledges its configure and commits its surface.
-While locked, the snapshot contains an empty inventory and a zero work area.
+While locked, window and output inventories are empty and the primary work area is zero.
 Malformed frames and unsupported versions close the manager connection.
 
 After replaying the Atlas lock, install Foot and run `sh tools/check-window-manager.sh`
-to build both programs and run the protocol and lock tests. The Foot test checks
-that live terminals resize as windows open and close and keep their PTYs across
-a tiler restart.
+to run the protocol, lock, and Foot tests. These check live retiling, PTY
+survival across a tiler restart, and independent layouts on two headless
+outputs. The two-output test unplugs a scaled output and verifies that the
+same terminals retile on the survivor.
 
 ## Wayland client protocols
 

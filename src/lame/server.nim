@@ -45,6 +45,10 @@ type
     idleResetOnUnlock: bool
     retryAcceptAt: MonoTime
 
+  ManagedOutput* = object ## An output's global logical bounds and work area.
+    id*: OutputId
+    bounds*, workArea*: Rect
+
   OutputCaptureRequest* = object
     ## Pending copies to associate with one frame submitted to the output.
     source: Scene
@@ -575,6 +579,16 @@ proc windowWorkArea*(server: DisplayServer): Rect =
       server.scene.primaryOutput() != nil:
     return server.scene.workArea()
   Rect()
+
+proc managedOutputs*(server: DisplayServer): seq[ManagedOutput] =
+  ## Reports active outputs, with the primary output first. Hidden during lock.
+  result = @[]
+  if server.endpoint.fd >= 0 and not server.scene.sessionLocked:
+    for i in 0 ..< server.scene.outputs.len:
+      let output = server.scene.outputs[i]
+      result.add(
+        ManagedOutput(id: output.id, bounds: output.bounds(), workArea: output.workArea)
+      )
 
 proc placeWindow*(
     server: DisplayServer, id: uint64, bounds: Rect

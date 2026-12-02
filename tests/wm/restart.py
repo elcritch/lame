@@ -155,14 +155,16 @@ def tiler_snapshots(tiler, manager):
                         pending = False
                         downstream.sendall(header + payload)
                         reply = decode_cbor(payload)
-                        if reply[:2] == [1, 0]:
-                            revision, windows = manager_state(reply)
-                            return windows
+                        if reply[:2] == [1, 3]:
+                            _, _, revision, locked, outputs, inventory = reply
+                            assert not locked
+                            windows = {window["appId"]: window for window in inventory}
+                            return outputs, windows
 
                 def wait_until_idle():
                     nonlocal pending
                     header, payload = read_frame(requests)
-                    assert decode_cbor(payload) == [1, 2, revision]
+                    assert decode_cbor(payload) == [1, 4, revision]
                     upstream.sendall(header + payload)
                     pending = True
                     # Let the headless host process the request before changing any windows.
@@ -173,7 +175,7 @@ def tiler_snapshots(tiler, manager):
 
 
 @contextmanager
-def display(headless):
+def display(headless, **process_options):
     with tempfile.TemporaryDirectory(prefix="lame-wm-", dir="/tmp") as name:
         directory = Path(name)
         manager = directory / "wm"
@@ -184,7 +186,8 @@ def display(headless):
         config = directory / "foot.ini"
         config.write_text("[main]\nfont=monospace:size=11\nworkers=1\nresize-by-cells=no\n"
                           "initial-window-size-pixels=240x200\n")
-        with process([headless, "--window-manager-socket", manager, wayland], env=env) as host:
+        with process([headless, "--window-manager-socket", manager, wayland], env=env,
+                     **process_options) as host:
             wait_for(manager.is_socket, "the manager socket")
             assert stat.S_IMODE(manager.stat().st_mode) == 0o600
             yield host, manager, env
@@ -202,14 +205,15 @@ def terminal(manager, env, label):
 
 def run_live(headless, tiler):
     with display(headless) as (_, manager, env), tiler_snapshots(tiler, manager) as (snapshot, wait_until_idle):
-        assert not snapshot()
+        outputs, windows = snapshot()
+        assert len(outputs) == 1 and not windows
         wait_until_idle()
 
         def wait_for_columns(*labels):
             names = {f"lame.test.{label}" for label in labels}
 
             def applied():
-                windows = snapshot()
+                _, windows = snapshot()
                 if set(windows) != names:
                     return False
                 count = len(windows)

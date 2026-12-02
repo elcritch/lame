@@ -12,7 +12,7 @@ import ./server
 import ./private/[displaysocket, oscompat, unixsocket, windowmanagerwire]
 include ./private/errorpragmas
 
-export WindowManagerState, PlacementStatus
+export ManagedOutput, WindowManagerState, PlacementStatus
 
 const FrameHeaderSize = 4
 
@@ -33,8 +33,10 @@ type
     sent: int
     wasLocked: bool
     state: WindowManagerState
-    issuedRevision, activityToken: uint64
-    waiting: bool
+    # Both reply shapes share a sequence, but secondary changes leave the last
+    # legacy revision current.
+    legacyRevision, issuedRevision, activityToken: uint64
+    issuedOutputs, waiting: bool
 
   WindowManagerClient* = ref object
     peer: Peer
@@ -107,7 +109,9 @@ proc dropPeer(host: WindowManagerHost) =
   host.outgoing = ""
   host.sent = 0
   host.state = WindowManagerState()
+  host.legacyRevision = 0
   host.issuedRevision = 0
+  host.issuedOutputs = false
   host.waiting = false
 
 proc close*(host: WindowManagerHost) =
@@ -204,19 +208,30 @@ proc refreshState(host: WindowManagerHost, display: DisplayServer) =
     proc(a, b: ManagedWindow): int =
       cmp(a.id, b.id)
   )
-  if host.state.revision == 0 or host.state.locked != locked or
-      host.state.workArea != workArea or host.state.windows != windows:
+  let outputs = display.managedOutputs()
+  let legacyChanged =
+    host.state.revision == 0 or host.state.locked != locked or
+    host.state.workArea != workArea or host.state.windows != windows
+  if legacyChanged or host.state.outputs != outputs:
     host.state = WindowManagerState(
       revision: host.state.revision + 1,
       locked: locked,
       workArea: workArea,
+      outputs: outputs,
       windows: windows,
     )
+    if legacyChanged:
+      host.legacyRevision = host.state.revision
 
-proc queueState(host: WindowManagerHost) {.lameRaises.} =
+func currentRevision(host: WindowManagerHost, includeOutputs: bool): uint64 =
+  if includeOutputs: host.state.revision else: host.legacyRevision
+
+proc queueState(host: WindowManagerHost, includeOutputs: bool) {.lameRaises.} =
   try:
-    host.outgoing = framed(encodeManagerState(host.state))
-    host.issuedRevision = host.state.revision
+    let revision = host.currentRevision(includeOutputs)
+    host.outgoing = framed(encodeManagerState(host.state, revision, includeOutputs))
+    host.issuedRevision = revision
+    host.issuedOutputs = includeOutputs
     host.waiting = false
   except CborException as error:
     failWire(error.msg)
@@ -232,19 +247,22 @@ proc respond(host: WindowManagerHost, display: DisplayServer) {.lameRaises.} =
         if host.state.locked:
           placementLocked
         elif host.issuedRevision == 0 or command.revision != host.issuedRevision or
-          command.revision != host.state.revision:
+          command.revision != host.currentRevision(host.issuedOutputs):
           placementStale
         elif display.placeWindow(command.id, command.bounds):
           placementAccepted
         else:
           placementUnavailable
       host.outgoing = framed(encodePlacementStatus(status))
-    of requestState, waitForState:
-      if command.kind == waitForState and command.revision == host.issuedRevision and
-          command.revision == host.state.revision:
+    of requestState, waitForState, requestOutputState, waitForOutputState:
+      let includeOutputs = command.kind in {requestOutputState, waitForOutputState}
+      if command.kind in {waitForState, waitForOutputState} and command.revision != 0 and
+          command.revision == host.issuedRevision and
+          includeOutputs == host.issuedOutputs and
+          command.revision == host.currentRevision(includeOutputs):
         host.waiting = true
       else:
-        host.queueState()
+        host.queueState(includeOutputs)
   except CborException as error:
     failWire(error.msg)
 
@@ -260,9 +278,9 @@ proc service(host: WindowManagerHost, display: DisplayServer) {.lameRaises.} =
       host.dropPeer()
       return
     host.refreshState(display)
-    if host.issuedRevision == host.state.revision:
+    if host.issuedRevision == host.currentRevision(host.issuedOutputs):
       return
-    host.queueState()
+    host.queueState(host.issuedOutputs)
   elif host.outgoing.len == 0:
     if not host.peer.receive(host.incoming, MaxManagerRequest):
       return
@@ -285,6 +303,7 @@ proc step*(host: WindowManagerHost, display: DisplayServer) =
       if host.outgoing.len != 0:
         host.dropPeer()
       host.state = WindowManagerState(revision: host.state.revision + 1, locked: true)
+      host.legacyRevision = host.state.revision
   host.wasLocked = locked
   try:
     if host.peer.fd < 0:
@@ -324,6 +343,26 @@ proc waitForChange*(
   ## Waits for a different snapshot. Pass zero to get the first snapshot.
   try:
     decodeManagerState(client.exchange(encodeWaitRequest(revision)))
+  except CborException as error:
+    failWire(error.msg)
+
+proc snapshotOutputs*(client: WindowManagerClient): WindowManagerState {.lameRaises.} =
+  ## Requests a snapshot with logical output bounds and work areas, primary first.
+  try:
+    decodeManagerState(
+      client.exchange(encodeOutputStateRequest()), includeOutputs = true
+    )
+  except CborException as error:
+    failWire(error.msg)
+
+proc waitForOutputs*(
+    client: WindowManagerClient, revision: uint64
+): WindowManagerState {.lameRaises.} =
+  ## Waits for the output-aware snapshot to change. Pass zero for the first snapshot.
+  try:
+    decodeManagerState(
+      client.exchange(encodeOutputWaitRequest(revision)), includeOutputs = true
+    )
   except CborException as error:
     failWire(error.msg)
 

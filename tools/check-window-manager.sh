@@ -11,3 +11,5 @@ done
 "$nimony" c -d:lameWindowManager --nimcache:"$build/cache" -o:"$build/headless" examples/headless.nim
 "$nimony" c --nimcache:"$build/cache" -o:"$build/tiler" examples/tiler.nim
 python3 -B tests/wm/restart.py "$build/headless" "$build/tiler"
+"$nimony" c --nimcache:"$build/cache" -o:"$build/outputhost" tests/wm/outputhost.nim
+python3 -B tests/wm/outputs.py "$build/outputhost" "$build/tiler"

@@ -111,6 +111,40 @@ proc mapWindow(peer: Transport, display: DisplayServer) {.lameRaises.} =
   peer.exchange(display)
   discard peer.event(9, 0)
 
+proc mapPanel(
+    peer: Transport, display: DisplayServer, output: OutputId
+) {.lameRaises.} =
+  let globals = peer.discover(display)
+  for (name, id) in [
+    ("wl_compositor", 3'u32),
+    ("zwlr_layer_shell_v1", 4'u32),
+    ("wp_single_pixel_buffer_manager_v1", 5'u32),
+  ]:
+    peer.bindGlobal(globals.globalId(name), name, id)
+  peer.bindGlobal(output, "wl_output", 6)
+  peer.request(3, 0, [7'u32])
+  var role = initWireMessage(4, 0)
+  for word in [8'u32, 7, 6, 2]:
+    role.addUint(word)
+  role.addString("test-panel")
+  role.finishMessage()
+  peer.enqueue(role.bytes)
+  peer.request(8, 0, [1'u32, 1])
+  peer.request(8, 1, [1'u32]) # top anchor
+  peer.request(8, 2, [1'u32]) # exclusive zone
+  peer.request(7, 6)
+  peer.exchange(display)
+  discard peer.event(6, 0)
+  discard peer.event(6, 1)
+  let configure = peer.event(8, 0)
+  var position = HeaderSize
+  peer.request(8, 6, [configure.readUint(position)])
+  peer.request(5, 1, [9'u32, high(uint32), 0, 0, high(uint32)])
+  peer.request(7, 1, [9'u32, 0, 0])
+  peer.request(7, 6)
+  peer.exchange(display)
+  discard peer.event(9, 0)
+
 template withManager(body: untyped) {.untypedTemplate.} =
   block:
     let directory = createTempDir("lame-wm-", "")
@@ -162,6 +196,12 @@ suite "Private window manager":
       check encodeWaitRequest(10) == "\x83\x01\x02\x0a"
       check decodeManagerCommand(encodeWaitRequest(10)) ==
         ManagerCommand(kind: waitForState, revision: 10)
+      check encodeOutputStateRequest() == "\x82\x01\x03"
+      check decodeManagerCommand(encodeOutputStateRequest()) ==
+        ManagerCommand(kind: requestOutputState)
+      check encodeOutputWaitRequest(10) == "\x83\x01\x04\x0a"
+      check decodeManagerCommand(encodeOutputWaitRequest(10)) ==
+        ManagerCommand(kind: waitForOutputState, revision: 10)
       let rect = Rect(x: -1, y: 1, width: 3, height: 2)
       let encoded = encodePlacementRequest(1, 2, rect)
       check encoded == "\x85\x01\x01\x01\x02\x84\x20\x01\x03\x02"
@@ -171,11 +211,44 @@ suite "Private window manager":
     except CborException as error:
       quit error.msg, 1
     for malformed in [
-      "\x82\x02\x00", "\x82\x01\x00\x00", "\x85\x01\x01", "\x82\x01\x03",
-      "\x9f\x01\x00\xff", "\x82\x01\x02", "\x83\x01\x02\x20",
+      "\x82\x02\x00", "\x82\x01\x00\x00", "\x83\x01\x03\x00", "\x9f\x01\x00\xff",
+      "\x82\x01\x02", "\x83\x01\x02\x20", "\x82\x01\x04", "\x83\x01\x04\x20",
     ]:
       expect CborException:
         discard decodeManagerCommand(malformed)
+    when defined(nimony):
+      expect CborException:
+        discard decodeManagerCommand("\x85\x01\x01")
+    else:
+      expect IOError:
+        discard decodeManagerCommand("\x85\x01\x01")
+
+  test "output-aware state validates its wire shape and preserves logical coordinates":
+    let bounds = Rect(x: -2, y: 1, width: 6, height: 5)
+    let area = Rect(x: -2, y: 2, width: 6, height: 4)
+    let state = WindowManagerState(
+      revision: 8,
+      workArea: area,
+      outputs: @[ManagedOutput(id: 4, bounds: bounds, workArea: area)],
+    )
+    let encoded =
+      "\x86\x01\x03\x08\xf4\x81\x83\x04\x84\x21\x01\x06\x05\x84\x21\x02\x06\x04\x80"
+    try:
+      check encodeManagerState(state, includeOutputs = true) == encoded
+      check decodeManagerState(encoded, includeOutputs = true) == state
+    except CborException as error:
+      quit error.msg, 1
+    expect CborException:
+      discard decodeManagerState(encoded)
+    for malformed in [
+      encoded & "\x00", "\x86\x01\x03\x08\xf4\x9a\xff\xff\xff\xff",
+      "\x86\x01\x03\x08\xf4\x81\x82\x04\x80\x80",
+      "\x86\x01\x03\x08\xf4\x81\x83\x20\x80\x80",
+      "\x86\x01\x03\x08\xf4\x81\x83\x04\x83\x01\x01\x01\x80\x80",
+      "\x86\x01\x03\x08\xf4\x81\x83\x04\x84\x21\x01\x06\x05\x84\x21\x02\x06\x05\x80",
+    ]:
+      expect CborException:
+        discard decodeManagerState(malformed, includeOutputs = true)
 
   test "oversized and invalid frames disconnect only the manager and clear partial input":
     withManager:
@@ -363,6 +436,96 @@ suite "Private window manager":
       let fresh =
         decodeManagerState(manager.exchange(display, replacement, encodeWaitRequest(1)))
       check fresh.windows == initial.windows
+
+  test "output watches detect secondary layout and reservation changes":
+    withManager:
+      let primary = display.outputIds()[0]
+      let secondary = display.addOutput(12, 8, x = -6, y = 2, scale = 240)
+      let fd = connectManager(managerPath)
+      defer:
+        discard posix.close(fd)
+      let initial = decodeManagerState(
+        manager.exchange(display, fd, encodeOutputStateRequest()), includeOutputs = true
+      )
+      check initial.outputs.len == 2
+      check initial.outputs[0].id == primary and initial.outputs[1].id == secondary
+      check initial.outputs[1].bounds == Rect(x: -6, y: 2, width: 6, height: 4)
+      check initial.outputs[1].workArea == initial.outputs[1].bounds
+      let id = initial.windows[0].id
+      display.configureOutput(secondary, 12, 8, x = -6, y = -2, scale = 240)
+      let placement = manager.exchange(
+        display,
+        fd,
+        encodePlacementRequest(initial.revision, id, initial.windows[0].bounds),
+      )
+      check decodePlacementStatus(placement) == placementStale
+      let moved = decodeManagerState(
+        manager.exchange(display, fd, encodeOutputWaitRequest(initial.revision)),
+        includeOutputs = true,
+      )
+      check moved.revision > initial.revision and moved.windows == initial.windows
+      check moved.outputs[1].bounds == Rect(x: -6, y: -2, width: 6, height: 4)
+      fd.sendRequest(encodeOutputWaitRequest(moved.revision))
+      manager.step(display)
+      check fd.expectsNoReply()
+      let panel = connectClient(managerPath.parentDir / "display")
+      defer:
+        panel.close()
+      panel.mapPanel(display, secondary)
+      manager.step(display)
+      let reserved = decodeManagerState(fd.readReply(), includeOutputs = true)
+      check reserved.revision > moved.revision and reserved.windows == moved.windows
+      check reserved.outputs[0] == moved.outputs[0]
+      check reserved.outputs[1].bounds == moved.outputs[1].bounds
+      check reserved.outputs[1].workArea == Rect(x: -6, y: -1, width: 6, height: 3)
+
+      let legacy =
+        decodeManagerState(manager.exchange(display, fd, encodeStateRequest()))
+      check legacy.outputs.len == 0 and legacy.workArea == reserved.workArea
+      fd.sendRequest(encodeWaitRequest(legacy.revision))
+      manager.step(display)
+      display.removeOutput(secondary)
+      manager.step(display)
+      check fd.expectsNoReply()
+      display.setOutputMode(16, 10)
+      manager.step(display)
+      check decodeManagerState(fd.readReply()).workArea == Rect(width: 16, height: 10)
+
+  test "output watches hide the layout on lock and restore it on unlock":
+    withManager:
+      discard display.addOutput(12, 8, x = 12)
+      let fd = connectManager(managerPath)
+      defer:
+        discard posix.close(fd)
+      let initial = decodeManagerState(
+        manager.exchange(display, fd, encodeOutputWaitRequest(0)), includeOutputs = true
+      )
+      check initial.outputs.len == 2 and initial.windows.len == 1
+      fd.sendRequest(encodeOutputWaitRequest(initial.revision))
+      manager.step(display)
+      let locker = display.connectLocker()
+      defer:
+        locker.close()
+      locker.request(3, 1, [4'u32])
+      locker.exchange(display)
+      manager.step(display)
+      let hidden = decodeManagerState(fd.readReply(), includeOutputs = true)
+      check hidden.revision > initial.revision and hidden.locked
+      check hidden.outputs.len == 0 and hidden.windows.len == 0 and
+        hidden.workArea == Rect()
+      fd.sendRequest(encodeOutputWaitRequest(hidden.revision))
+      manager.step(display)
+      let frame = display.sessionLockFrame()
+      for output in initial.outputs:
+        display.confirmSessionLock(output.id, frame)
+      locker.exchange(display)
+      discard locker.event(4, 0)
+      locker.request(4, 2)
+      locker.exchange(display)
+      manager.step(display)
+      let restored = decodeManagerState(fd.readReply(), includeOutputs = true)
+      check restored.revision > hidden.revision and not restored.locked
+      check restored.outputs == initial.outputs and restored.windows == initial.windows
 
   test "an external policy can retain and update immutable window indexes":
     var state = WindowManagerState(
