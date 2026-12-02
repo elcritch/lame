@@ -21,11 +21,11 @@ for example in headless nested simple_shm; do
     -o:"$build/$example" "examples/$example.nim"
 done
 
-portal_packages='gio-2.0 pangoft2 libpng'
+portal_packages='gio-2.0 libpng'
 if pkg-config --exists $portal_packages; then
   portal_cflags=$(pkg-config --cflags $portal_packages)
   portal_libs=$(pkg-config --libs $portal_packages)
-  printf '\nTesting Screenshot selector text and PNG output\n'
+  printf '\nTesting Screenshot selector helper protocol and PNG output\n'
   # shellcheck disable=SC2086
   "$cc" -std=gnu17 -Wall -Wextra -Werror $portal_cflags -Iexamples/portal \
     examples/portal/screenshotui.c tests/portal/tscreenshotui.c \
@@ -58,7 +58,7 @@ if pkg-config --exists $portal_packages; then
   printf '\nChecking Screenshot portal library dependencies\n'
   portal_dependencies=$(ldd "$build/portal-host" "$build/standalone-portal")
   case "$portal_dependencies" in
-    *libcairo* | *libpixman*)
+    *libcairo* | *libpixman* | *libpango*)
       printf '%s\n' "$portal_dependencies" >&2
       exit 1
       ;;

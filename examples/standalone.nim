@@ -67,7 +67,7 @@ type
 
   Configuration = object
     card, connector, mode, socket, outputControl: string
-    vncSocket, windowManagerSocket: string
+    vncSocket, windowManagerSocket, screenshotPanelHelper: string
     clipboardManager, sessionLocker, inputMethod, captureHelper, portalGrim: string
     devices, clipboardArgs, lockerArgs, inputMethodArgs, captureArgs: seq[string]
     lockOnStart, portalNative: bool
@@ -197,10 +197,11 @@ const usage =
   "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start] " &
   "[--capture-helper absolute-path] [--capture-arg argument] " &
   "[--screenshot-portal-native | --screenshot-portal absolute-grim-path] " &
-  "[--vnc-socket absolute-path] " & "[--window-manager-socket absolute-path]"
+  "[--screenshot-panel-helper absolute-path] " & "[--vnc-socket absolute-path] " &
+  "[--window-manager-socket absolute-path]"
 
 const screenshotPortalBuild =
-  "Build with -d:lameScreenshotPortal, Gio, PangoFT2, and libpng to enable the screenshot portal."
+  "Build with -d:lameScreenshotPortal, Gio, and libpng to enable the screenshot portal."
 
 let SIGUSR1 {.importc, header: "<signal.h>".}: cint
 
@@ -314,6 +315,14 @@ proc configuration(): Configuration {.lameRaises.} =
             "Specify one absolute grim executable path for the screenshot portal."
           )
         result.portalGrim = value
+      else:
+        failWire(screenshotPortalBuild)
+    of "--screenshot-panel-helper":
+      when defined(lameScreenshotPortal):
+        if result.screenshotPanelHelper.len != 0 or value.len == 0 or value[0] != '/' or
+            '\0' in value:
+          failWire("Specify one absolute screenshot panel helper path.")
+        result.screenshotPanelHelper = value
       else:
         failWire(screenshotPortalBuild)
     of "--window-manager-socket":
@@ -659,9 +668,14 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     defer:
       portal.close()
     if config.portalNative:
-      portal.start(interactive = true)
+      portal.start(interactive = true, panelHelper = config.screenshotPanelHelper)
     elif config.portalGrim.len > 0:
-      portal.start(config.portalGrim, socketPath, interactive = true)
+      portal.start(
+        config.portalGrim,
+        socketPath,
+        interactive = true,
+        panelHelper = config.screenshotPanelHelper,
+      )
   when defined(lameLiveVnc):
     var mirror = LiveMirror()
     defer:
@@ -867,23 +881,25 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       let revision = display.sceneRevision()
       let cursorRevision = display.cursorRevision()
       when defined(lameScreenshotPortal):
-        let showSelector = portal.selector.active()
+        let selecting = portal.selector.active()
+        let showSelector = portal.selector.ready()
         let selectorChanged = portal.selector.revision != lastSelectorRevision
         var drawnPrompt = 0'u64
       else:
+        const selecting = false
         const showSelector = false
         const selectorChanged = false
       let native = display.usesNativeCursor()
       let nativeX = if native: x else: -1.cint
       let nativeY = if native: y else: -1.cint
       var capture =
-        if captureConfigured and not showSelector:
+        if captureConfigured and not selecting:
           display.prepareOutputCapture()
         else:
           OutputCaptureRequest()
       var screen = 0'u64
       when defined(lameScreenshotPortal):
-        if not showSelector:
+        if not selecting:
           screen = portal.screenCaptureRequest()
       let retainWithoutCursor = capture.captures() or screen != 0
       var capturePending = retainWithoutCursor or capture.captures(true)

@@ -1,63 +1,53 @@
 #include "screenshotui.h"
 
+#include <gio/gio.h>
 #include <limits.h>
-#include <pango/pangoft2.h>
 #include <png.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
+#include <unistd.h>
 
-enum { PanelMargin = 12, ButtonWidth = 76, ButtonTop = 78, ButtonHeight = 29 };
-static const uint32_t background = 0xff1a2130, accent = 0xff478ff0;
-static const uint32_t button_background = 0xff303d52, light = 0xffffffff;
-static const uint32_t muted = 0xffdbe3f0;
+#ifdef __FreeBSD__
+#include <sys/sysctl.h>
+#endif
 
-static void fill(uint32_t *pixels, int stride, int x, int y, int width, int height,
-                 uint32_t color) {
-  for (int row = y; row < y + height; ++row)
-    for (int column = x; column < x + width; ++column)
-      pixels[(size_t)row * stride + column] = color;
-}
+enum { MaxPanelWidth = 420, PanelHeight = 119, MaxRequesterChars = 128 };
 
-static uint32_t blend(uint32_t background, uint32_t foreground, unsigned coverage) {
-  uint32_t pixel = 0xff000000;
-  for (int shift = 0; shift < 24; shift += 8) {
-    unsigned src = (foreground >> shift) & 255;
-    unsigned dst = (background >> shift) & 255;
-    pixel |= ((src * coverage + dst * (255 - coverage) + 127) / 255) << shift;
-  }
-  return pixel;
-}
+struct LameScreenshotPanel {
+  GSubprocess *child;
+  size_t expected, received;
+  gboolean eof;
+  gint64 deadline;
+  uint8_t *rgba;
+};
 
-static int text(uint32_t *pixels, FT_Bitmap *mask, PangoLayout *layout,
-                int x, int baseline, int available,
-                int centered, uint32_t color, const char *label) {
-  int width = mask->pitch;
-  int height = mask->rows;
-  pango_layout_set_width(layout, available * PANGO_SCALE);
-  pango_layout_set_text(layout, label, -1);
-  PangoRectangle ink, logical;
-  pango_layout_get_pixel_extents(layout, &ink, &logical);
-  if (centered)
-    x += (available - logical.width) / 2;
-  int y = baseline - PANGO_PIXELS(pango_layout_get_baseline(layout));
-  memset(mask->buffer, 0, (size_t)mask->pitch * mask->rows);
-  pango_ft2_render_layout(mask, layout, x, y);
-  for (int row = MAX(0, y + ink.y); row < MIN(height, y + ink.y + ink.height); ++row) {
-    for (int column = MAX(0, x + ink.x);
-         column < MIN(width, x + ink.x + ink.width); ++column) {
-      size_t offset = (size_t)row * width + column;
-      unsigned coverage = mask->buffer[offset];
-      if (coverage)
-        pixels[offset] = blend(pixels[offset], color, coverage);
-    }
-  }
-  return logical.width;
+char *lame_screenshot_default_panel_helper(void) {
+#if defined(__linux__) || defined(__FreeBSD__)
+  char path[PATH_MAX];
+#ifdef __linux__
+  ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
+  if (length <= 0 || (size_t)length == sizeof(path) - 1)
+    return NULL;
+  path[length] = '\0';
+#else
+  int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+  size_t length = sizeof(path);
+  if (sysctl(mib, G_N_ELEMENTS(mib), path, &length, NULL, 0) < 0 ||
+      !length || path[length - 1] != '\0')
+    return NULL;
+#endif
+  if (path[0] != '/')
+    return NULL;
+  g_autofree char *dir = g_path_get_dirname(path);
+  return g_build_filename(dir, "lame-screenshot-panel", NULL);
+#else
+  return NULL;
+#endif
 }
 
 static void requester_name(char *name, const char *app_id) {
   // Bound layout input and keep line breaks and directional controls out of the label.
-  for (int i = 0; i < 128 && *app_id; ++i) {
+  for (int i = 0; i < MaxRequesterChars && *app_id; ++i) {
     gunichar c = g_utf8_get_char_validated(app_id, -1);
     if (c == (gunichar)-1 || c == (gunichar)-2) {
       c = 0xfffd;
@@ -77,81 +67,88 @@ static void requester_name(char *name, const char *app_id) {
   *name = '\0';
 }
 
-static void button(uint32_t *pixels, FT_Bitmap *mask, PangoLayout *layout,
-                   int x, const char *label, uint32_t color) {
-  fill(pixels, mask->pitch, x, ButtonTop, ButtonWidth, ButtonHeight, color);
-  text(pixels, mask, layout, x, ButtonTop + 19, ButtonWidth,
-       1, light, label);
+
+char *lame_screenshot_requester(const char *app_id) {
+  char name[4 * MaxRequesterChars + 4];
+  requester_name(name, app_id);
+  return g_strdup(name);
 }
 
-int lame_screenshot_panel(uint32_t *pixels, int width, int height,
-                          const char *title, const char *instructions,
-                          const char *requester, const char *primary, const char *secondary) {
-  if (!pixels || width < 260 || width > INT_MAX / PANGO_SCALE ||
-      height < ButtonTop + ButtonHeight ||
-      (size_t)width > SIZE_MAX / 4 / (size_t)height)
-    return 0;
-  FT_Bitmap mask = {
-    .width = width, .rows = height, .pitch = width, .num_grays = 256,
-    .pixel_mode = FT_PIXEL_MODE_GRAY, .buffer = calloc(height, width),
+LameScreenshotPanel *lame_screenshot_panel_start(
+    const char *path, int width, int height, const char *title,
+    const char *instructions, const char *requester, const char *primary, const char *secondary) {
+  if (path[0] != '/' || width <= 0 || width > MaxPanelWidth || height != PanelHeight)
+    return NULL;
+  char width_arg[16], height_arg[16];
+  snprintf(width_arg, sizeof(width_arg), "%d", width);
+  snprintf(height_arg, sizeof(height_arg), "%d", height);
+  const char *argv[] = {path, width_arg, height_arg, title, instructions, requester,
+                        primary, secondary, NULL};
+  g_autoptr(GSubprocessLauncher) launcher =
+      g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+  const char *const excluded_env[] = {
+    "WAYLAND_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS",
   };
-  if (!mask.buffer)
-    return 0;
+  for (size_t i = 0; i < G_N_ELEMENTS(excluded_env); ++i)
+    g_subprocess_launcher_unsetenv(launcher, excluded_env[i]);
+  GSubprocess *child = g_subprocess_launcher_spawnv(launcher, argv, NULL);
+  if (!child)
+    return NULL;
 
-  PangoFontMap *font_map = pango_ft2_font_map_new();
-  PangoContext *context = pango_font_map_create_context(font_map);
-  PangoFontDescription *font = pango_font_description_new();
-  pango_font_description_set_family(font, "sans-serif");
-  pango_font_description_set_absolute_size(font, 12 * PANGO_SCALE);
-  PangoFont *body_font = pango_context_load_font(context, font);
-  if (!body_font) {
-    pango_font_description_free(font);
-    g_object_unref(context);
-    g_object_unref(font_map);
-    free(mask.buffer);
-    return 0;
+  LameScreenshotPanel *panel = g_new0(LameScreenshotPanel, 1);
+  panel->child = child;
+  panel->expected = (size_t)width * height * 4;
+  panel->rgba = g_malloc(panel->expected + 1);
+  panel->deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+  return panel;
+}
+
+int lame_screenshot_panel_poll(LameScreenshotPanel *panel, uint32_t *pixels) {
+  if (g_get_monotonic_time() >= panel->deadline)
+    return -1;
+  if (!panel->eof) {
+    GInputStream *stream = g_subprocess_get_stdout_pipe(panel->child);
+    g_autoptr(GError) error = NULL;
+    size_t remaining = panel->expected + 1 - panel->received;
+    gssize count = g_pollable_input_stream_read_nonblocking(
+        G_POLLABLE_INPUT_STREAM(stream), panel->rgba + panel->received,
+        MIN(remaining, 64 * 1024), NULL, &error);
+    if (count < 0)
+      return g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK) ? 0 : -1;
+    panel->received += count;
+    if (panel->received > panel->expected)
+      return -1;
+    if (count)
+      return 0;
+    panel->eof = TRUE;
+    if (panel->received != panel->expected)
+      return -1;
   }
-  g_object_unref(body_font);
-  PangoLayout *layout = pango_layout_new(context);
-  pango_layout_set_auto_dir(layout, FALSE);
-  pango_layout_set_single_paragraph_mode(layout, TRUE);
-  pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+  // Gio reaps the child in its worker context. Waiting after it has exited is immediate.
+  if (g_subprocess_get_identifier(panel->child))
+    return 0;
+  if (!g_subprocess_wait_check(panel->child, NULL, NULL))
+    return -1;
 
-  fill(pixels, width, 0, 0, width, height, background);
-  fill(pixels, width, 0, 0, width, 3, accent);
-  const int available = width - 2 * PanelMargin;
-  pango_font_description_set_weight(font, PANGO_WEIGHT_BOLD);
-  pango_font_description_set_absolute_size(font, 17 * PANGO_SCALE);
-  pango_layout_set_font_description(layout, font);
-  text(pixels, &mask, layout, PanelMargin, 26, available, 0, light, title);
-
-  pango_font_description_set_weight(font, PANGO_WEIGHT_NORMAL);
-  pango_font_description_set_absolute_size(font, 12 * PANGO_SCALE);
-  pango_layout_set_font_description(layout, font);
-  text(pixels, &mask, layout, PanelMargin, 47, available, 0, muted, instructions);
-  if (*requester) {
-    char name[4 * 128 + 4];
-    requester_name(name, requester);
-    int prefix = text(pixels, &mask, layout, PanelMargin, 65, available,
-                      0, muted, "Requested by ");
-    text(pixels, &mask, layout, PanelMargin + prefix, 65, available - prefix,
-         0, muted, name);
-  } else {
-    text(pixels, &mask, layout, PanelMargin, 65, available,
-         0, muted, "Requested by a host application");
+  for (size_t i = 0; i < panel->expected; i += 4) {
+    const uint8_t *p = panel->rgba + i;
+    if (p[3] != 255)
+      return -1;
+    pixels[i / 4] = 0xff000000u | ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
   }
-  if (*primary)
-    button(pixels, &mask, layout, PanelMargin, primary, accent);
-  if (*secondary)
-    button(pixels, &mask, layout, 96, secondary, button_background);
-  button(pixels, &mask, layout, width - 88, "Cancel", button_background);
-
-  g_object_unref(layout);
-  pango_font_description_free(font);
-  g_object_unref(context);
-  g_object_unref(font_map);
-  free(mask.buffer);
   return 1;
+}
+
+void lame_screenshot_panel_stop(LameScreenshotPanel *panel) {
+  if (!panel)
+    return;
+  if (g_subprocess_get_identifier(panel->child))
+    g_subprocess_force_exit(panel->child);
+  g_input_stream_close(g_subprocess_get_stdout_pipe(panel->child), NULL, NULL);
+  g_object_unref(panel->child);
+  g_free(panel->rgba);
+  g_free(panel);
 }
 
 static uint8_t straight_channel(unsigned premultiplied, unsigned alpha) {
