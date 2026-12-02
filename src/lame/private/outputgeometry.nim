@@ -25,6 +25,7 @@ type
     name*, description*: string
     x*, y*: int32
     geometry*: OutputGeometry
+    workArea*: Rect
     active*, presentationInFlight*, captureAvailable*: bool
     captureEpoch*: uint64
 

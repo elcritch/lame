@@ -442,3 +442,7 @@ presentation APIs use the primary output. Pass an output ID to `compose`,
 `composeCursor`, or `drawTextures` for its framebuffer. An output ID also
 identifies each submission and completion through `submitPresentation` and
 `finishPresentation`.
+
+Each output has its own layer-shell reservations and work area. Fullscreen
+requests can select an output explicitly, maximized windows use the work area
+where they are placed, and popups are constrained to their parent's output.

@@ -92,15 +92,15 @@ proc newDisplayServer*(
   if enableInput:
     server.seat = Seat(modifiers: InputEvent(kind: keyboardModifiers))
   if enableOutput:
-    server.scene.outputs.add(
-      DisplayOutput(
-        id: FirstOutputId,
-        name: "LAME-1",
-        description: "Lame virtual output",
-        geometry: geometry,
-        active: true,
-      )
+    let output = DisplayOutput(
+      id: FirstOutputId,
+      name: "LAME-1",
+      description: "Lame virtual output",
+      geometry: geometry,
+      active: true,
     )
+    output.workArea = output.bounds()
+    server.scene.outputs.add(output)
     server.scene.lastOutputId = FirstOutputId
   server
 
@@ -628,14 +628,18 @@ proc addOutput*(
     geometry: geometry,
     active: true,
   )
+  added.workArea = added.bounds()
   scene.outputs.add(added)
   scene.lastOutputId = id
   if scene.outputs.len == 1:
     scene.setMode(geometry)
-    server.layoutDesktop()
   scene.markChanged()
   for i in 0 ..< server.clients.len:
     server.clients[i].outputAdded(added)
+  scene.desktopDirty = true
+  server.layoutDesktop(notifyWindows = false)
+  for i in 0 ..< server.clients.len:
+    server.clients[i].outputConstraintsChanged()
   server.syncOutputLayout()
   id
 
@@ -662,7 +666,11 @@ proc removeOutput*(server: DisplayServer, id: OutputId) {.lameRaises.} =
   let primary = scene.primaryOutput()
   if wasPrimary and primary != nil:
     scene.setMode(primary.geometry)
-    server.layoutDesktop()
+  scene.desktopDirty = true
+  server.layoutDesktop(notifyWindows = false)
+  scene.repositionWindows()
+  for i in 0 ..< server.clients.len:
+    server.clients[i].outputConstraintsChanged()
   scene.markChanged()
   server.syncOutputLayout()
 
@@ -677,15 +685,24 @@ proc setOutputGeometry(
   changed.x = x
   changed.y = y
   let scene = server.scene
+  let moved = x != previous.x or y != previous.y
+  let layoutChanged =
+    moved or geometry.logicalWidth != previous.geometry.logicalWidth or
+    geometry.logicalHeight != previous.geometry.logicalHeight
   if changed == scene.primaryOutput():
     scene.setMode(geometry)
-    server.layoutDesktop(notifyWindows = false)
-    if x != previous.x or y != previous.y:
+    if moved:
       scene.markChanged()
   else:
     scene.markChanged()
+  if layoutChanged:
+    scene.desktopDirty = true
+    server.layoutDesktop(notifyWindows = false)
   for i in 0 ..< server.clients.len:
-    server.clients[i].outputModeChanged(changed, previous)
+    let c = server.clients[i]
+    c.outputModeChanged(changed, previous)
+    if layoutChanged:
+      c.outputConstraintsChanged()
   server.syncOutputLayout()
 
 proc configureOutput*(
