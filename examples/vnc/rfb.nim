@@ -253,15 +253,20 @@ proc removeSocket(output: VncOutput) =
         info.st_dev == output.device and info.st_ino == output.inode:
       discard unlink(path.cPath)
 
-proc close*(output: var VncOutput) =
-  output.disconnectViewers()
+proc releaseSockets(output: VncOutput) =
+  for i in 0 ..< output.clients.len:
+    output.disconnect(i)
   if output.listener >= 0:
     output.removeSocket()
     discard posixcompat.close(output.listener)
-    output.listener = -1
   if output.queue >= 0:
     discard posixcompat.close(output.queue)
-    output.queue = -1
+
+proc close*(output: var VncOutput) =
+  output.releaseSockets()
+  output.clients = default(array[maxViewers, ref VncClient])
+  output.listener = -1
+  output.queue = -1
   output.path = ""
   output.name = ""
   output.frame = nil
@@ -270,13 +275,7 @@ proc close*(output: var VncOutput) =
   output.pointerEvent = nil
 
 proc `=destroy`(output: VncOutput) =
-  for i in 0 ..< output.clients.len:
-    output.disconnect(i)
-  if output.listener >= 0:
-    output.removeSocket()
-    discard posixcompat.close(output.listener)
-  if output.queue >= 0:
-    discard posixcompat.close(output.queue)
+  output.releaseSockets()
   `=destroy`(output.path)
   `=destroy`(output.name)
   `=destroy`(output.frame)
@@ -533,6 +532,27 @@ proc handleRequest(client: var VncClient, offset: int): bool =
   client.requests.add(Request(area: area, incremental: incremental))
   true
 
+func clientVersion(data: openArray[char], offset: int): uint8 =
+  for i in 0 ..< protocolVersion.len:
+    case i
+    of 4 .. 6, 8 .. 10:
+      if data[offset + i] notin {'0' .. '9'}:
+        return 0
+    else:
+      if data[offset + i] != protocolVersion[i]:
+        return 0
+  if data[offset + 4] == '0' and data[offset + 5] == '0' and data[offset + 6] == '3' and
+      data[offset + 8] == '0' and data[offset + 9] == '0':
+    case data[offset + 10]
+    of '7':
+      return 7
+    of '8':
+      return 8
+    else:
+      discard
+  # RFC 6143 Appendix A defines the 3.3 handshake as the fallback.
+  3
+
 proc consume(output: var VncOutput, index: int, offset: var int): bool =
   let client = output.clients[index]
   while offset < client.inputLen:
@@ -541,13 +561,9 @@ proc consume(output: var VncOutput, index: int, offset: var int): bool =
     of version:
       if available < protocolVersion.len:
         break
-      for i in 0 ..< protocolVersion.len:
-        if i != 10 and client.input[offset + i] != protocolVersion[i]:
-          return false
-      let minor = client.input[offset + 10]
-      if minor != '3' and minor != '7' and minor != '8':
+      client.minor = client.input.clientVersion(offset)
+      if client.minor == 0:
         return false
-      client.minor = uint8(ord(minor) - ord('0'))
       if client.minor == 3:
         client.output.add32(1)
         client.phase = clientInit
