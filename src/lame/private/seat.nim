@@ -85,6 +85,7 @@ type
 
   Seat* = ref object
     sessionLocked*: bool
+    hostGrab*: bool
     lockClient*: uint64
     capabilities*, supported*: uint32
     pointerInside*, keyboardInside*: bool
@@ -93,7 +94,7 @@ type
     constraint*: PointerConstraint
     gesture*: PointerGesture
     buttons*: seq[uint32]
-    keys*, hardwareKeys*: seq[byte]
+    keys*, hardwareKeys*, hostKeys*: seq[byte]
     modifiers*: InputEvent
     serial, pointerSerial*, keyboardSerial*: uint32
     buttonSerial*, serialButton*: uint32

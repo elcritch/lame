@@ -976,6 +976,7 @@ proc showSurface(
         let bounds = desktop.placement.bounds
         c.scene.moveWindow(core.layer, bounds.x, bounds.y)
     elif core.role == toplevelRole:
+      core.layer.xdgToplevel = true
       let role = c.objects.getOrDefault(core.roleId)
       c.scene.setModal(core.layer, role.modal)
       if role.transientParent != nil:
