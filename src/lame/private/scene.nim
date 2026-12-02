@@ -92,6 +92,8 @@ type
       int64
     cursorTheme: array[CursorShapeCount, CursorTexture]
     output*: OutputGeometry
+    outputs*: seq[DisplayOutput]
+    lastOutputId*: OutputId
     revision*: uint64
     manageWindows*, enableIdleInhibit*, idleNotificationsEnabled*: bool
     presentationEnabled*: bool
@@ -240,6 +242,18 @@ func width*(scene: Scene): int32 {.inline.} =
 
 func height*(scene: Scene): int32 {.inline.} =
   scene.output.logicalHeight
+
+func primaryOutput*(scene: Scene): DisplayOutput =
+  if scene.outputs.len > 0:
+    scene.outputs[0]
+  else:
+    nil
+
+func findOutput*(scene: Scene, id: OutputId): DisplayOutput =
+  for i in 0 ..< scene.outputs.len:
+    if scene.outputs[i].id == id:
+      return scene.outputs[i]
+  nil
 
 func outputBounds(scene: Scene): Rect =
   Rect(width: scene.width, height: scene.height)
@@ -688,6 +702,15 @@ func intersectsOutput(scene: Scene, layer: Layer): bool =
   let (width, height) = layer.surfaceDimensions()
   width > 0 and height > 0 and layer.x < scene.width and layer.y < scene.height and
     layer.x + width > 0 and layer.y + height > 0
+
+func intersectsOutput*(layer: Layer, output: DisplayOutput): bool =
+  if output == nil or not output.active or not layer.visible():
+    return false
+  let (width, height) = layer.surfaceDimensions()
+  let area = output.bounds()
+  width > 0 and height > 0 and layer.x < area.x + area.width and
+    layer.y < area.y + area.height and layer.x + width > area.x and
+    layer.y + height > area.y
 
 iterator presentationLayers*(scene: Scene): Layer =
   let (first, _) = scene.compositionStart()

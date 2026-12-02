@@ -160,6 +160,8 @@ type
       dragOffer: DragOffer
     of dataDevice, primaryDevice:
       selectionOffer: Resource
+    of output:
+      attachedOutput: DisplayOutput
     of xdgOutput:
       outputBase: Resource
     of idleInhibitor:
@@ -196,6 +198,7 @@ type
       pendingInputRegion, activeInputRegion: InputRegion
       inputRegionChanged: bool
       pendingScale, pendingTransform: int32
+      preferredScale: uint32
       viewportId, fractionalScaleId, alphaModifierId, pendingOpacity: uint32
       pendingViewport: BufferViewport
       pointerConstraint: PointerConstraint
@@ -203,6 +206,7 @@ type
       synchronized, cachedCommit: bool
       cachedState: SurfaceState
       pendingChildren, activeChildren: seq[uint32] # Zero marks the parent in the stack.
+      enteredOutputs: seq[uint32]
       childX, childY, pendingChildX, pendingChildY: int32
     of subsurface:
       subsurfaceCore: Resource
@@ -266,6 +270,7 @@ type
     nextObject, nextServerObject, configureSerial: uint32
     transport*: Transport
     objects: Table[uint32, Resource]
+    registries: seq[uint32]
     freeServerIds: seq[uint32]
     submittedFeedback: seq[uint32]
     bufferedWork*, closing*: bool
@@ -308,6 +313,7 @@ const
     pointerConstraints, xdgExporter, xdgImporter, layerShell, pointerGestures,
     textInputManager,
   ]
+  FirstOutputId* = uint32(globals.len) + 1
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
   DecorationOrphaned = 2'u32
@@ -545,9 +551,15 @@ func globalVersion(c: Client, kind: Kind): uint32 =
     1'u32
 
 proc sendOutputMode(c: Client, bound: Resource) {.lameRaises.} =
-  let geometry = c.scene.output
+  let geometry = bound.attachedOutput.geometry
   c.send encodeWlOutputMode(
     bound.id, 3, geometry.modeWidth, geometry.modeHeight, geometry.refreshMilliHz
+  )
+
+proc sendOutputGeometry(c: Client, bound: Resource) {.lameRaises.} =
+  let output = bound.attachedOutput
+  c.send encodeWlOutputGeometry(
+    bound.id, output.x, output.y, 0, 0, 0, "Lame", "Virtual output", 0
   )
 
 proc sendOutputDone(c: Client, bound: Resource) {.lameRaises.} =
@@ -558,8 +570,17 @@ func usesWlOutputDone(c: Client, bound: Resource): bool =
   let base = bound.outputBase
   bound.version >= 3 and base.version >= 2 and c.objects.getOrDefault(base.id) == base
 
-proc sendXdgOutputSize(c: Client, bound: Resource) {.lameRaises.} =
-  c.send encodeZxdgOutputV1LogicalSize(bound.id, c.scene.width, c.scene.height)
+proc sendXdgOutputUpdate(
+    c: Client, bound: Resource, position, size: bool
+) {.lameRaises.} =
+  let output = bound.outputBase.attachedOutput
+  if position:
+    c.send encodeZxdgOutputV1LogicalPosition(bound.id, output.x, output.y)
+  if size:
+    let geometry = output.geometry
+    c.send encodeZxdgOutputV1LogicalSize(
+      bound.id, geometry.logicalWidth, geometry.logicalHeight
+    )
   # A version 1 wl_output has no done event.
   if not c.usesWlOutputDone(bound):
     c.send encodeZxdgOutputV1Done(bound.id)
@@ -574,12 +595,15 @@ proc handleXdgOutputManager(
       fail(1, 1, "xdg output requires a wl_output")
     let bound = c.register(req.id, xdgOutput, resource.version)
     bound.outputBase = base
+    let output = base.attachedOutput
+    if output == nil or not output.active:
+      return
     c.xdgOutputs.add(bound)
-    c.send encodeZxdgOutputV1LogicalPosition(bound.id, 0, 0)
+    c.send encodeZxdgOutputV1LogicalPosition(bound.id, output.x, output.y)
     if bound.version >= 2:
-      c.send encodeZxdgOutputV1Name(bound.id, "LAME-1")
-      c.send encodeZxdgOutputV1Description(bound.id, "Lame virtual output")
-    c.sendXdgOutputSize(bound)
+      c.send encodeZxdgOutputV1Name(bound.id, output.name)
+      c.send encodeZxdgOutputV1Description(bound.id, output.description)
+    c.sendXdgOutputUpdate(bound, position = false, size = true)
     if c.usesWlOutputDone(bound):
       c.send encodeWlOutputDone(base.id)
   else:
@@ -600,14 +624,31 @@ proc advertiseDmaBufFormats(c: Client, resource: Resource) {.lameRaises.} =
     elif format.modifier == implicitModifier:
       c.send encodeZwpLinuxDmabufV1Format(resource.id, format.fourcc)
 
+proc syncSurfaceOutput(c: Client, core, bound: Resource) {.lameRaises.} =
+  let entered = core.enteredOutputs.find(bound.id)
+  if core.layer.intersectsOutput(bound.attachedOutput):
+    if entered < 0:
+      c.send encodeWlSurfaceEnter(core.id, bound.id)
+      core.enteredOutputs.add(bound.id)
+  elif entered >= 0:
+    c.send encodeWlSurfaceLeave(core.id, bound.id)
+    core.enteredOutputs.delete(entered)
+
 proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRaises.} =
   let request = decodeWlRegistryBind(packet.bytes, packet.fds)
-  if request.name == 0 or request.name > uint32(globals.len):
+  let isOutput = request.name >= FirstOutputId and request.name <= c.scene.lastOutputId
+  if not isOutput and (request.name == 0 or request.name > uint32(globals.len)):
     fail(resource.id, 0, "unknown registry global " & $request.name)
-  let kind = globals[int(request.name) - 1]
-  if not c.advertises(kind) and
-      not (kind == idleInhibitManager and c.idleInhibitAdvertised) and
-      not (kind == textInputManager and c.textInputAdvertised):
+  let kind =
+    if isOutput:
+      output
+    else:
+      globals[int(request.name) - 1]
+  if (kind == output and not isOutput) or (
+    not c.advertises(kind) and
+    not (kind == idleInhibitManager and c.idleInhibitAdvertised) and
+    not (kind == textInputManager and c.textInputAdvertised)
+  ):
     fail(resource.id, 0, "unknown registry global " & $request.name)
   if request.id.interfaceName != $kind or request.id.version == 0 or
       request.id.version > c.globalVersion(kind):
@@ -616,18 +657,21 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
   let bound = c.register(id, kind, request.id.version)
   case kind
   of output:
+    let attachedOutput = c.scene.findOutput(request.name)
+    bound.attachedOutput = attachedOutput
+    if attachedOutput == nil: # A bind racing global_remove receives an inert resource.
+      return
     c.outputs.add(bound)
-    c.send encodeWlOutputGeometry(id, 0, 0, 0, 0, 0, "Lame", "Virtual output", 0)
+    c.sendOutputGeometry(bound)
     if bound.version >= 2:
-      c.send encodeWlOutputScale(id, c.scene.output.integerScale())
+      c.send encodeWlOutputScale(id, attachedOutput.geometry.integerScale())
     if bound.version >= 4:
-      c.send encodeWlOutputName(id, "LAME-1")
-      c.send encodeWlOutputDescription(id, "Lame virtual output")
+      c.send encodeWlOutputName(id, attachedOutput.name)
+      c.send encodeWlOutputDescription(id, attachedOutput.description)
     c.sendOutputMode(bound)
     c.sendOutputDone(bound)
     for i in 0 ..< c.mappedSurfaces.len:
-      let core = c.mappedSurfaces[i]
-      c.send encodeWlSurfaceEnter(core.id, id)
+      c.syncSurfaceOutput(c.mappedSurfaces[i], bound)
   of shmGlobal:
     c.send encodeWlShmFormat(id, ShmArgb8888)
     c.send encodeWlShmFormat(id, ShmXrgb8888)
@@ -784,8 +828,6 @@ proc showSurface(
         if c.seat.popupGrabs[i].clientId == c.id and
             c.seat.popupGrabs[i].id == core.roleId:
           c.seat.popupGrabs[i].layer = core.layer
-    for i in 0 ..< c.outputs.len:
-      c.send encodeWlSurfaceEnter(core.id, c.outputs[i].id)
 
 proc discardFeedback(c: Client, feedback: var seq[uint32]) {.lameRaises.} =
   for i in 0 ..< feedback.len:
@@ -802,8 +844,9 @@ proc hideSurface(c: Client, core: Resource, notify = true) {.lameRaises.} =
   c.discardLayerFeedback(core)
   if core.layer != nil and core.layer.mapped:
     if notify:
-      for i in 0 ..< c.outputs.len:
-        c.send encodeWlSurfaceLeave(core.id, c.outputs[i].id)
+      for i in 0 ..< core.enteredOutputs.len:
+        c.send encodeWlSurfaceLeave(core.id, core.enteredOutputs[i])
+    core.enteredOutputs.setLen(0)
     for i in 0 ..< c.mappedSurfaces.len:
       if c.mappedSurfaces[i] == core:
         c.mappedSurfaces.delete(i)
@@ -2235,6 +2278,75 @@ proc announceGlobal(c: Client, registryId: uint32, index: int) {.lameRaises.} =
   elif kind == textInputManager:
     c.textInputAdvertised = true
 
+proc announceOutput(c: Client, registryId: uint32, outputId: OutputId) {.lameRaises.} =
+  c.send encodeWlRegistryGlobal(registryId, outputId, $output, c.globalVersion(output))
+
+proc outputAdded*(c: Client, added: DisplayOutput) =
+  if not c.closing:
+    try:
+      for i in 0 ..< c.registries.len:
+        c.announceOutput(c.registries[i], added.id)
+    except LameError:
+      c.dropClient()
+
+proc outputRemoved*(c: Client, removed: DisplayOutput) =
+  if not c.closing:
+    try:
+      for i in countdown(c.outputs.high, 0):
+        let bound = c.outputs[i]
+        if bound.attachedOutput == removed:
+          for j in 0 ..< c.mappedSurfaces.len:
+            c.syncSurfaceOutput(c.mappedSurfaces[j], bound)
+          c.outputs.delete(i)
+      for i in countdown(c.xdgOutputs.high, 0):
+        if c.xdgOutputs[i].outputBase.attachedOutput == removed:
+          c.xdgOutputs.delete(i)
+      for i in 0 ..< c.registries.len:
+        c.send encodeWlRegistryGlobalRemove(c.registries[i], removed.id)
+    except LameError:
+      c.dropClient()
+
+func surfaceOutputScale(c: Client, core: Resource): uint32 =
+  var preferred = 0'u32
+  for i in 0 ..< c.scene.outputs.len:
+    let output = c.scene.outputs[i]
+    if core.layer.intersectsOutput(output):
+      preferred = max(preferred, output.geometry.scale)
+  if preferred == 0: c.scene.output.scale else: preferred
+
+proc syncSurfaceScale(c: Client, core: Resource) {.lameRaises.} =
+  let scale = c.surfaceOutputScale(core)
+  let old = core.preferredScale
+  if scale == old:
+    return
+  core.preferredScale = scale
+  if core.version >= 6 and integerScale(scale) != integerScale(old):
+    c.send encodeWlSurfacePreferredBufferScale(core.id, integerScale(scale))
+  if core.fractionalScaleId != 0:
+    c.send encodeWpFractionalScaleV1PreferredScale(core.fractionalScaleId, scale)
+
+proc syncMappedSurfaceOutputs(c: Client) {.lameRaises.} =
+  for i in 0 ..< c.mappedSurfaces.len:
+    let core = c.mappedSurfaces[i]
+    for j in 0 ..< c.outputs.len:
+      c.syncSurfaceOutput(core, c.outputs[j])
+    c.syncSurfaceScale(core)
+
+proc syncSurfaceOutputs*(c: Client, allSurfaces = false) =
+  if not c.closing:
+    try:
+      c.syncMappedSurfaceOutputs()
+      if allSurfaces:
+        let objects = c.objects
+        for _, resource in objects:
+          if resource.kind == surface and
+              (resource.layer == nil or not resource.layer.mapped):
+            c.syncSurfaceScale(resource)
+      if c.transport.wantsWrite:
+        c.transport.flush()
+    except LameError:
+      c.dropClient()
+
 proc updateTextInputFocus(c: Client, target: Layer) {.lameRaises.} =
   let focus =
     if c.scene.textInputEnabled and c.owns(target) and target.visible(): target else: nil
@@ -2402,42 +2514,46 @@ proc syncSelections*(c: Client, target: Layer) =
     except LameError:
       c.dropClient()
 
-proc outputModeChanged*(
-    c: Client, resized, modeChanged, scaleChanged, integerScaleChanged: bool
-) =
+proc outputModeChanged*(c: Client, changed: DisplayOutput, previous: DisplayOutput) =
   if not c.closing:
     try:
-      if resized:
+      let geometry = changed.geometry
+      let old = previous.geometry
+      let moved = changed.x != previous.x or changed.y != previous.y
+      let resized =
+        geometry.logicalWidth != old.logicalWidth or
+        geometry.logicalHeight != old.logicalHeight
+      let modeChanged =
+        geometry.modeWidth != old.modeWidth or geometry.modeHeight != old.modeHeight or
+        geometry.refreshMilliHz != old.refreshMilliHz
+      let integerScaleChanged = geometry.integerScale() != old.integerScale()
+      if moved or resized:
         for i in 0 ..< c.xdgOutputs.len:
-          c.sendXdgOutputSize(c.xdgOutputs[i])
-      if resized or modeChanged or integerScaleChanged:
+          let bound = c.xdgOutputs[i]
+          if bound.outputBase.attachedOutput == changed:
+            c.sendXdgOutputUpdate(bound, moved, resized)
+      if moved or resized or modeChanged or integerScaleChanged:
         for i in 0 ..< c.outputs.len:
           let bound = c.outputs[i]
+          if bound.attachedOutput != changed:
+            continue
+          if moved:
+            c.sendOutputGeometry(bound)
           if integerScaleChanged and bound.version >= 2:
-            c.send encodeWlOutputScale(bound.id, c.scene.output.integerScale())
+            c.send encodeWlOutputScale(bound.id, geometry.integerScale())
           if modeChanged:
             c.sendOutputMode(bound)
           c.sendOutputDone(bound)
-      if resized or scaleChanged:
+      if resized and changed == c.scene.primaryOutput():
         let objects = c.objects
         for _, bound in objects:
-          if resized and bound.kind == xdgToplevel and
+          if bound.kind == xdgToplevel and
               not bound.shellSurface.coreSurface.mapping.needsConfigure:
             if bound.window.mode != windowed:
               c.configureWindowMode(bound)
             elif bound.version >= 4:
               c.sendToplevelConfigure(bound)
-          elif integerScaleChanged and bound.kind == surface and bound.version >= 6:
-            c.send encodeWlSurfacePreferredBufferScale(
-              bound.id, c.scene.output.integerScale()
-            )
-          elif scaleChanged and bound.kind == fractionalScale and
-              bound.extensionCore != nil:
-            c.send encodeWpFractionalScaleV1PreferredScale(
-              bound.id, c.scene.output.scale
-            )
-        if resized:
-          c.updatePopups()
+        c.updatePopups()
     except LameError:
       c.dropClient()
 
@@ -3456,7 +3572,7 @@ proc handleFractionalScaleManager(
     let bound = c.register(req.id, fractionalScale)
     bound.extensionCore = core
     core.fractionalScaleId = bound.id
-    c.send encodeWpFractionalScaleV1PreferredScale(bound.id, c.scene.output.scale)
+    c.send encodeWpFractionalScaleV1PreferredScale(bound.id, core.preferredScale)
 
 proc handleAlphaModifier(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
@@ -4234,13 +4350,18 @@ proc dispatch(
     if name == "sync":
       let id = packet.decode(decodeWlDisplaySync).callback
       discard c.register(id, callback)
+      c.syncMappedSurfaceOutputs()
       c.send encodeWlCallbackDone(id, 0)
       c.retire(id)
     else:
       let id = packet.decode(decodeWlDisplayGetRegistry).registry
       discard c.register(id, registry)
+      c.registries.add(id)
       for index in 0 ..< globals.len:
-        if c.advertises(globals[index]):
+        if globals[index] == output:
+          for i in 0 ..< c.scene.outputs.len:
+            c.announceOutput(id, c.scene.outputs[i].id)
+        elif c.advertises(globals[index]):
           c.announceGlobal(id, index)
   of registry:
     c.bindGlobal(packet, resource)
@@ -4259,8 +4380,11 @@ proc dispatch(
       let core = c.register(id, surface, resource.version)
       core.pendingScale = 1
       core.pendingOpacity = high(uint32)
+      core.preferredScale = c.scene.output.scale
       if core.version >= 6:
-        c.send encodeWlSurfacePreferredBufferScale(id, c.scene.output.integerScale())
+        c.send encodeWlSurfacePreferredBufferScale(
+          id, integerScale(core.preferredScale)
+        )
         c.send encodeWlSurfacePreferredBufferTransform(id, 0)
       if c.seat != nil or c.scene.presentationEnabled:
         core.identity = SurfaceIdentity(clientId: c.id, surfaceId: id, alive: true)
@@ -4513,6 +4637,11 @@ proc dispatch(
   of output:
     discard packet.decode(decodeWlOutputRelease)
     c.outputs.removeDevice(resource.id)
+    for i in 0 ..< c.mappedSurfaces.len:
+      let core = c.mappedSurfaces[i]
+      let entered = core.enteredOutputs.find(resource.id)
+      if entered >= 0:
+        core.enteredOutputs.delete(entered)
     c.retire(resource.id)
   of callback, presentationFeedback:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)

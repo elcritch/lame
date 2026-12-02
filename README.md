@@ -215,3 +215,10 @@ pixels. Use `outputScale = 180` or `setOutputScale(180)` for 1.5× scaling.
 `outputGeometry()` reports the physical mode and logical size. Feed pointer
 positions to `sendInput` in logical coordinates and use the physical pixel
 dimensions for `compose()`, `composeCursor()`, and texture render targets.
+
+A host that detects outputs dynamically can pass `enableOutput = false` and
+publish each detected output with `addOutput`. The returned ID identifies that
+output until `removeOutput` withdraws it. `configureOutput` changes its pixel
+mode, scale and position in the logical layout. Surface entry and preferred
+scale follow the outputs a surface intersects. The no-argument rendering and
+presentation APIs use the primary output.
