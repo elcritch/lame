@@ -17,6 +17,13 @@ import ./textinput
 include ./errorpragmas
 
 type
+  ManagedWindow* = object
+    ## A mapped xdg_toplevel. IDs belong to one display and survive title changes.
+    id*, parentId*: uint64
+    title*, appId*: string
+    bounds*: Rect
+    minWidth*, minHeight*, maxWidth*, maxHeight*: int32
+
   SurfaceCommit* = object
     ## A new attachment on a core surface. Object IDs are local to the client.
     ## An empty frame means that the client detached its buffer.
@@ -279,6 +286,7 @@ type
       boundsWidth, boundsHeight: int32
       decorationId, dialogId: uint32
       modal: bool
+      title, appId: string
       toplevelKey: uint64
       transientParent, parentImport: Resource
       transientChildren: seq[uint64]
@@ -1917,6 +1925,8 @@ proc commitSurface(
             else:
               c.unmap(resource)
               c.syncSuspension()
+              role.title = ""
+              role.appId = ""
               role.window = WindowConfigure()
               role.normalBounds = Rect()
               role.wantsMaximized = false
@@ -2283,9 +2293,9 @@ proc handleXdgToplevel(
       c.objects.getOrDefault(resource.dialogId).dialogToplevel = nil
     c.destroyRole(resource)
   of "set_title":
-    discard packet.decode(decodeXdgToplevelSetTitle)
+    resource.title = packet.decode(decodeXdgToplevelSetTitle).title
   of "set_app_id":
-    discard packet.decode(decodeXdgToplevelSetAppId)
+    resource.appId = packet.decode(decodeXdgToplevelSetAppId).appId
   of "set_parent":
     let req = packet.decode(decodeXdgToplevelSetParent)
     c.requestToplevelParent(resource, c.nullable(req.parent, xdgToplevel))
@@ -3078,6 +3088,65 @@ func resizeDimension(size: int64, low, high, output: int32): int32 =
     else:
       min(high, output)
   int32(clamp(size, int64(minimum), int64(max(minimum, maximum))))
+
+func mappedRole(role: Resource): bool =
+  role != nil and role.shellSurface.coreSurface.mapping.isMapped() and
+    role.shellSurface.coreSurface.layer != nil
+
+proc mappedWindows*(registry: ToplevelRegistry): seq[ManagedWindow] =
+  result = @[]
+  let roles = registry.roles
+  for key, role in roles:
+    if role.mappedRole():
+      let parent = role.transientParent
+      let limits = role.limits
+      result.add(
+        ManagedWindow(
+          id: key,
+          parentId: (if parent.mappedRole(): parent.toplevelKey else: 0'u64),
+          title: role.title,
+          appId: role.appId,
+          bounds: role.shellSurface.coreSurface.layer.bounds,
+          minWidth: limits.minWidth,
+          minHeight: limits.minHeight,
+          maxWidth: limits.maxWidth,
+          maxHeight: limits.maxHeight,
+        )
+      )
+
+proc requestWindowPlacement*(c: Client, id: uint64, bounds: Rect): bool {.lameRaises.} =
+  let role = c.toplevels.roles.getOrDefault(id)
+  if not role.mappedRole() or c.closing:
+    return false
+  let core = role.shellSurface.coreSurface
+  let layer = core.layer
+  if c.objects.getOrDefault(role.id) != role or layer.windowMode != windowed or
+      role.wantsMaximized or role.wantsFullscreen or not core.mapping.canConfigure() or
+      (c.seat != nil and c.seat.windowGrab.target == layer):
+    return false
+  let limits = role.limits
+  if bounds.width < limits.minWidth or bounds.height < limits.minHeight or
+      (limits.maxWidth > 0 and bounds.width > limits.maxWidth) or
+      (limits.maxHeight > 0 and bounds.height > limits.maxHeight):
+    return false
+  let prior = role.window
+  if prior.place and prior.x == bounds.x and prior.y == bounds.y and
+      prior.width == int32(bounds.width) and prior.height == int32(bounds.height):
+    return true
+  if not prior.place and layer.bounds == bounds:
+    return true
+  inc layer.positionGeneration
+  role.window = WindowConfigure(
+    width: int32(bounds.width),
+    height: int32(bounds.height),
+    x: bounds.x,
+    y: bounds.y,
+    place: true,
+    activated: prior.activated,
+    positionGeneration: layer.positionGeneration,
+  )
+  c.sendToplevelConfigure(role)
+  true
 
 proc updateWindowGrab*(c: Client, grab: WindowGrab, x, y: WireFixed, done: bool) =
   let layer = grab.target

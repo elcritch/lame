@@ -4,6 +4,17 @@ LAME is a Wayland compositor written in Nim with nested Wayland and standalone D
 
 Embedders can observe attachments through `newDisplayServer(socketPath, onCommit = ...)` and drive the display with `step(timeoutMs)`. Each callback receives the client ID, surface ID, attach offset, and a packed CPU frame, or `none` on detach. Set `enableInput = true` to expose a virtual `wl_seat` v5 and `wl_data_device_manager` v3 for clipboard and drag-and-drop support. [Implementation plan](PLAN.md)
 
+## Host window management
+
+After a display step, a host can enumerate `display.managedWindows()` to get
+mapped xdg toplevels, their display-local IDs, parent IDs, titles, app IDs,
+current logical bounds, and client size limits. Use `display.placeWindow(id,
+bounds)` to request a position and size. The window moves when the client
+acknowledges the configure and commits its surface. A child popup follows its
+parent. Superseding a pending placement prevents an older acknowledgment
+from moving the window back. While the session is locked the inventory is
+empty and placement requests return false.
+
 ## Wayland client protocols
 
 | Protocol | Behavior |
