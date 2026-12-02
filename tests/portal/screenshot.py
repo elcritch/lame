@@ -8,6 +8,7 @@ from pathlib import Path
 import resource
 import shutil
 import signal
+import socket as unix_socket
 import stat
 import subprocess
 import sys
@@ -19,6 +20,9 @@ import gi
 
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import GdkPixbuf, Gio, GLib
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / "vnc"))
+from lock_desktop import SolidDesktop, WaylandPeer
 
 
 FRONTEND = "org.freedesktop.portal.Desktop"
@@ -107,7 +111,7 @@ def screenshot(bus, token, interactive=False, target=None, select=None):
     bus.signal_unsubscribe(subscription)
 
 
-def expect_png(uri, runtime, mock_kms):
+def expect_png(uri, runtime, mock_kms, rgb=0):
   url = urlsplit(uri)
   assert (url.scheme, url.netloc, url.query, url.fragment) == ("file", "", "", ""), uri
   assert "%20" in uri and "%23" in uri, uri
@@ -120,9 +124,9 @@ def expect_png(uri, runtime, mock_kms):
   assert (png.get_width(), png.get_height()) == (width, height)
   pixels, stride, channels = png.get_pixels(), png.get_rowstride(), png.get_n_channels()
   if mock_kms:
-    black = (b"\0\0\0\xff" if channels == 4 else b"\0\0\0") * width
+    expected = (rgb.to_bytes(3, "big") + (b"\xff" if channels == 4 else b"")) * width
     for y in range(height):
-      assert pixels[y * stride:y * stride + len(black)] == black
+      assert pixels[y * stride:y * stride + len(expected)] == expected
   else:
     for y in range(height):
       for x in range(width):
@@ -286,13 +290,20 @@ def run(args):
 
   hold = Path(f"{socket}.hold")
   control = root / "output-control"
+  native_mock = bool(args.mock_standalone and not args.grim)
   if args.mock_standalone:
     host_command = [args.mock_standalone, "--drm", "/dev/null", "--connector", "DP-3",
-                    "--socket", socket, "--output-control", control,
-                    "--screenshot-portal", args.grim]
-    host_env = dict(os.environ, LAME_MOCK_HOLD_FLIP_PATH=str(hold))
+                    "--socket", socket, "--output-control", control]
+    host_env = dict(os.environ, LAME_MOCK_HOLD_FLIP_PATH=str(hold), LAME_MOCK_TRACE_FLIPS="1")
+    if args.grim:
+      host_command += ["--screenshot-portal", args.grim]
+    else:
+      locker = Path(__file__).resolve().parents[1] / "vnc" / "lock_desktop.py"
+      host_command += ["--screenshot-portal-native", "--lock-on-start",
+                       "--session-locker", sys.executable, "--locker-arg", locker,
+                       "--locker-arg", root]
   else:
-    host_command = [args.host, socket, args.grim]
+    host_command = [args.host, socket, args.grim or "--native"]
     if args.interactive_window:
       host_command.append("--interactive")
     host_env = None
@@ -316,10 +327,11 @@ def run(args):
     except GLib.Error as error:
       assert Gio.DBusError.get_remote_error(error) == "org.freedesktop.DBus.Error.AccessDenied", error
 
-    public = subprocess.run([args.grim, "-t", "png", str(root / "public.png")],
-                            capture_output=True, timeout=5,
-                            env=dict(os.environ, WAYLAND_DISPLAY=str(socket)))
-    assert public.returncode != 0 and not (root / "public.png").exists(), public.stderr
+    if args.grim:
+      public = subprocess.run([args.grim, "-t", "png", str(root / "public.png")],
+                              capture_output=True, timeout=5,
+                              env=dict(os.environ, WAYLAND_DISPLAY=str(socket)))
+      assert public.returncode != 0 and not (root / "public.png").exists(), public.stderr
 
     def set_permission(permission):
       # The installed frontend represents unidentified host callers with an empty app ID.
@@ -340,24 +352,80 @@ def run(args):
     interactive = screenshot(bus, "needs_consent", interactive=True)
     assert interactive == (2, {}), interactive
     assert not list(runtime.glob("lame-screenshots-*/*.png"))
+    rgb = 0
+
+    if native_mock:
+      stream = processes.enter_context(unix_socket.socket(unix_socket.AF_UNIX))
+      stream.connect(str(socket))
+      peer = WaylandPeer(stream)
+      assert "ext_output_image_capture_source_manager_v1" not in peer.globals
+      assert "ext_image_copy_capture_manager_v1" not in peer.globals
+      desktop = SolidDesktop(peer)
+      desktop.resize((640, 480))
+      rgb = 0x5CA137
+      desktop.paint(rgb)
+
+    def image_paths():
+      return list(runtime.glob("lame-screenshots-*/*.png"))
+
+    def wait_for_unfinished():
+      wait_for(image_paths, "the pending screenshot")
+      images = image_paths()
+      assert len(images) == 1 and images[0].stat().st_size == 0
 
     hold.touch()
     handle = request_screenshot(bus, "cancel", interactive=False)
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline and not list(runtime.glob("lame-screenshots-*/*.png")):
-      time.sleep(0.01)
-    assert list(runtime.glob("lame-screenshots-*/*.png")), "Capture did not start"
+    wait_for_unfinished()
     try:
       call(bus, BACKEND, handle, "org.freedesktop.impl.portal.Request", "Close")
       raise AssertionError("An unrelated peer accessed the backend request")
     except GLib.Error as error:
       assert Gio.DBusError.get_remote_error(error) == "org.freedesktop.DBus.Error.AccessDenied", error
     call(bus, FRONTEND, handle, "org.freedesktop.portal.Request", "Close")
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline and list(runtime.glob("lame-screenshots-*/*.png")):
-      time.sleep(0.01)
-    assert not list(runtime.glob("lame-screenshots-*/*.png")), "Cancelled image was retained"
+    wait_for(lambda: not image_paths(), "removal of the cancelled image")
     hold.unlink()
+
+    if native_mock:
+      def wait_for_held_flip():
+        wait_for_unfinished()
+
+        def pending_flip():
+          log = host_log.read_text()
+          return log.count("mock submit ") > log.count("mock flip ")
+
+        wait_for(pending_flip, "a held KMS page flip for the screenshot")
+        assert image_paths()[0].stat().st_size == 0
+
+      def lock_with_pending_flip():
+        wait_for_held_flip()
+        (root / "request-lock").touch()
+        wait_for((root / "lock-pending").exists, "the lock request")
+
+      hold.touch()
+      assert screenshot(bus, "lock_pending", select=lock_with_pending_flip) == (1, {})
+      assert not image_paths(), "A pre-lock screenshot escaped after the lock"
+      hold.unlink()
+      wait_for((root / "lock-confirmed").exists, "the realized lock")
+      assert screenshot(bus, "locked") == (2, {})
+      (root / "request-unlock").touch()
+      wait_for((root / "unlocked").exists, "the unlock")
+
+      response, results = screenshot(bus, "unlocked_frame")
+      assert response == 0 and "uri" in results, (response, results)
+      expect_png(results["uri"], runtime, args.mock_standalone, rgb).unlink()
+      replacement = 0x3167E8
+
+      def release_flip():
+        wait_for_held_flip()
+        desktop.paint(replacement)
+        hold.unlink()
+
+      hold.touch()
+      response, results = screenshot(bus, "held_flip", select=release_flip)
+      assert response == 0 and "uri" in results, (response, results)
+      expect_png(results["uri"], runtime, args.mock_standalone, rgb).unlink()
+      rgb = replacement
+      print("Verified exact pixels from the held KMS flip and cancellation across session lock")
 
     def set_output(command, log_line):
       control.write_text(f"{command}\n")
@@ -372,10 +440,13 @@ def run(args):
       if args.mock_standalone and token == "allow_again":
         set_output("off", "power off")
         assert screenshot(bus, "output_off") == (2, {})
+        before_power_on = host_log.read_text().count("mock flip ")
         set_output("on", "power on")
+        wait_for(lambda: host_log.read_text().count("mock flip ") > before_power_on,
+                 "a realized frame after power-on")
       response, results = screenshot(bus, token)
-      assert response == 0 and "uri" in results, (response, results)
-      paths.append(expect_png(results["uri"], runtime, args.mock_standalone))
+      assert response == 0 and "uri" in results, (token, response, results)
+      paths.append(expect_png(results["uri"], runtime, args.mock_standalone, rgb))
     assert paths[0] != paths[1]
     set_permission("no")
     assert screenshot(bus, "revoked") == (2, {})
@@ -383,7 +454,9 @@ def run(args):
 
   assert not list(runtime.glob("lame-screenshots-*"))
   print("Verified authorized PNG pixels, repeat capture, permission denial and revocation, "
-        "interactive denial, cancellation, and private Wayland and D-Bus access")
+        "interactive denial, cancellation, and private D-Bus access")
+  if args.grim:
+    print("Verified the explicit helper captures through a private Wayland connection")
   if args.mock_standalone:
     print("Verified denial while the mock KMS output is off and capture after power-on")
 
@@ -393,7 +466,8 @@ def main():
   host = parser.add_mutually_exclusive_group(required=True)
   host.add_argument("--host", type=lambda s: str(Path(s).resolve()))
   host.add_argument("--mock-standalone", type=lambda s: str(Path(s).resolve()))
-  parser.add_argument("--grim", required=True, type=lambda s: str(Path(s).resolve()))
+  parser.add_argument("--grim", type=lambda s: str(Path(s).resolve()),
+                      help="test the explicit helper mode instead of native capture")
   parser.add_argument("--frontend", required=True, type=lambda s: str(Path(s).resolve()))
   parser.add_argument("--store", required=True, type=lambda s: str(Path(s).resolve()))
   parser.add_argument("--interactive-window", type=lambda s: str(Path(s).resolve()),

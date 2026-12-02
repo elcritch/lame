@@ -7,7 +7,7 @@ when not (defined(nimony) and (defined(linux) or defined(bsd))):
 {.passC: "-Iexamples/portal".}
 
 import std/[envvars, monotimes, os, times]
-import lame/server
+import lame/[server, shm]
 import ../waylandhelper
 import ./screenshotselector
 include ../../src/lame/private/errorpragmas
@@ -23,6 +23,7 @@ type
     deadline: MonoTime
     child: WaylandHelper
     output: ScreenshotOutput
+    screenGeneration, pendingScreen: uint64
     interactive: bool
     selector*: ScreenshotSelector
 
@@ -55,12 +56,9 @@ proc finish(
 proc freeImage(path: cstring) {.importc: "g_free", header: "<glib.h>".}
 proc unlink(path: cstring): cint {.importc, header: "<unistd.h>".}
 
-proc start*(
-    portal: var ScreenshotPortal, grim, displayPath: string, interactive = false
-) {.lameRaises.} =
-  ## Opt in on the compositor's session bus. The executable must be trusted by the host.
-  if portal.bus != nil or not grim.isAbsolute() or not fileExists(grim) or '\0' in grim:
-    failWire("start a new screenshot portal with an absolute grim executable path")
+proc open(portal: var ScreenshotPortal, interactive: bool) {.lameRaises.} =
+  if portal.bus != nil:
+    failWire("the screenshot portal is already running")
   var address = getEnv("DBUS_SESSION_BUS_ADDRESS")
   var runtime = getEnv("XDG_RUNTIME_DIR")
   let targets =
@@ -71,9 +69,22 @@ proc start*(
   portal.bus = openBus(address.toCString, runtime.toCString, cuint(targets))
   if portal.bus == nil:
     failWire("could not start the screenshot portal")
+  portal.interactive = interactive
+
+proc start*(portal: var ScreenshotPortal, interactive = false) {.lameRaises.} =
+  ## Opt in on the session bus. The host supplies completed screen captures to step.
+  portal.open(interactive)
+  portal.grim = ""
+
+proc start*(
+    portal: var ScreenshotPortal, grim, displayPath: string, interactive = false
+) {.lameRaises.} =
+  ## Opt in on the session bus with a trusted helper for noninteractive capture.
+  if not grim.isAbsolute() or not fileExists(grim) or '\0' in grim:
+    failWire("specify an absolute grim executable path for the screenshot portal")
+  portal.open(interactive)
   portal.grim = grim
   portal.displayPath = displayPath
-  portal.interactive = interactive
 
 proc close*(portal: var ScreenshotPortal) =
   ## Stop any capture and remove the private screenshot directory at session shutdown.
@@ -84,10 +95,13 @@ proc close*(portal: var ScreenshotPortal) =
     closeBus(bus)
     portal.bus = nil
     portal.image = ""
+    portal.output = ScreenshotOutput()
+    portal.pendingScreen = 0
 
 proc complete(portal: var ScreenshotPortal, bus: ptr NativeBus, response: cuint) =
   portal.selector.dismiss()
   portal.output = ScreenshotOutput()
+  portal.pendingScreen = 0
   let kept = finish(bus, response, portal.image.toCString) != 0
   if not kept and portal.image.len != 0:
     discard unlink(portal.image.toCString)
@@ -101,22 +115,33 @@ proc openImage(portal: var ScreenshotPortal, bus: ptr NativeBus): bool =
   freeImage(path)
   true
 
+proc writeImage(portal: var ScreenshotPortal, frame: ShmFrame): bool =
+  writePng(
+    portal.image.toCString, addr frame.pixels[0], cint(frame.width), cint(frame.height)
+  ) != 0
+
 proc captureSelection(portal: var ScreenshotPortal, bus: ptr NativeBus): bool =
   try:
     let frame = portal.selector.capture()
-    frame.pixels.len != 0 and portal.openImage(bus) and
-      writePng(
-        portal.image.toCString,
-        addr frame.pixels[0],
-        cint(frame.width),
-        cint(frame.height),
-      ) != 0
+    frame.pixels.len != 0 and portal.openImage(bus) and portal.writeImage(frame)
   except LameError:
     false
 
-proc step*(portal: var ScreenshotPortal, display: DisplayServer, available = true) =
+func screenCaptureRequest*(portal: ScreenshotPortal): uint64 =
+  ## Associate a nonzero request with a submitted cursor-free primary output frame.
+  portal.pendingScreen
+
+proc step*(
+    portal: var ScreenshotPortal,
+    display: DisplayServer,
+    available = true,
+    completedScreen = 0'u64,
+    withoutCursor = ShmFrame(),
+) =
   ## Dispatch from the display thread, outside DisplayServer.step.
   ## Report unavailable or replaced outputs so any in-flight image is discarded.
+  ## Supply the matching request and cursor-free pixels once the submitted frame
+  ## is realized. Drop a submission if its output or geometry changes.
   let bus = portal.bus
   if bus == nil:
     return
@@ -138,7 +163,7 @@ proc step*(portal: var ScreenshotPortal, display: DisplayServer, available = tru
         elif not portal.captureSelection(bus):
           portal.complete(bus, 2)
     return
-  if portal.child.running():
+  if portal.pendingScreen != 0 or portal.child.running():
     if cancelled(bus) != 0 or not canCapture or
         not display.screenshotAvailable(portal.output):
       portal.child.terminate()
@@ -146,6 +171,15 @@ proc step*(portal: var ScreenshotPortal, display: DisplayServer, available = tru
     elif getMonoTime() >= portal.deadline:
       portal.child.terminate()
       portal.complete(bus, 2)
+    elif portal.pendingScreen != 0:
+      if completedScreen == portal.pendingScreen:
+        let geometry = display.outputGeometry()
+        let valid =
+          withoutCursor.width == int(geometry.modeWidth) and
+          withoutCursor.height == int(geometry.modeHeight) and
+          withoutCursor.pixels.len == withoutCursor.width * withoutCursor.height
+        let succeeded = valid and portal.writeImage(withoutCursor)
+        portal.complete(bus, if succeeded: 0.cuint else: 2.cuint)
     else:
       var succeeded = false
       try:
@@ -177,12 +211,18 @@ proc step*(portal: var ScreenshotPortal, display: DisplayServer, available = tru
     if not display.screenshotAvailable(portal.output) or not portal.openImage(bus):
       portal.complete(bus, 2)
       return
+    portal.deadline = getMonoTime() + initDuration(seconds = 10)
+    if portal.grim.len == 0:
+      inc portal.screenGeneration
+      if portal.screenGeneration == 0:
+        inc portal.screenGeneration
+      portal.pendingScreen = portal.screenGeneration
+      return
     try:
       let fd = portal.child.launch(
         portal.grim, portal.displayPath, ["-t", "png", portal.image]
       )
       display.attachOutputCapturePeer(fd)
-      portal.deadline = getMonoTime() + initDuration(seconds = 10)
     except LameError:
       portal.child.terminate()
       portal.complete(bus, 2)

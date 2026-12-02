@@ -106,7 +106,7 @@ proc command(
 proc run() {.lameRaises.} =
   let interactive = paramCount() == 3 and paramStr(3) == "--interactive"
   if paramCount() != 2 and not interactive:
-    quit "Usage: screenshot-host absolute-socket-path absolute-grim-path [--interactive]",
+    quit "Usage: screenshot-host absolute-socket-path --native|absolute-grim-path [--interactive]",
       1
   let path = paramStr(1)
   let holdCapture = path & ".hold"
@@ -134,7 +134,10 @@ proc run() {.lameRaises.} =
     locker.close()
   discard signal(SIGTERM, stop)
   var portal = ScreenshotPortal()
-  portal.start(paramStr(2), path, interactive = interactive)
+  if paramStr(2) == "--native":
+    portal.start(interactive = interactive)
+  else:
+    portal.start(paramStr(2), path, interactive = interactive)
   defer:
     portal.close()
   var frame = ShmFrame(width: 8, height: 4, pixels: newSeq[uint32](32))
@@ -172,20 +175,24 @@ proc run() {.lameRaises.} =
     if fileExists(holdCapture) or portal.selector.active():
       continue
     let capture = display.prepareOutputCapture()
-    if capture.captures():
+    let screen = portal.screenCaptureRequest()
+    if capture.captures() or screen != 0:
       let time = uint64(getMonoTime().ticks)
+      let withoutCursor =
+        if interactive:
+          display.compose()
+        else:
+          frame
       display.finishOutputCapture(
         capture,
         PresentationSample(
           seconds: time div 1_000_000_000'u64,
           nanoseconds: uint32(time mod 1_000_000_000'u64),
         ),
-        withoutCursor =
-          if interactive:
-            display.compose()
-          else:
-            frame,
+        withoutCursor = withoutCursor,
       )
+      if screen != 0:
+        portal.step(display, completedScreen = screen, withoutCursor = withoutCursor)
 
 try:
   run()
