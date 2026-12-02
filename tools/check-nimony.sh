@@ -42,6 +42,14 @@ printf '\nRunning the KMS lifecycle test\n'
 "$build/test-kms-output"
 LAME_MOCK_REALTIME_TIMESTAMP=1 "$build/test-kms-output"
 
+printf '\nRunning the KMS session lock test\n'
+# shellcheck disable=SC2086
+"$cc" -std=gnu17 -Wall -Wextra -Werror $kms_cflags -Iexamples/kms \
+  examples/kms/output.c examples/kms/session.c \
+  tests/kms/mock_drm.c tests/kms/test_lock_output.c \
+  $kms_libs -o "$build/test-kms-session-lock"
+"$build/test-kms-session-lock"
+
 printf '\nBuilding the GPU renderer test\n'
 # Running this test requires access to a DRM device with a GBM/EGL renderer.
 # shellcheck disable=SC2086

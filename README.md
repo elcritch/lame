@@ -39,6 +39,11 @@ black frame. Hosts using `drawTextures` must clear the full output to opaque
 black before the first locked draw and make sure resume or modesetting cannot
 restore any unlocked framebuffer while `sessionLocked()` is true.
 
+The standalone KMS host waits for a page-flip completion for the current lock
+frame on its active output. While locked, it activates new, resumed, and
+reconnected scanout with a black framebuffer. It blanks the output when releasing
+the DRM device during a VT switch.
+
 ## Run the window demo on macOS
 
 Build with Nimony 0.6.4 and the Apple command-line tools. The demo opens an AppKit window and presents the composited framebuffer from a built-in Wayland client with overlapping popup surfaces. Close the window to stop the server.
