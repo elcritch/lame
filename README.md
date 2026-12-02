@@ -452,6 +452,52 @@ existing sessions and invalidates their pending submissions. Hosts with several 
 pass the output ID to both availability and preparation calls. An output change
 revokes captures for that output, and session lock revokes them across all outputs.
 
+## Serve the Screenshot portal
+
+The Nimony host module in `examples/portal/screenshotportal.nim` serves
+`org.freedesktop.impl.portal.Screenshot` on the compositor's session bus. It
+builds for Linux and FreeBSD and supports whole-screen PNGs. Get the compiler
+and linker flags from `pkg-config --cflags gio-2.0` and `pkg-config --libs gio-2.0`.
+
+1. Start the portal with `portal.start(grimPath, socketPath)` after opening the
+   display. Supply an absolute path to a trusted `grim` executable with
+   `ext-image-copy-capture-v1` support, such as grim 1.5.0. The host needs
+   `DBUS_SESSION_BUS_ADDRESS` and a user-owned, mode-0700 `XDG_RUNTIME_DIR`.
+2. Call `portal.step(display)` frequently on the host's display thread, outside
+   `display.step`, and `portal.close()` on exit. Use the private output capture
+   API above to report realized frames. Each approved request gives a fresh
+   `grim` process a private connection to the compositor.
+3. Make `examples/portal/lame.portal` available in the frontend's backend
+   directory and add `org.freedesktop.impl.portal.Screenshot=lame` under
+   `[preferred]` in the session's active `portals.conf`. Keep a working
+   `org.freedesktop.impl.portal.Access` backend configured so the frontend can
+   ask the user to grant screenshot permission. Start the host before the
+   frontend. `examples/portal/lame-portals.conf` shows the Screenshot mapping.
+
+The portal accepts noninteractive requests approved by the XDG desktop portal
+frontend. Interactive selection and color picking return an unsuccessful portal
+response until a consent and selection UI is available. Session lock cancels an
+active capture and prevents new ones. The backend handles one active request at
+a time and removes incomplete captures on cancellation or failure. Successful
+PNGs are mode 0600 in a private runtime subdirectory and are removed when the
+host shuts down.
+
+To test with a deterministic virtual output on a separate D-Bus session, use
+`dbus-run-session`, Python with PyGObject and GdkPixbuf, and the installed XDG
+desktop portal and permission store binaries. The test uses a deny-only Access
+fixture and sets an explicit permission in the isolated store for capture.
+
+```sh
+mkdir -p build/portal
+nimony c --path:src --nimcache:build/portal/cache \
+  --passC:"$(pkg-config --cflags gio-2.0)" --passL:"$(pkg-config --libs gio-2.0)" \
+  -o:build/portal/host tests/portal/host.nim
+python3 tests/portal/screenshot.py --host build/portal/host \
+  --grim /usr/local/bin/grim \
+  --frontend /usr/local/libexec/xdg-desktop-portal \
+  --store /usr/local/libexec/xdg-permission-store
+```
+
 ## Try experimental xdg-shell
 
 Pass `--xdg-shell` to the headless executable to enable the toplevel configure and acknowledgement handshake. The headless loop drives frame callbacks for mapped windows from a 60 Hz monotonic clock.

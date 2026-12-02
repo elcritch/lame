@@ -23,7 +23,10 @@ proc spawnNative(
   argv: ptr HelperArg, display: cstring, fd: var cint, pid: var Pid
 ): cint {.importc: "lame_spawn_wayland_helper".}
 
-proc reapNative(pid: Pid): cint {.importc: "lame_reap_wayland_helper".}
+proc reapNative(
+  pid: Pid, success: var cint
+): cint {.importc: "lame_reap_wayland_helper".}
+
 proc stopNative(pid: Pid): cint {.importc: "lame_stop_wayland_helper".}
 {.pop.}
 
@@ -54,16 +57,24 @@ func running*(helper: WaylandHelper): bool =
   ## True while this handle owns a child that has yet to be reaped.
   helper.pid != 0
 
-proc reap*(helper: var WaylandHelper): bool {.lameRaises.} =
-  ## True once, when an active helper has exited.
+proc reap*(helper: var WaylandHelper, succeeded: var bool): bool {.lameRaises.} =
+  ## True once, when an active helper has exited. Reports a zero exit status.
+  succeeded = false
   if helper.pid == 0:
     return false
-  let status = reapNative(helper.pid)
+  var success = 0.cint
+  let status = reapNative(helper.pid, success)
   if status < 0:
     failOs(OSErrorCode(-status), "reap Wayland helper")
   result = status == 1
   if result:
     helper.pid = 0
+    succeeded = success != 0
+
+proc reap*(helper: var WaylandHelper): bool {.lameRaises.} =
+  ## True once, when an active helper has exited.
+  var succeeded = false
+  helper.reap(succeeded)
 
 proc terminate*(helper: var WaylandHelper) =
   ## Stop and reap the child if it has not already been reaped.
