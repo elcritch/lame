@@ -58,7 +58,7 @@
       "srcDir = \"src\"",
       "",
       "requires \"nim >= 2.2.12\"",
-      "requires \"https://github.com/elcritch/cborious #e4838f5b7fce585046f3d773df45d83e20b5072a\"",
+      "requires \"https://github.com/elcritch/cborious >= 0.7.2\"",
       "",
       "when defined(macosx):",
       "  # The local display test presents a frame in a native Cocoa window.",

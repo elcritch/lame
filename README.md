@@ -15,7 +15,7 @@ parent. Superseding a pending placement prevents an older acknowledgment
 from moving the window back. While the session is locked the inventory is
 empty and placement requests return false.
 
-Run `atlas install` to fetch the pinned cborious codec. A host can
+Run `atlas rep atlas.lock` to fetch the tested Nimony-compatible cborious revision. A host can
 `import lame/windowcbor` and call `encodeWindowInventory(display.managedWindows())`.
 `decodeWindowInventory(data)` reads the resulting array of canonical CBOR maps.
 Run `nimony c -r --outdir:build tests/wm/twindowcbor.nim` to check the round-trip.
