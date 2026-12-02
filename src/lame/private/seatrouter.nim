@@ -212,6 +212,23 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
     seat.pointerInside and (seat.constraint == nil or not seat.constraint.locked),
   )
 
+proc clearVirtualKeyboard*(scene: Scene, seat: Seat, clients: openArray[Client]) =
+  if not scene.sessionLocked:
+    let target = seat.keyboardFocus
+    for i in 0 ..< seat.virtualKeys.len:
+      clients.deliver(
+        target,
+        InputEvent(
+          kind: keyboardKey, time: seat.virtualKeyTime, code: seat.virtualKeys[i]
+        ),
+        seat.nextSerial(),
+      )
+    if seat.virtualModifiersChanged:
+      clients.deliver(target, seat.modifiers, seat.nextSerial())
+  seat.virtualKeys.setLen(0)
+  seat.virtualModifiersChanged = false
+  seat.virtualKeyboardGrabSerial = 0
+
 proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let active = seat.keyboardInside and seat.keymap().fd >= 0
   if active and not scene.sessionLocked and not seat.selected.canFocusKeyboard():
@@ -249,6 +266,7 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
     clients[i].syncShortcutInhibitors(target)
   if target == previous:
     return
+  scene.clearVirtualKeyboard(seat, clients)
   seat.keyboardFocus = target
   let serial = seat.nextSerial()
   clients.deliver(previous, InputEvent(kind: keyboardLeave), serial)
@@ -266,32 +284,69 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   for i in 0 ..< clients.len:
     clients[i].syncTextInputFocus(textTarget)
 
-proc trackKey(seat: Seat, code, state: uint32): bool =
-  for i in 0 ..< seat.keys.len div 4:
+func keyIndex(keys: seq[byte], code: uint32): int =
+  for i in 0 ..< keys.len div 4:
     var key = 0'u32
-    copyMem(addr key, addr seat.keys[i * 4], 4)
+    copyMem(addr key, addr keys[i * 4], 4)
     if key == code:
-      if state != 0:
-        return false
-      let last = seat.keys.len - 4
-      if i * 4 != last:
-        copyMem(addr seat.keys[i * 4], addr seat.keys[last], 4)
-      seat.keys.setLen(last)
-      return true
-  if state != 1 or seat.keys.len >= 4096:
+      return i * 4
+  -1
+
+proc trackKey(keys: var seq[byte], code, state: uint32): bool =
+  let index = keys.keyIndex(code)
+  if index >= 0:
+    if state != 0:
+      return false
+    let last = keys.len - 4
+    if index != last:
+      copyMem(addr keys[index], addr keys[last], 4)
+    keys.setLen(last)
+    return true
+  if state != 1 or keys.len >= 4096:
     return false
-  let first = seat.keys.len
-  seat.keys.setLen(first + 4)
-  copyMem(addr seat.keys[first], addr code, 4)
+  let first = keys.len
+  keys.setLen(first + 4)
+  copyMem(addr keys[first], addr code, 4)
   true
 
-func modifierHeld(seat: Seat, left, right: uint32): bool =
-  for i in 0 ..< seat.keys.len div 4:
-    var code = 0'u32
-    copyMem(addr code, addr seat.keys[i * 4], 4)
-    if code == left or code == right:
-      return true
+proc deliverVirtualKeyboard*(
+    scene: Scene, seat: Seat, clients: openArray[Client], request: InputMethodEvent
+) =
+  let input = seat.activeTextInput(scene)
+  if input == nil or seat.inputMethodGrabGeneration != input.update.generation or
+      request.grabSerial != seat.inputMethodGrabSerial or
+      request.keymapRevision != seat.keymapRevision:
+    return
+  if request.reset:
+    scene.clearVirtualKeyboard(seat, clients)
+    return
+  let event = request.keyEvent
+  if event.kind == keyboardKey:
+    let tracked = seat.virtualKeys.find(event.code)
+    if event.state == 0:
+      if tracked < 0:
+        return
+      seat.virtualKeys.delete(tracked)
+    else:
+      if tracked >= 0 or seat.keys.keyIndex(event.code) >= 0:
+        return
+      seat.virtualKeys.add(event.code)
+    seat.virtualKeyTime = event.time
+  else:
+    seat.virtualModifiersChanged = true
+  seat.virtualKeyboardGrabSerial = request.grabSerial
+  clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
+
+proc routeInputMethodKeyboard(
+    seat: Seat, clients: openArray[Client], event: InputEvent
+): bool =
+  if seat.inputMethodGrabGeneration != 0:
+    let ime = clients.findClient(seat.inputMethodClient)
+    return ime != nil and ime.grabInputMethodKeyboard(event)
   false
+
+func modifierHeld(seat: Seat, left, right: uint32): bool =
+  seat.hardwareKeys.keyIndex(left) >= 0 or seat.hardwareKeys.keyIndex(right) >= 0
 
 proc switchWindow(
     scene: Scene, seat: Seat, clients: openArray[Client], event: InputEvent
@@ -420,6 +475,7 @@ proc routeInput*(
       seat.keyboardInside = false
       seat.switchingWindow = false
       seat.keys.setLen(0)
+      seat.hardwareKeys.setLen(0)
       seat.modifiers = InputEvent(kind: keyboardModifiers)
       seat.clearKeymap()
       dismissPopups(clients, seat)
@@ -493,16 +549,19 @@ proc routeInput*(
       seat.routeGesture(clients, event)
   of keyboardKeymap:
     if (seat.capabilities and SeatKeyboard) != 0:
+      scene.clearVirtualKeyboard(seat, clients)
       seat.saveKeymap(event)
       let keymap = seat.keymap()
       for i in 0 ..< clients.len:
         clients[i].deliverInput(keymap, nil, 0)
       refreshKeyboard(scene, seat, clients)
+      discard seat.routeInputMethodKeyboard(clients, keymap)
   of keyboardEnter:
     if (seat.capabilities and SeatKeyboard) != 0:
       if event.keys.len mod 4 != 0 or event.keys.len > 4096:
         failWire("invalid array of pressed keys")
       seat.keys = event.keys
+      seat.hardwareKeys = event.keys
       seat.keyboardInside = true
       refreshKeyboard(scene, seat, clients)
   of keyboardLeave:
@@ -510,21 +569,30 @@ proc routeInput*(
     seat.switchingWindow = false
     seat.lockSelected = nil
     seat.keys.setLen(0)
+    seat.hardwareKeys.setLen(0)
     seat.modifiers = InputEvent(kind: keyboardModifiers)
     dismissPopups(clients, seat)
     refreshPointer(scene, seat, clients)
     refreshKeyboard(scene, seat, clients)
   of keyboardKey:
-    if seat.keyboardInside:
+    if seat.keyboardInside and seat.hardwareKeys.trackKey(event.code, event.state):
       if seat.drag != nil and event.code == KeyEscape and event.state == 1:
         seat.finishDrag(clients, false)
         refreshPointer(scene, seat, clients)
-      elif (seat.drag != nil or not switchWindow(scene, seat, clients, event)) and
-          seat.trackKey(event.code, event.state):
-        clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
+      elif seat.drag != nil or not switchWindow(scene, seat, clients, event):
+        # A press already sent to the focused client needs its matching release.
+        if event.state == 0 and seat.keys.trackKey(event.code, 0):
+          clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
+        elif not seat.routeInputMethodKeyboard(clients, event) and event.state == 1 and
+            seat.keys.trackKey(event.code, 1):
+          clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
   of keyboardModifiers:
     seat.modifiers = event
-    clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
+    if seat.routeInputMethodKeyboard(clients, event):
+      seat.virtualKeyboardGrabSerial = seat.inputMethodGrabSerial
+      seat.virtualModifiersChanged = true
+    else:
+      clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
 
 proc refreshInput*(scene: Scene, seat: Seat, clients: openArray[Client]) =
   if seat.sessionLocked != scene.sessionLocked or seat.lockClient != scene.lockClient:
@@ -539,6 +607,7 @@ proc refreshInput*(scene: Scene, seat: Seat, clients: openArray[Client]) =
     seat.discardDragButtons = false
     seat.switchingWindow = false
     seat.keys.setLen(0)
+    seat.hardwareKeys.setLen(0)
     seat.modifiers = InputEvent(kind: keyboardModifiers)
     scene.setCursorShape(1)
   if seat.popupGrabs.len > 0 and scene.modalTarget(seat.popupGrabs[0].layer) != nil:

@@ -41,7 +41,7 @@ Run `nimony c -r --outdir:build tests/wm/twindowcbor.nim` to check the round-tri
 | Relative pointer v1 and pointer constraints v1 | Accelerated and unaccelerated deltas on standalone and compatible nested hosts. Standalone also supports pointer lock and confinement. |
 | Pointer gestures v3 | Swipe, pinch, and hold events from libinput on standalone. Nested LAME forwards the gestures supported by the host. |
 | Cursor shape v2 | Standalone loads the first frame of each libXcursor theme image. Nested LAME forwards named shapes to compatible hosts. Both draw client cursor surfaces. |
-| Text input v3 | Nested LAME forwards field state, cursor geometry, and input method edits while the host grants text input focus. |
+| Text input v3 | Nested LAME bridges field state and edits to the host. A trusted local input method on standalone can compose text for the active field. |
 | Presentation time v2 | Completed DRM page-flip timestamps on standalone with a supported presentation clock. |
 | Idle notify v2 and idle inhibition v1 | Input and idle timers with resumptions. Standalone honors visible surface inhibitors, and nested LAME also forwards them to compatible hosts. |
 | Session lock v1 | Trusted clients on a private connection can lock the embedded display. |
@@ -261,7 +261,21 @@ to launch the locker or to replace an exited locker after a crash. Add
 accepts the locker’s request and acknowledges the lock after safe presentation.
 The private connection grants this process permission to unlock the session.
 
-Both helper executables receive their private connection through `WAYLAND_SOCKET`.
+Pass `--input-method` with the absolute path to a foreground Wayland input
+method that supports `zwp_input_method_v2` and `zwp_virtual_keyboard_v1`.
+Repeat `--input-method-arg` to supply arguments. LAME sends the trusted helper
+the active field's text state and accepts preedit, commit, and delete requests.
+The helper can grab hardware keyboard events while that field is active and
+forward keys through a virtual keyboard using the seat's current keymap.
+LAME ends the grab when the field deactivates or the session locks. Candidate
+popup placement is still pending.
+
+An embedder can grant the same capability with `attachInputMethod(server, fd)`
+on an input-enabled display by passing the server end of a private Unix socket
+pair. Give the other end only to the input method that should receive field
+state and keyboard events.
+
+The helper executables receive their private connections through `WAYLAND_SOCKET`.
 This requires a native FreeBSD build or Linux with glibc 2.34 or later.
 LAME stops and reaps any configured helpers when it shuts down.
 

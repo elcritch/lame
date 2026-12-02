@@ -70,6 +70,19 @@ type
     kind*: GestureKind
     time*: uint32
 
+  InputMethodEventKind* = enum
+    inputMethodEdit
+    inputMethodKeyboard
+
+  InputMethodEvent* = object
+    case kind*: InputMethodEventKind
+    of inputMethodEdit:
+      batch*: TextInputBatch
+    of inputMethodKeyboard:
+      grabSerial*, keymapRevision*: uint64
+      reset*: bool
+      keyEvent*: InputEvent
+
   Seat* = ref object
     sessionLocked*: bool
     lockClient*: uint64
@@ -80,7 +93,7 @@ type
     constraint*: PointerConstraint
     gesture*: PointerGesture
     buttons*: seq[uint32]
-    keys*: seq[byte]
+    keys*, hardwareKeys*: seq[byte]
     modifiers*: InputEvent
     serial, pointerSerial*, keyboardSerial*: uint32
     buttonSerial*, serialButton*: uint32
@@ -91,7 +104,13 @@ type
     textInputActive*: TextInputObject
     textInputGeneration*: uint64
     inputMethodClient*: uint64
-    inputMethodEdits*: seq[TextInputBatch]
+    inputMethodGrabGeneration*, inputMethodGrabSerial*: uint64
+    inputMethodEvents*: seq[InputMethodEvent]
+    virtualKeys*: seq[uint32]
+    virtualKeyTime*: uint32
+    virtualKeyboardGrabSerial*: uint64
+    virtualModifiersChanged*: bool
+    keymapRevision*: uint64
     switchingWindow*: bool
     selection*, primarySelection*: DataSource
     primarySelectionSerial*: uint32
@@ -144,6 +163,7 @@ proc saveKeymap*(seat: Seat, event: InputEvent) {.lameRaises.} =
   if fd < 0:
     failOs(osLastError())
   seat.keymap = Keymap(fd: fd, format: event.format, size: event.size)
+  inc seat.keymapRevision
 
 proc nextSerial*(seat: Seat): uint32 =
   inc seat.serial
@@ -153,6 +173,7 @@ proc nextSerial*(seat: Seat): uint32 =
 
 proc clearKeymap*(seat: Seat) =
   seat.keymap = nil
+  inc seat.keymapRevision
 
 func keymap*(seat: Seat): InputEvent =
   if seat.keymap == nil:
@@ -164,6 +185,28 @@ func keymap*(seat: Seat): InputEvent =
       size: seat.keymap.size,
       fd: seat.keymap.fd,
     )
+
+proc matchesKeymap*(seat: Seat, format, size: uint32, fd: cint): bool =
+  let host = seat.keymap()
+  if host.fd < 0 or format != 1 or format != host.format or size != host.size or
+      size == 0 or size > 1_048_576:
+    return false
+  var info = default(Stat)
+  if fstat(fd, info) != 0 or not S_ISREG(info.st_mode) or info.st_size < Off(size):
+    return false
+  var hostBytes = default(array[4096, char])
+  var suppliedBytes = default(array[4096, char])
+  var position = 0
+  while position < int(size):
+    let count = min(hostBytes.len, int(size) - position)
+    if pread(host.fd, addr hostBytes[0], count, Off(position)) != count or
+        pread(fd, addr suppliedBytes[0], count, Off(position)) != count:
+      return false
+    for i in 0 ..< count:
+      if hostBytes[i] != suppliedBytes[i]:
+        return false
+    position += count
+  true
 
 func localCoordinate*(position: WireFixed, origin: int64): WireFixed =
   # Clamp before scaling the origin so even a long sequence of offsets is safe.

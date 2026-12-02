@@ -59,8 +59,8 @@ type
 
   Configuration = object
     card, connector, mode, socket, outputControl: string
-    clipboardManager, sessionLocker, captureHelper, portalGrim: string
-    devices, clipboardArgs, lockerArgs, captureArgs: seq[string]
+    clipboardManager, sessionLocker, inputMethod, captureHelper, portalGrim: string
+    devices, clipboardArgs, lockerArgs, inputMethodArgs, captureArgs: seq[string]
     lockOnStart: bool
     scale: uint32
     lockIdleSeconds: int
@@ -183,6 +183,7 @@ const usage =
   "[--mode 1920x1080[@60]] [--scale 1.5] [--output-control path] [--lock-idle-seconds N] " &
   "[--input /dev/input/eventN] [--socket path] " &
   "[--clipboard-manager absolute-path] [--clipboard-arg argument] " &
+  "[--input-method absolute-path] [--input-method-arg argument] " &
   "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start] " &
   "[--capture-helper absolute-path] [--capture-arg argument] " &
   "[--screenshot-portal absolute-grim-path]"
@@ -255,6 +256,12 @@ proc configuration(): Configuration {.lameRaises.} =
       result.clipboardManager = value
     of "--clipboard-arg":
       result.clipboardArgs.add(value)
+    of "--input-method":
+      if result.inputMethod.len != 0 or value.len == 0 or value[0] != '/':
+        failWire("Specify one absolute input method executable path.")
+      result.inputMethod = value
+    of "--input-method-arg":
+      result.inputMethodArgs.add(value)
     of "--session-locker":
       if result.sessionLocker.len != 0 or value.len == 0 or value[0] != '/':
         failWire("Specify one absolute session locker executable path.")
@@ -299,6 +306,8 @@ proc configuration(): Configuration {.lameRaises.} =
     result.scale = OutputScaleUnit
   if result.clipboardManager.len == 0 and result.clipboardArgs.len != 0:
     failWire("Clipboard arguments require a clipboard manager.")
+  if result.inputMethod.len == 0 and result.inputMethodArgs.len != 0:
+    failWire("Input method arguments require an input method executable.")
   if result.sessionLocker.len == 0 and (
     result.lockerArgs.len != 0 or result.lockOnStart
   ):
@@ -559,6 +568,13 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     display.attachClipboardManager(
       clipboardManager.launch(config.clipboardManager, socketPath, config.clipboardArgs)
     )
+  var inputMethod = WaylandHelper()
+  defer:
+    inputMethod.terminate()
+  if config.inputMethod.len != 0:
+    display.attachInputMethod(
+      inputMethod.launch(config.inputMethod, socketPath, config.inputMethodArgs)
+    )
   var locker = WaylandHelper()
   defer:
     locker.terminate()
@@ -604,6 +620,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   while volatileLoad(addr stopping) == Sig_atomic(0):
     if clipboardManager.reap():
       stderr.writeLine("Clipboard manager exited")
+    if inputMethod.reap():
+      stderr.writeLine("Input method exited")
     if locker.reap():
       stderr.writeLine("Session locker exited")
     if captureHelper.reap():
