@@ -336,6 +336,60 @@ cc -std=gnu17 -O2 -Wall -Wextra -Werror $(pkg-config --cflags libdrm gbm egl gle
 build/test-gpu-renderer /dev/dri/card0 --benchmark-4k
 ```
 
+### Repeat the FreeBSD physical display and terminal checks
+
+Run the harness from a separate login as the ordinary user who owns the active
+Wayland desktop. It needs Python 3.8 or later, seatd, `wayland-info`, Foot,
+Alacritty, and working noninteractive `sudo` for the console and controlled
+evdev helper. Select two unused VTs with getty at the login prompt. The harness
+uses the second spare VT to force a seat deactivation and reactivation.
+
+```sh
+mkdir -p build/physical-tools
+cc -Wall -Wextra -Werror tests/real-apps/evdev-input.c \
+  -o build/physical-tools/evdev-input
+cc -Wall -Wextra -Werror tests/real-apps/drm-output.c \
+  $(pkg-config --cflags --libs libdrm) -o build/physical-tools/drm-output
+cc -Wall -Wextra -Werror -fPIC -shared tests/real-apps/connector-loss.c \
+  $(pkg-config --cflags --libs libdrm) -o build/physical-tools/connector-loss.so
+```
+
+Substitute the card, connector, desktop socket and VT, spare VTs, two available
+modes, and the identified evdev devices for your machine. Add `--consolekit` if
+ConsoleKit manages the desktop. Repeat `--desktop-process` with any desktop
+processes whose PIDs you want the harness to verify after restoration.
+
+```sh
+python3 -B tests/real-apps/physical.py \
+  --standalone build/lame-standalone --simple-shm build/simple-shm \
+  --kms-probe build/physical-tools/drm-output \
+  --evdev-input build/physical-tools/evdev-input \
+  --connector-loss build/physical-tools/connector-loss.so \
+  --drm /dev/dri/card0 --connector "$connector" \
+  --baseline-socket "$desktop_socket" --baseline-vt "$desktop_vt" \
+  --vt "$test_vt" --away-vt "$away_vt" \
+  --keyboard-device "$keyboard" --keyboard-name "$keyboard_name" \
+  --pointer-device "$pointer" --pointer-name "$pointer_name" \
+  --initial-mode 1920x1080@60 --alternate-mode 3840x2160@60 \
+  --logs build/physical-smoke
+```
+
+The command above checks the current desktop, spare VTs, and named devices.
+Repeat it with `--run` to hand off the display to LAME. The harness tests mode
+changes, power cycling, simulated connector loss, and VT reactivation. It keeps
+both terminal PTYs open and compares exact Wayland clipboard bytes across
+these transitions. An independent watchdog restores the original VT if the
+controller stops responding. A successful run verifies the original desktop's
+Wayland roundtrip and physical scanout dimensions and refresh, and records the
+compositor hash, PTY identities, and output and clipboard checkpoints.
+
+Use `--soak-seconds 28800 --soak-interval 300` to keep the two terminals open
+for a workday and repeat the mode, power, VT, and clipboard checks. Use
+`--flip-trace PATH` with `--simple-shm` to record five seconds of idle behavior
+and capture kernel completion timestamps while the alternate mode renders 180
+frame callbacks. With 3840×2160 as the alternate mode, `4k-flips.tsv` contains
+the measured samples. Choose a new `--logs` directory for each live run.
+
 ## Try experimental xdg-shell
 
 Pass `--xdg-shell` to the headless executable to enable the toplevel configure and acknowledgement handshake. The headless loop drives frame callbacks for mapped windows from a 60 Hz monotonic clock.
