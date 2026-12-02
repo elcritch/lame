@@ -79,7 +79,11 @@ proc commit(peer: Transport, host: DisplayServer, stage: int) {.lameRaises.} =
     discard peer.event(surface, 0) # enter
 
 proc publishScene(
-    vnc: VncOutput, peer: Transport, host: DisplayServer, source: OutputId, stage: int
+    vnc: var VncOutput,
+    peer: Transport,
+    host: DisplayServer,
+    source: OutputId,
+    stage: int,
 ) {.lameRaises.} =
   peer.commit(host, stage)
   let snapshot = host.compose(source)

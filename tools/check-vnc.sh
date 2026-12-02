@@ -9,8 +9,8 @@ cc=${CC:-cc}
 python=${PYTHON:-python3}
 build=build/vnc
 
-vnc_cflags=$(pkg-config --cflags 'neatvnc >= 1.0' aml1)
-vnc_libs=$(pkg-config --libs 'neatvnc >= 1.0' aml1)
+vnc_cflags=$(pkg-config --cflags 'neatvnc >= 1.0' aml1 pixman-1)
+vnc_libs=$(pkg-config --libs 'neatvnc >= 1.0' aml1 pixman-1)
 viewer_cflags=$(pkg-config --cflags libvncclient)
 viewer_libs=$(pkg-config --libs libvncclient)
 mkdir -p "$build"

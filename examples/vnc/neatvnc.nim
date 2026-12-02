@@ -4,6 +4,7 @@ when defined(nimony):
   {.feature: "lenientnils".}
 
 import std/strutils
+from lame/private/xdgshell import Rect
 import lame/shm
 
 type
@@ -11,10 +12,12 @@ type
   Nvnc {.importc: "struct nvnc", header: "<neatvnc.h>".} = object
   NvncDisplay {.importc: "struct nvnc_display", header: "<neatvnc.h>".} = object
   NvncFrame {.importc: "struct nvnc_frame", header: "<neatvnc.h>".} = object
+  PixmanRegion {.importc: "pixman_region16_t", header: "<pixman.h>".} = object
   VncOutput* = object
     loop: ptr Aml
     server: ptr Nvnc
     display: ptr NvncDisplay
+    lastWidth, lastHeight: int
 
 {.push header: "<aml.h>", cdecl, raises: [].}
 proc newLoop(): nil ptr Aml {.importc: "aml_new".}
@@ -24,6 +27,14 @@ proc unrefLoop(loop: ptr Aml): cint {.importc: "aml_loop_unref".}
 proc loopFd(loop: ptr Aml): cint {.importc: "aml_loop_get_fd".}
 proc pollLoop(loop: ptr Aml, timeout: int64): cint {.importc: "aml_poll".}
 proc dispatchLoop(loop: ptr Aml) {.importc: "aml_dispatch".}
+{.pop.}
+
+{.push header: "<pixman.h>", cdecl, raises: [].}
+proc initRect(
+  region: ptr PixmanRegion, x, y: cint, width, height: cuint
+) {.importc: "pixman_region_init_rect".}
+
+proc finiRegion(region: ptr PixmanRegion) {.importc: "pixman_region_fini".}
 {.pop.}
 
 {.push header: "<neatvnc.h>", cdecl, raises: [].}
@@ -46,6 +57,10 @@ proc newFrame(
 ): nil ptr NvncFrame {.importc: "nvnc_frame_new".}
 
 proc getPixels(frame: ptr NvncFrame): pointer {.importc: "nvnc_frame_get_addr".}
+proc setDamage(
+  frame: ptr NvncFrame, region: ptr PixmanRegion
+) {.importc: "nvnc_frame_set_damage".}
+
 proc feedFrame(
   display: ptr NvncDisplay, frame: ptr NvncFrame
 ) {.importc: "nvnc_display_feed_frame".}
@@ -99,7 +114,7 @@ proc dispatch*(output: VncOutput) =
   if pollLoop(output.loop, 0) > 0:
     dispatchLoop(output.loop)
 
-proc publish*(output: VncOutput, snapshot: ShmFrame): bool =
+proc publish*(output: var VncOutput, snapshot: ShmFrame, damage = Rect()): bool =
   ## Copy into a Neat VNC allocation that it can hold through asynchronous
   ## encoding. LAME can discard or reuse its own snapshot after this call.
   let width = snapshot.width
@@ -118,6 +133,24 @@ proc publish*(output: VncOutput, snapshot: ShmFrame): bool =
     addr snapshot.pixels[0],
     csize_t(snapshot.pixels.len * sizeof(uint32)),
   )
+  # First frames, size changes, and missing damage keep the default full
+  # region. A fresh viewer's non-incremental request also gets the full frame.
+  if width == output.lastWidth and height == output.lastHeight and damage.x >= 0 and
+      damage.y >= 0 and damage.width > 0 and damage.height > 0 and
+      damage.width <= int64(width) - damage.x and
+      damage.height <= int64(height) - damage.y:
+    var region = default(PixmanRegion)
+    initRect(
+      addr region,
+      cint(damage.x),
+      cint(damage.y),
+      cuint(damage.width),
+      cuint(damage.height),
+    )
+    setDamage(frame, addr region)
+    finiRegion(addr region)
   feedFrame(output.display, frame)
   unrefFrame(frame)
+  output.lastWidth = width
+  output.lastHeight = height
   true

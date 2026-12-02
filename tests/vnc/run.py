@@ -41,7 +41,7 @@ def check_desktop(desktop, app, viewer, encoding):
     with tempfile.TemporaryDirectory(prefix="lame-vnc-", dir="/tmp") as directory:
         wayland = Path(directory) / "wayland-lame"
         rfb = Path(directory) / "rfb"
-        with process([desktop, "--size", "8x4", directory], stdout=subprocess.PIPE) as host:
+        with process([desktop, "--size", "800x400", directory], stdout=subprocess.PIPE) as host:
             expect_line(host, f"WAYLAND_DISPLAY={wayland}")
             expect_line(host, f"RFB_SOCKET={rfb}")
             environment = dict(os.environ, XDG_RUNTIME_DIR=directory, WAYLAND_DISPLAY=wayland.name)
@@ -53,8 +53,10 @@ def check_desktop(desktop, app, viewer, encoding):
                 # toplevel commit again and receive a frame callback while detached.
                 client.stdin.write(b"n")
                 expect_line(client, "updated")
-                subprocess.run([viewer, str(rfb), encoding, "changed"], check=True, timeout=10)
-                client.stdin.close()
+                with process([viewer, str(rfb), encoding, "reconnect"], stdout=client.stdin) as second:
+                    client.stdin.close()
+                    expect_line(client, "incremental")
+                    expect_exit(second)
                 expect_exit(client)
 
             host.terminate()
@@ -68,7 +70,7 @@ def check_mirror(mirror, viewer, encoding):
         rfb = Path(directory) / "rfb"
         with process([mirror, directory], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as host:
             expect_line(host, "ready")
-            with process([viewer, str(rfb), encoding, "both"], stdout=host.stdin) as client:
+            with process([viewer, str(rfb), encoding, "mirror"], stdout=host.stdin) as client:
                 host.stdin.close()
                 expect_exit(client)
             expect_exit(host)
