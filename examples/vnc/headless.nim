@@ -107,7 +107,8 @@ proc main() {.lameRaises.} =
     if now >= nextFrame:
       let revision = display.sceneRevision()
       if revision != lastRevision:
-        if not vnc.publish(display.compose()):
+        let damage = display.outputGeometry().physicalDamage(display.takeSceneDamage())
+        if not vnc.publish(display.compose(), damage):
           failWire("could not publish the updated VNC frame")
         lastRevision = revision
       let timeMs = uint32((now - start).inMilliseconds and int64(high(uint32)))

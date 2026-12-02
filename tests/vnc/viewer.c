@@ -8,10 +8,11 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-enum { width = 8, height = 4 };
-static uint32_t framebuffer[width * height];
+enum { surface_width = 8, surface_height = 4, desktop_width = 800, desktop_height = 400 };
+static uint32_t framebuffer[desktop_width * desktop_height];
+static int width, height;
 static bool frame_ready;
-static bool received_rectangle;
+static size_t received_pixels;
 
 static rfbBool use_framebuffer(rfbClient *client)
 {
@@ -29,7 +30,8 @@ static void rectangle_received(rfbClient *client, int x, int y, int w, int h)
     (void)client;
     (void)x;
     (void)y;
-    received_rectangle |= w > 0 && h > 0;
+    if (w > 0 && h > 0)
+        received_pixels += (size_t)w * h;
 }
 
 static int connect_unix(const char *path)
@@ -57,7 +59,16 @@ static int connect_unix(const char *path)
 static void frame_finished(rfbClient *client)
 {
     (void)client;
-    frame_ready = received_rectangle;
+    frame_ready = received_pixels > 0;
+}
+
+static uint32_t expected_pixel(int stage, int x, int y)
+{
+    if (x >= surface_width || y >= surface_height)
+        return 0x556677;
+    const uint32_t colors[] = { 0x24, 0xcc, 0x78 };
+    const uint32_t red = x < surface_width / 2 ? colors[0] : colors[stage];
+    return (red << 16) | ((0x20 + 0x20 * y) << 8) | (0x11 + 0x10 * x);
 }
 
 static bool matches_frame(int stage, bool diagnostic)
@@ -65,9 +76,7 @@ static bool matches_frame(int stage, bool diagnostic)
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
             const uint32_t pixel = framebuffer[y * width + x] & 0x00ffffff;
-            const uint32_t red = stage == 1 && x >= width / 2 ? 0xcc : 0x24;
-            const uint32_t expected =
-                (red << 16) | ((0x20 + 0x20 * y) << 8) | (0x11 + 0x10 * x);
+            const uint32_t expected = expected_pixel(stage, x, y);
             if (pixel != expected) {
                 if (diagnostic) {
                     fprintf(stderr, "Frame %d pixel (%d,%d) was %06x, expected %06x\n",
@@ -84,7 +93,7 @@ static bool check_frame(rfbClient *client, int stage, bool allow_previous)
 {
     do {
         frame_ready = false;
-        received_rectangle = false;
+        received_pixels = 0;
         while (!frame_ready) {
             if (WaitForMessage(client, 3000000) <= 0 ||
                 !HandleRFBServerMessage(client)) {
@@ -92,8 +101,8 @@ static bool check_frame(rfbClient *client, int stage, bool allow_previous)
                 return false;
             }
         }
-        /* An incremental request may have already queued the initial image. */
-    } while (allow_previous && matches_frame(0, false));
+        /* An incremental request may have already queued the previous image. */
+    } while (allow_previous && matches_frame(stage - 1, false));
     return matches_frame(stage, true);
 }
 
@@ -101,14 +110,18 @@ int main(int argc, char **argv)
 {
     if (argc != 4 || argv[1][0] != '/' ||
         (strcmp(argv[2], "raw") != 0 && strcmp(argv[2], "zrle") != 0) ||
-        (strcmp(argv[3], "initial") != 0 && strcmp(argv[3], "changed") != 0 &&
-            strcmp(argv[3], "both") != 0)) {
-        fprintf(stderr, "Usage: vnc-viewer /path/to/private/socket raw|zrle initial|changed|both\n");
+        (strcmp(argv[3], "initial") != 0 && strcmp(argv[3], "reconnect") != 0 &&
+            strcmp(argv[3], "mirror") != 0)) {
+        fprintf(stderr, "Usage: vnc-viewer /path/to/private/socket raw|zrle initial|reconnect|mirror\n");
         return EXIT_FAILURE;
     }
 
-    const bool changed = strcmp(argv[3], "changed") == 0;
-    const bool both = strcmp(argv[3], "both") == 0;
+    const bool reconnect = strcmp(argv[3], "reconnect") == 0;
+    const bool mirror = strcmp(argv[3], "mirror") == 0;
+    const bool raw = strcmp(argv[2], "raw") == 0;
+    const int first_stage = reconnect ? 1 : 0;
+    width = mirror ? surface_width : desktop_width;
+    height = mirror ? surface_height : desktop_height;
     rfbEnableClientLogging = FALSE;
     rfbClient *client = rfbGetClient(8, 3, 4);
     if (!client)
@@ -131,13 +144,25 @@ int main(int argc, char **argv)
     if (!rfbInitClient(client, NULL, NULL))
         return EXIT_FAILURE; /* LibVNCClient releases the client on failure. */
 
-    int status = EXIT_FAILURE;
-    if (check_frame(client, changed ? 1 : 0, false) &&
-        (!both || (putchar('n') != EOF && fflush(stdout) == 0 && check_frame(client, 1, true)))) {
+    bool verified = check_frame(client, first_stage, false);
+    if (verified && raw) {
+        fprintf(stderr, "Raw full refresh contained %zu pixel bytes\n",
+            received_pixels * sizeof(framebuffer[0]));
+        verified = received_pixels == (size_t)width * height;
+    }
+    if (verified && (reconnect || mirror)) {
+        verified = putchar('n') != EOF && fflush(stdout) == 0 &&
+            check_frame(client, first_stage + 1, true);
+    }
+    if (verified && raw && reconnect) {
+        fprintf(stderr, "Raw incremental update contained %zu pixel bytes\n",
+            received_pixels * sizeof(framebuffer[0]));
+        verified = received_pixels < (size_t)width * height;
+    }
+    if (verified) {
         fprintf(stderr, "RFB verified all %dx%d pixels (%s, %s, RFB %d.%d)\n",
             width, height, argv[2], argv[3], client->major, client->minor);
-        status = EXIT_SUCCESS;
     }
     rfbClientCleanup(client);
-    return status;
+    return verified ? EXIT_SUCCESS : EXIT_FAILURE;
 }
