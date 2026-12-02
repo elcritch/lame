@@ -2,6 +2,8 @@
 
 import std/[monotimes, os, times, volatile]
 import lame/server
+when defined(lameWindowManager):
+  import lame/windowmanager
 
 when defined(nimony):
   import std/[envvars, syncio]
@@ -18,23 +20,49 @@ proc stop(signal: cint) {.noconv.} =
 
 proc main() {.lameRaises.} =
   var path = ""
+  var managerPath = ""
   var xdgShell = false
-  for i in 1 .. paramCount():
+  var i = 1
+  while i <= paramCount():
     let arg = paramStr(i)
     if arg == "--xdg-shell":
       xdgShell = true
+    elif arg == "--window-manager-socket":
+      when defined(lameWindowManager):
+        inc i
+        if managerPath.len != 0 or i > paramCount() or paramStr(i).len == 0:
+          quit "Specify one absolute window manager socket path.", 1
+        managerPath = paramStr(i)
+        xdgShell = true
+      else:
+        quit "Build with -d:lameWindowManager to enable the external window manager.", 1
     elif path.len == 0:
       path = arg
     else:
-      quit "Usage: headless [--xdg-shell] [absolute-socket-path]", 1
+      quit "Usage: headless [--xdg-shell] [--window-manager-socket absolute-path] [absolute-socket-path]",
+        1
+    inc i
   if path.len == 0:
     let runtime = getEnv("XDG_RUNTIME_DIR")
     if runtime.len == 0:
       quit "Set XDG_RUNTIME_DIR or pass an absolute socket path.", 1
     path = runtime / "wayland-nim-test"
-  let display = newDisplayServer(path, experimentalXdgShell = xdgShell)
+  let display = newDisplayServer(
+    path,
+    experimentalXdgShell = xdgShell,
+    enableInput = managerPath.len != 0,
+    manageWindows = managerPath.len != 0,
+  )
   defer:
     display.close()
+  when defined(lameWindowManager):
+    let manager: WindowManagerHost =
+      if managerPath.len == 0:
+        nil
+      else:
+        openWindowManager(managerPath)
+    defer:
+      manager.close()
   discard signal(SIGINT, stop)
   discard signal(SIGTERM, stop)
   echo "WAYLAND_DISPLAY=", path
@@ -51,6 +79,8 @@ proc main() {.lameRaises.} =
         else:
           int32((remaining + 999_999) div 1_000_000)
       display.step(wait)
+      when defined(lameWindowManager):
+        manager.step(display)
       let now = getMonoTime()
       if now >= nextFrame:
         display.repaint(uint32((now - start).inMilliseconds and int64(high(uint32))))
