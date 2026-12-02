@@ -1453,6 +1453,43 @@ const interfaces* = [
     ],
     events: @[
     ]),
+  InterfaceInfo(name: "ext_session_lock_manager_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "lock", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "ext_session_lock_v1"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "ext_session_lock_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_lock_surface", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "ext_session_lock_surface_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+        ArgumentInfo(name: "output", kind: akObject, interfaceName: "wl_output"),
+      ]),
+      MessageInfo(name: "unlock_and_destroy", opcode: 2, since: 1, isDestructor: true),
+    ],
+    events: @[
+      MessageInfo(name: "locked", opcode: 0, since: 1),
+      MessageInfo(name: "finished", opcode: 1, since: 1),
+    ]),
+  InterfaceInfo(name: "ext_session_lock_surface_v1", version: 1,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "ack_configure", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "configure", opcode: 0, since: 1, args: @[
+        ArgumentInfo(name: "serial", kind: akUint),
+        ArgumentInfo(name: "width", kind: akUint),
+        ArgumentInfo(name: "height", kind: akUint),
+      ]),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1534,6 +1571,9 @@ func interfaceIndex(name: string): int =
   of "zwp_pointer_gesture_hold_v1": 74
   of "zwp_text_input_v3": 75
   of "zwp_text_input_manager_v3": 76
+  of "ext_session_lock_manager_v1": 77
+  of "ext_session_lock_v1": 78
+  of "ext_session_lock_surface_v1": 79
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -4812,3 +4852,86 @@ proc decodeZwpTextInputManagerV3GetTextInput*(bytes: openArray[byte], fds: openA
   result.id = readObjectId(bytes, pos)
   result.seat = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
+
+type ExtSessionLockManagerV1DestroyRequest* = object
+
+proc decodeExtSessionLockManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtSessionLockManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ExtSessionLockManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtSessionLockManagerV1LockRequest* = object
+  id*: uint32
+
+proc decodeExtSessionLockManagerV1Lock*(bytes: openArray[byte], fds: openArray[cint] = []): ExtSessionLockManagerV1LockRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ExtSessionLockManagerV1LockRequest()
+  result.id = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtSessionLockV1DestroyRequest* = object
+
+proc decodeExtSessionLockV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtSessionLockV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ExtSessionLockV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtSessionLockV1GetLockSurfaceRequest* = object
+  id*: uint32
+  surface*: uint32
+  output*: uint32
+
+proc decodeExtSessionLockV1GetLockSurface*(bytes: openArray[byte], fds: openArray[cint] = []): ExtSessionLockV1GetLockSurfaceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ExtSessionLockV1GetLockSurfaceRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  result.output = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type ExtSessionLockV1UnlockAndDestroyRequest* = object
+
+proc decodeExtSessionLockV1UnlockAndDestroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtSessionLockV1UnlockAndDestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = ExtSessionLockV1UnlockAndDestroyRequest()
+  finishRequest(bytes, pos)
+
+proc encodeExtSessionLockV1Locked*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeExtSessionLockV1Finished*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+type ExtSessionLockSurfaceV1DestroyRequest* = object
+
+proc decodeExtSessionLockSurfaceV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): ExtSessionLockSurfaceV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = ExtSessionLockSurfaceV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type ExtSessionLockSurfaceV1AckConfigureRequest* = object
+  serial*: uint32
+
+proc decodeExtSessionLockSurfaceV1AckConfigure*(bytes: openArray[byte], fds: openArray[cint] = []): ExtSessionLockSurfaceV1AckConfigureRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = ExtSessionLockSurfaceV1AckConfigureRequest()
+  result.serial = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+proc encodeExtSessionLockSurfaceV1Configure*(
+  objectId: uint32,
+  serial: uint32,
+  width: uint32,
+  height: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.addUint(serial)
+  result.addUint(width)
+  result.addUint(height)
+  result.finishMessage()

@@ -22,6 +22,22 @@ Embedders can observe attachments through `newDisplayServer(socketPath, onCommit
 | Text input v3 | Nested LAME forwards field state, cursor geometry, and input method edits while the host grants text input focus. |
 | Presentation time v2 | Completed DRM page-flip timestamps on standalone with a supported presentation clock. |
 | Idle notify v2 and idle inhibition v1 | Input and idle timers with resumptions. Standalone honors visible surface inhibitors, and nested LAME also forwards them to compatible hosts. |
+| Session lock v1 | Trusted clients on a private connection can lock the embedded display. |
+
+### Session locking in an embedded display
+
+Give the locker one end of a Unix socket pair and pass the server end to
+`attachSessionLocker`. Only explicitly attached clients receive the lock manager.
+The locker authenticates the user. If it disconnects, the display stays locked
+and the host can attach a trusted replacement.
+
+Record `sessionLockFrame()` alongside each output submission and pass it to
+`confirmSessionLock(frame)` after that submission reaches scanout. The display
+covers the desktop with opaque black immediately on accepting a lock request.
+Once the host confirms presentation, a configured lock surface can replace the
+black frame. Hosts using `drawTextures` must clear the full output to opaque
+black before the first locked draw and make sure resume or modesetting cannot
+restore any unlocked framebuffer while `sessionLocked()` is true.
 
 ## Run the window demo on macOS
 

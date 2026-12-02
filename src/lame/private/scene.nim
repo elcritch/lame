@@ -65,6 +65,7 @@ type
     idleInhibition*: IdleInhibition
     mapped*: bool
     dragIcon: bool
+    lockSurface*: bool
 
   CursorTexture = object
     layer: Layer
@@ -92,6 +93,9 @@ type
       int64
     cursorTheme: array[CursorShapeCount, CursorTexture]
     width*, height*: int32
+    sessionLocked*, lockConfirmed*: bool
+    lockClient*, lockFrame*: uint64
+    lockLayer*: Layer
     revision*: uint64
     refreshMilliHz*: int32 = 60_000
     manageWindows*, enableIdleInhibit*, idleNotificationsEnabled*: bool
@@ -112,6 +116,16 @@ const
 proc markChanged*(scene: Scene) =
   inc scene.revision
 
+proc sessionLockChanged*(scene: Scene) =
+  scene.markChanged()
+  inc scene.cursorRevision
+
+proc invalidateLockFrame*(scene: Scene) =
+  inc scene.lockFrame
+  # The host uses zero to indicate that no acknowledgment is pending.
+  if scene.lockFrame == 0:
+    inc scene.lockFrame
+
 func rootLayer*(layer: Layer): Layer =
   if layer != nil and layer.toplevel != nil: layer.toplevel else: layer
 
@@ -124,6 +138,25 @@ func visible*(layer: Layer): bool =
       return false
     window = window.transientFor
   true
+
+func activeLockLayer*(scene: Scene): Layer =
+  if scene.lockConfirmed and scene.lockLayer.visible(): scene.lockLayer else: nil
+
+func visibleOnOutput*(scene: Scene, layer: Layer): bool =
+  if not layer.visible():
+    return false
+  if scene.sessionLocked:
+    layer.rootLayer() == scene.activeLockLayer()
+  else:
+    not layer.rootLayer().lockSurface
+
+func showsCursor*(scene: Scene): bool =
+  scene.cursorVisible and (
+    not scene.sessionLocked or (
+      scene.activeLockLayer() != nil and
+      (scene.cursorSurface == nil or scene.cursorSurface.clientId == scene.lockClient)
+    )
+  )
 
 func keyboardLayer*(layer: Layer): Layer =
   if layer != nil and layer.subsurfaceRoot != nil: layer.subsurfaceRoot else: layer
@@ -274,7 +307,7 @@ proc show*(
     if dragIcon:
       scene.dragLayers.add(layer)
     else:
-      if scene.manageWindows and band == windowBand:
+      if scene.manageWindows and band == windowBand and not layer.lockSurface:
         let area = scene.workArea()
         layer.bounds.x =
           area.x + min(int64(scene.nextWindow * 48), max(0'i64, area.width - 48))
@@ -344,7 +377,7 @@ func windowGroup(layer: Layer): Layer =
 
 proc raiseWindow*(scene: Scene, layer: Layer) =
   let group = layer.windowGroup()
-  if group == nil or group.band != windowBand:
+  if group == nil or group.band != windowBand or group.lockSurface:
     return
   let top = bandEnd(scene.layers, windowBand) - 1
   if top < 0 or scene.layers[top].windowGroup() == group:
@@ -429,6 +462,8 @@ func canFocusKeyboard*(layer: Layer): bool =
     (layer.rootLayer().band == windowBand or layer.rootLayer().keyboard != keyboardNone)
 
 func exclusiveKeyboardLayer*(scene: Scene): Layer =
+  if scene.sessionLocked:
+    return scene.activeLockLayer()
   for i in countdown(scene.layers.high, 0):
     let layer = scene.layers[i]
     if layer.rootLayer().band < topBand:
@@ -486,7 +521,7 @@ proc arrangeDesktop*(scene: Scene): bool =
     for i in 0 ..< scene.layers.len:
       let layer = scene.layers[i]
       if layer == layer.rootLayer() and layer.band == windowBand and
-          layer.windowMode == windowed:
+          not layer.lockSurface and layer.windowMode == windowed:
         scene.positionWindow(layer, layer.bounds.x, layer.bounds.y)
 
 proc setModal*(scene: Scene, layer: Layer, modal: bool) =
@@ -496,7 +531,7 @@ proc setModal*(scene: Scene, layer: Layer, modal: bool) =
 
 func modalTarget*(scene: Scene, layer: Layer): Layer =
   let root = layer.rootLayer()
-  if root != nil and scene.modalSurfaces != 0:
+  if not scene.sessionLocked and root != nil and scene.modalSurfaces != 0:
     for i in countdown(scene.layers.high, 0):
       let dialog = scene.layers[i]
       if dialog.modal and dialog.visible():
@@ -513,7 +548,7 @@ func nextWindow*(scene: Scene, current: Layer): Layer =
   var found = root == nil
   for i in countdown(scene.layers.high, 0):
     let layer = scene.layers[i]
-    if layer == layer.rootLayer() and layer.band == windowBand and
+    if layer == layer.rootLayer() and layer.band == windowBand and not layer.lockSurface and
         scene.modalTarget(layer) == nil:
       if first == nil:
         first = layer
@@ -531,6 +566,8 @@ proc setMode*(scene: Scene, width, height, refreshMilliHz: int32) =
   scene.height = height
   scene.refreshMilliHz = refreshMilliHz
   if resized:
+    if scene.sessionLocked and not scene.lockConfirmed:
+      scene.invalidateLockFrame()
     scene.markChanged()
     if scene.cursorLayer != nil:
       inc scene.cursorRevision
@@ -550,6 +587,9 @@ proc hide*(scene: Scene, layer: Layer) =
       scene.dragLayers.removeLayer(layer)
     else:
       scene.layers.removeLayer(layer)
+    if scene.lockLayer == layer:
+      scene.lockLayer = nil
+      inc scene.cursorRevision
     layer.mapped = false
     layer.toplevel = nil
     layer.subsurfaceRoot = nil
@@ -667,9 +707,12 @@ func accepts*(region: InputRegion, x, y: int64): bool =
   false
 
 func compositionStart*(scene: Scene): tuple[first: int, opaque: bool] =
+  if scene.sessionLocked:
+    return (0, true)
   for i in countdown(scene.layers.high, 0):
     let layer = scene.layers[i]
-    if layer.visible() and layer == layer.rootLayer() and layer.windowMode == fullscreen:
+    if scene.visibleOnOutput(layer) and layer == layer.rootLayer() and
+        layer.windowMode == fullscreen:
       var first = i
       while first > 0 and scene.layers[first - 1].rootLayer() == layer:
         dec first
@@ -681,15 +724,18 @@ func intersectsOutput(scene: Scene, layer: Layer): bool =
   width > 0 and height > 0 and layer.x < scene.width and layer.y < scene.height and
     layer.x + width > 0 and layer.y + height > 0
 
-iterator presentationLayers*(scene: Scene): Layer =
+iterator compositionLayers(scene: Scene): Layer =
   let (first, _) = scene.compositionStart()
   for i in first ..< scene.layers.len:
     let layer = scene.layers[i]
-    if layer.presentationFeedback.len > 0 and layer.visible() and
-        scene.intersectsOutput(layer):
+    if scene.visibleOnOutput(layer):
       yield layer
-  for i in 0 ..< scene.dragLayers.len:
-    let layer = scene.dragLayers[i]
+  if not scene.sessionLocked:
+    for i in 0 ..< scene.dragLayers.len:
+      yield scene.dragLayers[i]
+
+iterator presentationLayers*(scene: Scene): Layer =
+  for layer in scene.compositionLayers():
     if layer.presentationFeedback.len > 0 and scene.intersectsOutput(layer):
       yield layer
 
@@ -699,6 +745,9 @@ func inhibitsIdle(scene: Scene, layer: Layer): bool =
 
 func idleInhibited*(scene: Scene): bool =
   if scene.enableIdleInhibit:
+    if scene.sessionLocked:
+      let layer = scene.activeLockLayer()
+      return layer != nil and scene.inhibitsIdle(layer)
     let (first, _) = scene.compositionStart()
     for i in first ..< scene.layers.len:
       if scene.inhibitsIdle(scene.layers[i]):
@@ -716,7 +765,7 @@ func hitTest*(scene: Scene, x, y: WireFixed): Layer =
   let (first, _) = scene.compositionStart()
   for i in countdown(scene.layers.high, first):
     let layer = scene.layers[i]
-    if not layer.visible():
+    if not scene.visibleOnOutput(layer):
       continue
     let (width, height) = layer.surfaceDimensions()
     if pixelX >= layer.x and pixelY >= layer.y and pixelX < layer.x + width and
@@ -726,9 +775,11 @@ func hitTest*(scene: Scene, x, y: WireFixed): Layer =
   nil
 
 func topLayer*(scene: Scene): Layer =
+  if scene.sessionLocked:
+    return scene.activeLockLayer()
   for i in countdown(scene.layers.high, 0):
     let layer = scene.layers[i]
-    if layer.rootLayer().band == windowBand and layer.visible():
+    if layer.rootLayer().band == windowBand and scene.visibleOnOutput(layer):
       return layer
   nil
 
@@ -839,26 +890,18 @@ proc compose*(scene: Scene, includeCursor = false): ShmFrame {.lameRaises.} =
   let height = int(scene.height)
   result =
     ShmFrame(width: width, height: height, pixels: newSeq[uint32](width * height))
-  let (first, opaque) = scene.compositionStart()
+  let (_, opaque) = scene.compositionStart()
   if opaque:
     for i in 0 ..< result.pixels.len:
       result.pixels[i] = 0xff00_0000'u32
-  for i in first ..< scene.layers.len:
-    let layer = scene.layers[i]
-    if layer.visible() and layer.opacity != 0:
-      if layer.image == nil:
-        result.draw(layer, layer.frame, layer.x, layer.y)
-      else:
-        result.draw(layer, scene.renderer.readFrame(layer.image), layer.x, layer.y)
-  for i in 0 ..< scene.dragLayers.len:
-    let layer = scene.dragLayers[i]
+  for layer in scene.compositionLayers():
     if layer.opacity != 0:
       if layer.image == nil:
         result.draw(layer, layer.frame, layer.x, layer.y)
       else:
         result.draw(layer, scene.renderer.readFrame(layer.image), layer.x, layer.y)
   let cursor = scene.cursorLayer
-  if includeCursor and scene.cursorVisible and cursor != nil and cursor.opacity != 0:
+  if includeCursor and scene.showsCursor() and cursor != nil and cursor.opacity != 0:
     let (x, y) = scene.cursorPosition()
     if cursor.image == nil:
       result.draw(cursor, cursor.frame, x, y)
@@ -867,7 +910,7 @@ proc compose*(scene: Scene, includeCursor = false): ShmFrame {.lameRaises.} =
 
 proc composeCursor*(scene: Scene): CursorOverlay {.lameRaises.} =
   let layer = scene.cursorLayer
-  if layer == nil or not scene.cursorVisible:
+  if layer == nil or not scene.showsCursor():
     return CursorOverlay()
   let (x, y) = scene.cursorPosition()
   let (width, height) = layer.surfaceDimensions()
@@ -923,14 +966,8 @@ proc drawTexture(renderer: Renderer, layer: Layer, x, y: int64) =
     )
 
 proc drawTextures*(scene: Scene) =
-  let (first, _) = scene.compositionStart()
-  for i in first ..< scene.layers.len:
-    let layer = scene.layers[i]
-    if layer.visible():
-      scene.renderer.drawTexture(layer, layer.x, layer.y)
-  for i in 0 ..< scene.dragLayers.len:
-    let layer = scene.dragLayers[i]
+  for layer in scene.compositionLayers():
     scene.renderer.drawTexture(layer, layer.x, layer.y)
-  if scene.cursorVisible and scene.cursorLayer != nil:
+  if scene.showsCursor() and scene.cursorLayer != nil:
     let (x, y) = scene.cursorPosition()
     scene.renderer.drawTexture(scene.cursorLayer, x, y)

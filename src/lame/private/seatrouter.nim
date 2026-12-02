@@ -139,7 +139,7 @@ proc refreshDrag(scene: Scene, seat: Seat, clients: openArray[Client]) =
 func eligibleConstraint(
     scene: Scene, seat: Seat, clients: openArray[Client], target: Layer
 ): PointerConstraint =
-  if scene.pointerConstraintsEnabled and target != nil and (
+  if not scene.sessionLocked and scene.pointerConstraintsEnabled and target != nil and (
     not scene.manageWindows or not seat.selected.visible() or
     seat.selected.rootLayer() == target.rootLayer()
   ):
@@ -213,7 +213,7 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
 
 proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let active = seat.keyboardInside and seat.keymap().fd >= 0
-  if active and not seat.selected.canFocusKeyboard():
+  if active and not scene.sessionLocked and not seat.selected.canFocusKeyboard():
     let pointer = seat.pointerFocus.keyboardLayer()
     if pointer.canFocusKeyboard() and pointer.rootLayer().band == windowBand:
       seat.selected = pointer
@@ -224,8 +224,11 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
       scene.exclusiveKeyboardLayer()
     else:
       nil
-  var target = if active: seat.selected else: nil
-  if active:
+  var target: Layer = nil
+  if active and scene.sessionLocked:
+    target = exclusive
+  elif active:
+    target = seat.selected
     if exclusive != nil:
       target = exclusive
     else:
@@ -257,8 +260,9 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   for i in 0 ..< clients.len:
     if clients[i].owns(previous) and not clients[i].owns(target):
       clients[i].syncTextInputFocus(nil)
+  let textTarget: Layer = if scene.sessionLocked: nil else: target
   for i in 0 ..< clients.len:
-    clients[i].syncTextInputFocus(target)
+    clients[i].syncTextInputFocus(textTarget)
 
 proc trackKey(seat: Seat, code, state: uint32): bool =
   for i in 0 ..< seat.keys.len div 4:
@@ -290,7 +294,7 @@ func modifierHeld(seat: Seat, left, right: uint32): bool =
 proc switchWindow(
     scene: Scene, seat: Seat, clients: openArray[Client], event: InputEvent
 ): bool =
-  if not scene.manageWindows or event.code != 15: # KEY_TAB
+  if scene.sessionLocked or not scene.manageWindows or event.code != 15: # KEY_TAB
     return false
   if scene.exclusiveKeyboardLayer() != nil:
     seat.switchingWindow = false
@@ -365,7 +369,7 @@ proc pointerButton(
       if scene.manageWindows:
         scene.raiseWindow(target)
       let candidate = target.keyboardLayer()
-      if candidate.canFocusKeyboard():
+      if not scene.sessionLocked and candidate.canFocusKeyboard():
         seat.selected = candidate
       elif seat.selected != nil and seat.selected.rootLayer().band != windowBand:
         seat.selected = nil
@@ -517,6 +521,20 @@ proc routeInput*(
     clients.deliver(seat.keyboardFocus, event, seat.nextSerial())
 
 proc refreshInput*(scene: Scene, seat: Seat, clients: openArray[Client]) =
+  if seat.sessionLocked != scene.sessionLocked or seat.lockClient != scene.lockClient:
+    seat.sessionLocked = scene.sessionLocked
+    seat.lockClient = scene.lockClient
+    dismissPopups(clients, seat)
+    seat.finishDrag(clients, false)
+    clients.updateGrab(seat, true)
+    scene.deactivateConstraint(seat, clients)
+    seat.buttons.setLen(0)
+    seat.buttonSerial = 0
+    seat.discardDragButtons = false
+    seat.switchingWindow = false
+    seat.keys.setLen(0)
+    seat.modifiers = InputEvent(kind: keyboardModifiers)
+    scene.setCursorShape(1)
   if seat.popupGrabs.len > 0 and scene.modalTarget(seat.popupGrabs[0].layer) != nil:
     dismissPopups(clients, seat)
   refreshPointer(scene, seat, clients)

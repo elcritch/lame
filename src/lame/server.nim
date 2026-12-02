@@ -33,6 +33,7 @@ type DisplayServer* = ref object
   nextClient: uint64
   onCommit: CommitHandler
   stepping, experimentalXdgShell, presentationInFlight: bool
+  idleResetOnUnlock: bool
   retryAcceptAt: MonoTime
 
 proc newDisplayServer*(
@@ -96,7 +97,8 @@ proc setTextInputAvailable*(server: DisplayServer, available: bool) {.lameRaises
 
 func textInputUpdate*(server: DisplayServer): TextInputUpdate =
   ## Reports the active field and its cursor rectangle in output coordinates.
-  if not server.scene.textInputEnabled or server.seat == nil:
+  if server.scene.sessionLocked or not server.scene.textInputEnabled or
+      server.seat == nil:
     return TextInputUpdate()
   let input = server.seat.textInputActive
   let layer = server.seat.keyboardFocus
@@ -116,7 +118,7 @@ proc sendTextInput*(server: DisplayServer, batch: TextInputBatch) {.lameRaises.}
   if server.endpoint.fd < 0 or server.seat == nil or server.stepping:
     failWire("deliver text input on an open input display outside step")
   let input = server.seat.textInputActive
-  if server.scene.textInputEnabled and input != nil and
+  if not server.scene.sessionLocked and server.scene.textInputEnabled and input != nil and
       batch.generation == input.update.generation:
     for i in 0 ..< server.clients.len:
       if server.clients[i].connected(input.clientId):
@@ -133,6 +135,59 @@ proc close*(server: DisplayServer) =
   server.clients.setLen(0)
   server.seat = nil
   server.onCommit = nil
+
+proc addClient(
+    server: DisplayServer, peer: Transport, capabilities: set[ClientCapability] = {}
+) {.lameRaises.} =
+  inc server.nextClient
+  server.clients.add newClient(
+    server.nextClient, peer, server.scene, server.toplevels,
+    server.experimentalXdgShell, server.seat, capabilities,
+  )
+
+proc attachClient(
+    server: DisplayServer, fd: cint, capabilities: set[ClientCapability]
+) {.lameRaises.} =
+  let peer = newTransport(fd)
+  if server.endpoint.fd < 0 or server.stepping or server.clients.len >= 65:
+    peer.close()
+    failWire(
+      "attach a privileged peer outside step on an open display with room for it"
+    )
+  server.addClient(peer, capabilities)
+
+proc attachSessionLocker*(server: DisplayServer, fd: cint) {.lameRaises.} =
+  ## Attaches an explicitly trusted client on a private connected Unix stream.
+  ## The display takes ownership of fd, including on failure. Give the other
+  ## end of a socket pair only to the client authorized to authenticate users
+  ## and unlock the session. Clients accepted by the listener lack this capability.
+  server.attachClient(fd, {sessionLockerCapability})
+
+func sessionLocked*(server: DisplayServer): bool =
+  ## True from when the lock request is accepted until authorized unlock.
+  server.scene.sessionLocked
+
+func sessionLockFrame*(server: DisplayServer): uint64 =
+  ## Returns the token for a locked scene awaiting presentation, or zero.
+  ## Record this token with the submitted frame, then pass it to
+  ## confirmSessionLock only when that frame is known to have reached scanout.
+  let scene = server.scene
+  if scene.sessionLocked and scene.lockClient != 0 and not scene.lockConfirmed:
+    scene.lockFrame
+  else:
+    0'u64
+
+proc confirmSessionLock*(server: DisplayServer, frame: uint64) {.lameRaises.} =
+  ## Acknowledges a completed, currently valid locked frame on the only output.
+  if server.endpoint.fd < 0 or server.stepping:
+    failWire("confirm a session lock outside step on an open display")
+  if frame != 0 and frame == server.sessionLockFrame():
+    for i in 0 ..< server.clients.len:
+      let client = server.clients[i]
+      if client.connected(server.scene.lockClient):
+        if client.confirmSessionLock() and server.seat != nil:
+          refreshInput(server.scene, server.seat, server.clients)
+        break
 
 proc acceptClients(server: DisplayServer) {.lameRaises.} =
   for i in 0 ..< 16:
@@ -156,11 +211,7 @@ proc acceptClients(server: DisplayServer) {.lameRaises.} =
       except LameError:
         # A peer can disconnect between accept and socket setup.
         continue
-      inc server.nextClient
-      server.clients.add newClient(
-        server.nextClient, peer, server.scene, server.toplevels,
-        server.experimentalXdgShell, server.seat,
-      )
+      server.addClient(peer)
 
 proc enableRelativePointer*(server: DisplayServer) {.lameRaises.} =
   ## Publishes relative pointer objects before accepting clients. The host
@@ -212,7 +263,8 @@ func pointerState*(server: DisplayServer): tuple[x, y: WireFixed, visible: bool]
       seat.pointerX,
       seat.pointerY,
       seat.pointerInside and (seat.capabilities and SeatPointer) != 0 and
-        (seat.constraint == nil or not seat.constraint.locked),
+        (seat.constraint == nil or not seat.constraint.locked) and
+        (not server.scene.sessionLocked or server.scene.showsCursor()),
     )
   else:
     (WireFixed(0), WireFixed(0), false)
@@ -305,7 +357,13 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
       server.clients[i].updateSuspension()
   if server.seat != nil:
     refreshInput(server.scene, server.seat, server.clients)
-  server.updateIdleNotifications(false)
+  if server.scene.sessionLocked:
+    server.idleResetOnUnlock = true
+  server.updateIdleNotifications(
+    server.idleResetOnUnlock and not server.scene.sessionLocked
+  )
+  if not server.scene.sessionLocked:
+    server.idleResetOnUnlock = false
 
 proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
   ## Completes committed frame callbacks on mapped surfaces. The host supplies
@@ -399,7 +457,8 @@ proc setOutputMode*(
 
 proc compose*(server: DisplayServer, includeCursor = false): ShmFrame {.lameRaises.} =
   ## Returns an independent, output-sized snapshot of the mapped surfaces.
-  ## Uncovered pixels are transparent. Toplevels are stacked in mapping order.
+  ## Uncovered pixels are transparent in the desktop scene and opaque black
+  ## when the session is locked. Toplevels are stacked in mapping order.
   ## With `includeCursor`, composites the current client cursor on top.
   if server.endpoint.fd < 0:
     failWire("display is closed")
@@ -467,6 +526,8 @@ proc composeCursor*(server: DisplayServer): CursorOverlay {.lameRaises.} =
 
 proc drawTextures*(server: DisplayServer) {.lameRaises.} =
   ## Draws the mapped scene into the host's current render target.
+  ## During session lock, the host must clear any pixels from the desktop to
+  ## opaque black before drawing this scene.
   if server.endpoint.fd < 0 or server.stepping or not server.scene.renderer.enabled:
     failWire("display renderer is unavailable")
   server.scene.drawTextures()

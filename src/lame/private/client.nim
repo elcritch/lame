@@ -105,6 +105,9 @@ type
     xdgImported = "zxdg_imported_v2"
     layerShell = "zwlr_layer_shell_v1"
     layerSurface = "zwlr_layer_surface_v1"
+    sessionLockManager = "ext_session_lock_manager_v1"
+    sessionLock = "ext_session_lock_v1"
+    sessionLockSurface = "ext_session_lock_surface_v1"
 
   SurfaceRole = enum
     noRole
@@ -114,6 +117,7 @@ type
     dragIconRole
     subsurfaceRole
     layerShellRole
+    sessionLockRole
 
   SizeLimits = object
     minWidth, minHeight, maxWidth, maxHeight: int32
@@ -212,6 +216,12 @@ type
       initialBand: LayerBand
       pendingLayerState: LayerShellState
       configureWidth, configureHeight: uint32
+    of sessionLock:
+      lockSurfaceId: uint32
+      lockCanCancel: bool
+    of sessionLockSurface:
+      lockCore, lockOwner: Resource
+      lockWidth, lockHeight: int32
     of viewport, fractionalScale, alphaModifierSurface:
       extensionCore: Resource
     of xdgWmBase:
@@ -261,6 +271,9 @@ type
     exports: Table[string, Resource]
     suspensionChanged*: bool
 
+  ClientCapability* = enum
+    sessionLockerCapability
+
   Client* = ref object
     id: uint64
     nextObject, nextServerObject, configureSerial: uint32
@@ -269,6 +282,8 @@ type
     freeServerIds: seq[uint32]
     submittedFeedback: seq[uint32]
     bufferedWork*, closing*: bool
+    capabilities: set[ClientCapability]
+    activeLock: Resource
     eof, experimentalXdgShell, idleInhibitAdvertised: bool
     mappedSurfaces, popupStack, desktopRoles: seq[Resource]
     scene: Scene
@@ -306,8 +321,17 @@ const
     shortcutManager, presentationManager, idleInhibitManager, xdgDialogManager,
     relativePointerManager, alphaModifier, cursorShapeManager, idleNotifier,
     pointerConstraints, xdgExporter, xdgImporter, layerShell, pointerGestures,
-    textInputManager,
+    textInputManager, sessionLockManager,
   ]
+  LockInvalidDestroy = 0'u32
+  LockInvalidUnlock = 1'u32
+  LockRoleError = 2'u32
+  LockDuplicateOutput = 3'u32
+  LockAlreadyConstructed = 4'u32
+  LockCommitBeforeAck = 0'u32
+  LockNullBuffer = 1'u32
+  LockDimensionsMismatch = 2'u32
+  LockInvalidSerial = 3'u32
   DecorationUnconfiguredBuffer = 0'u32
   DecorationAlreadyConstructed = 1'u32
   DecorationOrphaned = 2'u32
@@ -404,6 +428,7 @@ proc newClient*(
     toplevels: ToplevelRegistry,
     experimentalXdgShell: bool,
     seat: Seat = nil,
+    capabilities: set[ClientCapability] = {},
 ): Client {.lameRaises.} =
   result = Client(
     id: id,
@@ -414,6 +439,7 @@ proc newClient*(
     toplevels: toplevels,
     experimentalXdgShell: experimentalXdgShell,
     seat: seat,
+    capabilities: capabilities,
   )
   discard result.register(1, display)
 
@@ -516,6 +542,8 @@ func advertises(c: Client, kind: Kind): bool =
     c.scene.enableIdleInhibit
   of idleNotifier:
     c.scene.idleNotificationsEnabled
+  of sessionLockManager:
+    sessionLockerCapability in c.capabilities
   of cursorShapeManager:
     c.seat != nil and c.scene.cursorShapeVersion != 0
   else:
@@ -668,7 +696,7 @@ func windowGeometry(c: Client, core: Resource): Rect =
 
 proc applyGeometry(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
   if core.layer != nil and core.layer.mapped:
-    if core.role == layerShellRole:
+    if core.role in {layerShellRole, sessionLockRole}:
       let layer = core.layer
       let x = layer.bounds.x + core.content.x
       let y = layer.bounds.y + core.content.y
@@ -754,6 +782,10 @@ proc showSurface(
     c: Client, core: Resource, parent, subsurfaceRoot: Layer
 ) {.lameRaises.} =
   if not core.layer.mapped:
+    if core.role == sessionLockRole:
+      core.layer.lockSurface = true
+      c.scene.lockLayer = core.layer
+      inc c.scene.cursorRevision
     let band =
       if core.role == layerShellRole:
         c.objects.getOrDefault(core.roleId).desktop.state.band
@@ -820,20 +852,22 @@ proc releaseBuffer(c: Client, attached: Resource) {.lameRaises.} =
   if attached != nil and c.objects.getOrDefault(attached.id) == attached:
     c.send encodeWlBufferRelease(attached.id)
 
-proc validateSurfaceSize(core: Resource) {.lameRaises.} =
+func pendingBufferDimensions(core: Resource): tuple[width, height: int] =
   let attached = if core.attaching: core.pendingBuffer else: core.cachedState.buffer
-  let (width, height) =
-    if attached != nil:
-      if attached.dmaImage != nil:
-        attached.dmaImage.dimensions()
-      elif attached.singlePixel.isSome:
-        (1, 1)
-      else:
-        attached.storage.bufferDimensions()
-    elif core.attaching or core.cachedState.attaching:
-      (0, 0)
+  if attached != nil:
+    if attached.dmaImage != nil:
+      attached.dmaImage.dimensions()
+    elif attached.singlePixel.isSome:
+      (1, 1)
     else:
-      core.layer.bufferDimensions()
+      attached.storage.bufferDimensions()
+  elif core.attaching or core.cachedState.attaching:
+    (0, 0)
+  else:
+    core.layer.bufferDimensions()
+
+proc validateSurfaceSize(core: Resource) {.lameRaises.} =
+  let (width, height) = core.pendingBufferDimensions()
   let scale = int(core.pendingScale)
   if width mod scale != 0 or height mod scale != 0:
     fail(core.id, WlInvalidSize, "buffer dimensions must be multiples of the scale")
@@ -967,7 +1001,10 @@ proc applySurfaceState(
       core.content = Rect()
     core.content.x += state.dx
     core.content.y += state.dy
-    if core.mapping.isMapped:
+    if core.mapping.isMapped and (
+      core.role != sessionLockRole or
+      (c.activeLock != nil and c.activeLock.lockSurfaceId == core.roleId)
+    ):
       c.showSurface(core, parent, nil)
     c.releaseBuffer(attached)
   elif state.attaching:
@@ -1284,6 +1321,18 @@ proc sendLayerConfigure(c: Client, role: Resource) {.lameRaises.} =
   )
   core.mapping.sentConfigure(serial)
 
+proc sendLockConfigure(c: Client, role: Resource) {.lameRaises.} =
+  let core = role.lockCore
+  if not core.mapping.canConfigure():
+    fail(1, 2, "too many outstanding session lock surface configures")
+  let serial = c.nextConfigureSerial()
+  let width = c.scene.width
+  let height = c.scene.height
+  c.send encodeExtSessionLockSurfaceV1Configure(
+    role.id, serial, uint32(width), uint32(height)
+  )
+  core.mapping.sentConfigure(serial, WindowConfigure(width: width, height: height))
+
 proc sendToplevelConfigure(
     c: Client, role: Resource, configureDecoration = false
 ) {.lameRaises.} =
@@ -1511,6 +1560,30 @@ proc commitLayerState(c: Client, core, role: Resource) {.lameRaises.} =
       core.mapping.commitBuffer(true)
   c.scene.desktopDirty = true
 
+proc commitLockState(c: Client, core, role: Resource) {.lameRaises.} =
+  if not core.mapping.canAttach():
+    fail(role.id, LockCommitBeforeAck, "ack configure before committing a lock surface")
+  let (bufferWidth, bufferHeight) = core.pendingBufferDimensions()
+  if bufferWidth == 0:
+    fail(role.id, LockNullBuffer, "a lock surface requires a non-null buffer")
+  let viewport = core.pendingViewport
+  let (width, height) =
+    if viewport.width > 0:
+      (int(viewport.width), int(viewport.height))
+    elif viewport.source.width > 0:
+      (
+        int(viewport.source.width div FixedUnit),
+        int(viewport.source.height div FixedUnit),
+      )
+    else:
+      let (width, height) =
+        transformedDimensions(bufferWidth, bufferHeight, core.pendingTransform)
+      (width div int(core.pendingScale), height div int(core.pendingScale))
+  if width != int(role.lockWidth) or height != int(role.lockHeight):
+    fail(role.id, LockDimensionsMismatch, "lock surface size must match its configure")
+  if role.lockOwner == c.activeLock:
+    core.mapping.commitBuffer(true)
+
 proc commitSurface(
     c: Client, resource: Resource, onCommit: CommitHandler
 ) {.lameRaises.} =
@@ -1522,6 +1595,8 @@ proc commitSurface(
   var parentLayer: Layer = nil
   if resource.role == layerShellRole and resource.roleId != 0:
     c.commitLayerState(resource, c.lookup(resource.roleId))
+  if resource.role == sessionLockRole and resource.roleId != 0:
+    c.commitLockState(resource, c.lookup(resource.roleId))
   if resource.xdgSurfaceId != 0:
     if resource.roleId == 0:
       fail(resource.xdgSurfaceId, XdgNotConstructed, "xdg_surface has no role object")
@@ -2122,6 +2197,11 @@ proc clearDmaBufPlanes(c: Client, params: DmaBufParams) =
   c.scene.pendingDmaBufPlanes -= closed
 
 proc clearOwnedResources(c: Client) =
+  if c.activeLock != nil:
+    c.activeLock = nil
+    c.scene.lockClient = 0
+    c.scene.lockConfirmed = false
+    c.scene.sessionLockChanged()
   let cursor = c.scene.cursorSurface
   if cursor != nil and cursor.clientId == c.id:
     c.scene.setCursorShape(1)
@@ -2396,7 +2476,7 @@ proc updateSelections(c: Client, focused: bool) {.lameRaises.} =
 proc syncSelections*(c: Client, target: Layer) =
   if not c.closing:
     try:
-      c.updateSelections(c.owns(target))
+      c.updateSelections(not c.scene.sessionLocked and c.owns(target))
     except LameError:
       c.dropClient()
 
@@ -2411,7 +2491,9 @@ proc outputModeChanged*(c: Client, resized: bool) =
       if resized:
         let objects = c.objects
         for _, role in objects:
-          if role.kind == xdgToplevel and
+          if role.kind == sessionLockSurface and role.lockOwner == c.activeLock:
+            c.sendLockConfigure(role)
+          elif role.kind == xdgToplevel and
               not role.shellSurface.coreSurface.mapping.needsConfigure:
             if role.window.mode != windowed:
               c.configureWindowMode(role)
@@ -2823,7 +2905,7 @@ proc cancelDrag*(drag: DragSession) =
 
 func hasSelectionFocus(c: Client): bool =
   let focus = c.seat.keyboardFocus
-  c.owns(focus) and focus.mapped
+  not c.scene.sessionLocked and c.owns(focus) and focus.mapped
 
 func validSelectionSerial(c: Client, serial: uint32): bool =
   serial != 0 and serial in c.selectionSerials and c.hasSelectionFocus()
@@ -2915,9 +2997,9 @@ proc handleDataDevice(
     if source != nil and source.used:
       fail(device.id, DataDeviceUsedSource, "data source has already been used")
     let seat = c.seat
-    if seat.drag != nil or seat.windowGrab.target != nil or seat.popupGrabs.len != 0 or
-        req.serial == 0 or req.serial != seat.buttonSerial or seat.buttons.len != 1 or
-        origin.layer == nil or not origin.layer.mapped or
+    if c.scene.sessionLocked or seat.drag != nil or seat.windowGrab.target != nil or
+        seat.popupGrabs.len != 0 or req.serial == 0 or req.serial != seat.buttonSerial or
+        seat.buttons.len != 1 or origin.layer == nil or not origin.layer.mapped or
         origin.layer != seat.pointerFocus:
       return
     var identity: SurfaceIdentity = nil
@@ -3138,7 +3220,7 @@ proc handleSeat(
     device.listening = (c.seat.capabilities and SeatPointer) != 0
     c.pointers.add(device)
     let focus = c.seat.pointerFocus
-    if c.owns(focus) and focus.mapped:
+    if c.owns(focus) and c.scene.visibleOnOutput(focus):
       c.sendDevice(
         device,
         InputEvent(kind: pointerEnter, x: c.seat.pointerX, y: c.seat.pointerY),
@@ -3158,7 +3240,7 @@ proc handleSeat(
     if device.version >= 4:
       c.send encodeWlKeyboardRepeatInfo(id, 25, 600)
     let focus = c.seat.keyboardFocus
-    if c.owns(focus) and focus.mapped:
+    if c.owns(focus) and c.scene.visibleOnOutput(focus):
       let serial = c.seat.keyboardSerial
       c.sendDevice(
         device, InputEvent(kind: keyboardEnter, keys: c.seat.keys), focus, serial
@@ -3174,7 +3256,7 @@ proc handleSeat(
 
 func activeCursor(c: Client): Resource =
   let cursor = c.scene.cursorSurface
-  if cursor != nil and cursor.alive and cursor.clientId == c.id and c.scene.cursorVisible:
+  if cursor != nil and cursor.alive and cursor.clientId == c.id and c.scene.showsCursor():
     let core = c.objects.getOrDefault(cursor.surfaceId)
     if core != nil and core.layer != nil:
       return core
@@ -3184,7 +3266,7 @@ func hasPendingFrames*(c: Client): bool =
   if not c.closing:
     for i in 0 ..< c.mappedSurfaces.len:
       let core = c.mappedSurfaces[i]
-      if core.committedFrames.len != 0 and core.layer.visible():
+      if core.committedFrames.len != 0 and c.scene.visibleOnOutput(core.layer):
         return true
     let cursor = c.activeCursor()
     if cursor != nil and cursor.committedFrames.len != 0:
@@ -3208,7 +3290,7 @@ proc repaint*(c: Client, timeMs: uint32): bool =
     var queued = c.repaintFrames(c.activeCursor(), timeMs)
     for i in 0 ..< c.mappedSurfaces.len:
       let core = c.mappedSurfaces[i]
-      if core.layer.visible() and c.repaintFrames(core, timeMs):
+      if c.scene.visibleOnOutput(core.layer) and c.repaintFrames(core, timeMs):
         queued = true
     if queued:
       c.transport.flush()
@@ -3733,7 +3815,7 @@ proc handleSurface(
   of "destroy":
     discard packet.decode(decodeWlSurfaceDestroy)
     if resource.xdgSurfaceId != 0 or resource.subsurfaceId != 0 or
-        (resource.role == layerShellRole and resource.roleId != 0):
+        (resource.role in {layerShellRole, sessionLockRole} and resource.roleId != 0):
       fail(resource.id, WlDefunctRole, "destroy role objects before wl_surface")
     let constraint = resource.pointerConstraint
     if constraint != nil:
@@ -4021,7 +4103,7 @@ proc handleShortcutManager(
 
 func canSetCursor(c: Client, pointer: Resource, serial: uint32): bool =
   pointer.listening and serial != 0 and serial == c.seat.pointerSerial and
-    c.owns(c.seat.pointerFocus)
+    c.owns(c.seat.pointerFocus) and c.scene.visibleOnOutput(c.seat.pointerFocus)
 
 proc handleCursorShapeManager(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
@@ -4062,7 +4144,7 @@ proc handleCursorShapeDevice(
 
 proc idlePollTimeout*(c: Client, now: MonoTime, timeoutMs: int32): int32 =
   result = timeoutMs
-  if c.closing:
+  if c.closing or (c.scene.sessionLocked and c.id != c.scene.lockClient):
     return
   for i in 0 ..< c.idleNotifications.len:
     let timer = c.idleNotifications[i]
@@ -4075,7 +4157,7 @@ proc idlePollTimeout*(c: Client, now: MonoTime, timeoutMs: int32): int32 =
         result = wait
 
 proc updateIdleNotifications*(c: Client, now: MonoTime, input, inhibited: bool) =
-  if c.closing:
+  if c.closing or (c.scene.sessionLocked and c.id != c.scene.lockClient):
     return
   try:
     for i in 0 ..< c.idleNotifications.len:
@@ -4103,6 +4185,101 @@ proc createIdleNotification(
   timer.idleDeadline = getMonoTime() + initDuration(milliseconds = int64(timeout))
   timer.inputIdleOnly = inputOnly
   c.idleNotifications.add(timer)
+
+proc handleSessionLockManager(
+    c: Client, manager: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "destroy":
+    discard packet.decode(decodeExtSessionLockManagerV1Destroy)
+    c.retire(manager.id)
+  else:
+    let req = packet.decode(decodeExtSessionLockManagerV1Lock)
+    let lock = c.register(req.id, sessionLock)
+    if c.scene.lockClient != 0:
+      c.send encodeExtSessionLockV1Finished(lock.id)
+    else:
+      c.activeLock = lock
+      lock.lockCanCancel = not c.scene.sessionLocked
+      c.scene.sessionLocked = true
+      c.scene.lockClient = c.id
+      c.scene.invalidateLockFrame()
+      c.scene.sessionLockChanged()
+
+proc confirmSessionLock*(c: Client): bool =
+  if c.closing or c.activeLock == nil:
+    return false
+  try:
+    c.send encodeExtSessionLockV1Locked(c.activeLock.id)
+    c.scene.lockConfirmed = true
+    c.scene.sessionLockChanged()
+    true
+  except LameError:
+    c.dropClient()
+    false
+
+proc handleSessionLock(
+    c: Client, lock: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  if name == "get_lock_surface":
+    let req = packet.decode(decodeExtSessionLockV1GetLockSurface)
+    let core = c.nullable(req.surface, surface)
+    discard c.nullable(req.output, output)
+    if core.role != noRole or core.xdgSurfaceId != 0:
+      fail(lock.id, LockRoleError, "wl_surface already has a role")
+    if core.pendingBuffer != nil or core.hasBuffer:
+      fail(lock.id, LockAlreadyConstructed, "wl_surface already has a buffer")
+    if lock.lockSurfaceId != 0:
+      fail(lock.id, LockDuplicateOutput, "output already has a lock surface")
+    let role = c.register(req.id, sessionLockSurface)
+    lock.lockSurfaceId = role.id
+    role.lockCore = core
+    role.lockOwner = lock
+    core.role = sessionLockRole
+    core.roleId = role.id
+    c.sendLockConfigure(role)
+  else:
+    let active = lock == c.activeLock
+    let confirmed = active and c.scene.lockConfirmed
+    if name == "unlock_and_destroy":
+      discard packet.decode(decodeExtSessionLockV1UnlockAndDestroy)
+      if not confirmed:
+        fail(lock.id, LockInvalidUnlock, "lock has not been acknowledged")
+    else:
+      discard packet.decode(decodeExtSessionLockV1Destroy)
+      if confirmed:
+        fail(
+          lock.id, LockInvalidDestroy,
+          "use unlock_and_destroy for an active session lock",
+        )
+    if active:
+      if lock.lockSurfaceId != 0:
+        let core = c.lookup(lock.lockSurfaceId).lockCore
+        c.hideSubsurfaces(core)
+        c.hideSurface(core)
+      c.activeLock = nil
+      c.scene.lockClient = 0
+      c.scene.lockConfirmed = false
+      c.scene.sessionLocked = not (confirmed or lock.lockCanCancel)
+      c.scene.sessionLockChanged()
+    c.retire(lock.id)
+
+proc handleSessionLockSurface(
+    c: Client, role: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.} =
+  let core = role.lockCore
+  if name == "ack_configure":
+    let serial = packet.decode(decodeExtSessionLockSurfaceV1AckConfigure).serial
+    let configured = core.mapping.upcomingConfigure(serial)
+    if not core.mapping.acknowledge(serial):
+      fail(role.id, LockInvalidSerial, "unknown or already acknowledged lock configure")
+    role.lockWidth = configured.width
+    role.lockHeight = configured.height
+  else:
+    discard packet.decode(decodeExtSessionLockSurfaceV1Destroy)
+    role.lockOwner.lockSurfaceId = 0
+    core.roleId = 0
+    c.unmap(core)
+    c.retire(role.id)
 
 proc handleLayerShell(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
@@ -4334,6 +4511,12 @@ proc dispatch(
     c.handleXdgImporter(resource, name, packet)
   of xdgImported:
     c.handleXdgImported(resource, name, packet)
+  of sessionLockManager:
+    c.handleSessionLockManager(resource, name, packet)
+  of sessionLock:
+    c.handleSessionLock(resource, name, packet)
+  of sessionLockSurface:
+    c.handleSessionLockSurface(resource, name, packet)
   of layerShell:
     c.handleLayerShell(resource, name, packet)
   of layerSurface:

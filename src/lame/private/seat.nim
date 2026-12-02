@@ -65,6 +65,8 @@ type
     time*: uint32
 
   Seat* = ref object
+    sessionLocked*: bool
+    lockClient*: uint64
     capabilities*, supported*: uint32
     pointerInside*, keyboardInside*: bool
     pointerX*, pointerY*: WireFixed
