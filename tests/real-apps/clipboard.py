@@ -50,7 +50,11 @@ def pty_child(directory):
       else:
         label = request["label"]
         title = "LAME " + directory.name + " " + label
-        console = f"\x1b]2;{title}\x07\x1b[2J\x1b[H\n  {title}\r\n\r\n"
+        background = ""
+        if "marker" in request:
+          r, g, b = request["marker"]
+          background = f"\x1b[48;2;{r};{g};{b}m"
+        console = f"\x1b]2;{title}\x07{background}\x1b[2J\x1b[H\n  {title}\r\n\r\n"
         os.write(1, console.encode())
       state["actions"].append(request)
       atomic_write(directory / "state.json", json.dumps(state))
@@ -107,8 +111,10 @@ class Terminal:
       return record
     return None
 
-  def request(self, operation, label, payload=None):
+  def request(self, operation, label, payload=None, marker=None):
     request = {"operation": operation, "label": label}
+    if marker is not None:
+      request["marker"] = list(marker)
     if payload is not None:
       request["payload"] = payload
     atomic_write(self.runtime / "command", json.dumps(request))
@@ -122,9 +128,9 @@ class Terminal:
     self.running()
     return read_trace(self.log, offset)
 
-  def checkpoint(self, label, require_frame=True):
+  def checkpoint(self, label, require_frame=True, marker=None):
     offset = self.offset()
-    request = self.request("checkpoint", label)
+    request = self.request("checkpoint", label, marker=marker)
     state = wait_for(self.current_state, f"{self.name} creating its PTY")
     if not state["actions"] or state["actions"][-1] != request:
       def acknowledged():
