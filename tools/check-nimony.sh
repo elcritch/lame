@@ -65,6 +65,21 @@ if pkg-config --exists $portal_packages; then
   esac
 fi
 
+if pkg-config --exists $portal_packages libpipewire-0.3; then
+  cast_cflags=$(pkg-config --cflags $portal_packages libpipewire-0.3)
+  cast_libs=$(pkg-config --libs $portal_packages libpipewire-0.3)
+  printf '\nBuilding standalone with both desktop portals and a PipeWire client fixture\n'
+  "$nimony" c -d:release -d:lameScreenshotPortal -d:lameScreenCastPortal \
+    --path:src --nimcache:"$build/cast-cache" --passC:"$kms_cflags $cast_cflags" \
+    --passL:"$kms_libs $cast_libs" -o:"$build/standalone-screencast" examples/standalone.nim
+  "$nimony" c -d:lameScreenCastPortal --path:src --nimcache:"$build/cast-host-cache" \
+    --passC:"$cast_cflags" --passL:"$cast_libs" \
+    -o:"$build/portal-cast-host" tests/portal/host.nim
+  # shellcheck disable=SC2086
+  "$cc" -std=gnu17 -Wall -Wextra -Werror $cast_cflags tests/portal/tscreencast.c \
+    $cast_libs -o "$build/portal-cast-client"
+fi
+
 printf '\nLoading cursor theme fixtures\n'
 "$nimony" c -r --path:src --nimcache:"$build/cache" --outdir:"$build" \
   --passC:"$kms_cflags" --passL:"$kms_libs" tests/kms/tcursortheme.nim

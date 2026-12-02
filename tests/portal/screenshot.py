@@ -54,9 +54,9 @@ def wait_for_name(bus, process, name):
 
 
 @contextmanager
-def start(command, log, env=None):
+def start(command, log, env=None, pass_fds=()):
   with log.open("wb") as output:
-    process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+    process = subprocess.Popen(command, env=env, pass_fds=pass_fds, stdin=subprocess.DEVNULL,
                                stdout=output, stderr=output)
   try:
     yield process
@@ -327,19 +327,11 @@ def test_panel_failures(bus, socket, host_log, runtime):
   print("Verified renderer crash, timeout, and lock fail closed while the host responds to input")
 
 
-def run(args):
-  runtime = Path(os.environ["XDG_RUNTIME_DIR"])
-  root = runtime.parent
-  socket = runtime / "wayland-lame"
-  portal_data = Path(__file__).resolve().parents[2] / "examples" / "portal"
-  share = Path(os.environ["XDG_DESKTOP_PORTAL_DIR"])
-  share.mkdir(parents=True)
-  shutil.copy(portal_data / "lame.portal", share / "lame.portal")
+def install_access_fixture(bus, share, portal_data):
   config = (portal_data / "lame-portals.conf").read_text()
   (share / "portals.conf").write_text(f"{config}{ACCESS}=test-access\n")
   (share / "test-access.portal").write_text(
       f"[portal]\nDBusName={TEST_ACCESS}\nInterfaces={ACCESS};\n")
-  bus = Gio.bus_get_sync(Gio.BusType.SESSION)
   denied_dialogs = []
 
   def deny_access(_bus, _sender, _path, _interface, _method, parameters, invocation):
@@ -356,7 +348,25 @@ def run(args):
   bus.register_object(DESKTOP, access.interfaces[0], deny_access, None, None)
   assert call(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
               "RequestName", GLib.Variant("(su)", (TEST_ACCESS, 4))) == (1,)
+  return denied_dialogs
 
+
+def set_permission(bus, permission):
+  # The installed frontend represents unidentified host callers with an empty app ID.
+  call(bus, STORE, "/org/freedesktop/impl/portal/PermissionStore", STORE, "SetPermission",
+       GLib.Variant("(sbssas)", ("screenshot", True, "screenshot", "", [permission])))
+
+
+def run(args):
+  runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+  root = runtime.parent
+  socket = runtime / "wayland-lame"
+  portal_data = Path(__file__).resolve().parents[2] / "examples" / "portal"
+  share = Path(os.environ["XDG_DESKTOP_PORTAL_DIR"])
+  share.mkdir(parents=True)
+  shutil.copy(portal_data / "lame.portal", share / "lame.portal")
+  bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+  denied_dialogs = install_access_fixture(bus, share, portal_data)
 
   hold = Path(f"{socket}.hold")
   control = root / "output-control"
@@ -409,17 +419,12 @@ def run(args):
                               env=dict(os.environ, WAYLAND_DISPLAY=str(socket)))
       assert public.returncode != 0 and not (root / "public.png").exists(), public.stderr
 
-    def set_permission(permission):
-      # The installed frontend represents unidentified host callers with an empty app ID.
-      call(bus, STORE, "/org/freedesktop/impl/portal/PermissionStore", STORE, "SetPermission",
-           GLib.Variant("(sbssas)", ("screenshot", True, "screenshot", "", [permission])))
-
     assert screenshot(bus, "unapproved") == (2, {})
     assert denied_dialogs == [""]
-    set_permission("no")
+    set_permission(bus, "no")
     denied = screenshot(bus, "denied")
     assert denied == (2, {}), denied
-    set_permission("yes")
+    set_permission(bus, "yes")
     if args.panel_helper_failures:
       test_panel_failures(bus, socket, host_log, runtime)
       processes.close()
@@ -529,7 +534,7 @@ def run(args):
       assert response == 0 and "uri" in results, (token, response, results)
       paths.append(expect_png(results["uri"], runtime, args.mock_standalone, rgb))
     assert paths[0] != paths[1]
-    set_permission("no")
+    set_permission(bus, "no")
     assert screenshot(bus, "revoked") == (2, {})
     assert len(list(runtime.glob("lame-screenshots-*/*.png"))) == 2
 

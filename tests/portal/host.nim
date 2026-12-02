@@ -1,9 +1,11 @@
-## A virtual presenter for the real Screenshot portal integration test.
+## A virtual presenter for the portal integration tests.
 
 import std/[cmdline, files, monotimes, os, paths, strutils, syncio, volatile]
 import lame/[server, shm, transport, wire]
 import lame/private/posixcompat
 import ../../examples/portal/screenshotportal
+when defined(lameScreenCastPortal):
+  import ../../examples/portal/screencastportal
 import ../fixtures/localclient
 from ../fixtures/nimonyposix import socketpair
 include ../../src/lame/private/errorpragmas
@@ -80,6 +82,11 @@ proc command(
     display.send(selector, InputEvent(kind: keyboardKey, code: 1, state: 1))
   of "enter":
     display.send(selector, InputEvent(kind: keyboardKey, code: 28, state: 1))
+  of "release-enter":
+    display.send(selector, InputEvent(kind: keyboardKey, code: 28, state: 0))
+  of "cast-enter":
+    display.send(selector, InputEvent(kind: keyboardKey, code: 28, state: 1))
+    display.send(selector, InputEvent(kind: keyboardKey, code: 28, state: 0))
   of "window":
     display.click(selector, 10, 10)
   of "region":
@@ -96,6 +103,14 @@ proc command(
     display.setOutputMode(440, 280)
   of "restore":
     display.setOutputMode(420, 280)
+  of "scale-up":
+    display.setOutputScale(2 * OutputScaleUnit)
+  of "scale-reset":
+    display.setOutputScale(OutputScaleUnit)
+  of "output-off":
+    display.setOutputCaptureAvailable(false)
+  of "output-on":
+    display.setOutputCaptureAvailable(true)
   of "lock":
     locker = display.lockDesktop()
   else:
@@ -106,9 +121,15 @@ proc command(
     failWire("could not remove the fixture command")
 
 proc run() {.lameRaises.} =
-  let interactive = paramCount() >= 3 and paramStr(3) == "--interactive"
+  let mode =
+    if paramCount() >= 3:
+      paramStr(3)
+    else:
+      ""
+  let castEnabled = defined(lameScreenCastPortal) and mode == "--screencast"
+  let interactive = mode == "--interactive" or castEnabled
   if paramCount() != 2 and (paramCount() > 4 or not interactive):
-    quit "Usage: screenshot-host absolute-socket-path --native|absolute-grim-path [--interactive [absolute-panel-helper]]",
+    quit "Usage: portal-host absolute-socket-path --native|absolute-grim-path [--interactive|--screencast [absolute-panel-helper]]",
       1
   let panelHelper =
     if paramCount() == 4:
@@ -131,7 +152,16 @@ proc run() {.lameRaises.} =
     display.close()
   display.setOutputCaptureAvailable(true)
   if interactive:
-    display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
+    display.sendInput(
+      InputEvent(
+        kind: seatCapabilities,
+        capabilities:
+          if castEnabled:
+            SeatPointer or SeatKeyboard
+          else:
+            SeatPointer,
+      )
+    )
     display.sendInput(InputEvent(kind: pointerEnter))
   var shown = 0'u64
   var waiting = 0'u64
@@ -149,6 +179,16 @@ proc run() {.lameRaises.} =
     )
   defer:
     portal.close()
+  when defined(lameScreenCastPortal):
+    var castPortal = ScreenCastPortal()
+    if castEnabled:
+      castPortal.start(
+        panelHelper = panelHelper,
+        connection = portal.busConnection(),
+        context = portal.busContext(),
+      )
+    defer:
+      castPortal.close(portal.selector)
   var frame = ShmFrame(width: 8, height: 4, pixels: newSeq[uint32](32))
   for y in 0 ..< frame.height:
     for x in 0 ..< frame.width:
@@ -159,6 +199,9 @@ proc run() {.lameRaises.} =
   while volatileLoad(addr stopping) == Sig_atomic(0):
     display.step(8)
     portal.step(display)
+    when defined(lameScreenCastPortal):
+      if castEnabled:
+        castPortal.step(display, portal.selector)
     if interactive:
       let time = uint64(getMonoTime().ticks)
       display.repaint(uint32((time div 1_000_000) and uint64(high(uint32))))
@@ -185,7 +228,12 @@ proc run() {.lameRaises.} =
       continue
     let capture = display.prepareOutputCapture()
     let screen = portal.screenCaptureRequest()
-    if capture.captures() or screen != 0:
+    let castFrame =
+      when defined(lameScreenCastPortal):
+        castPortal.captureRequest()
+      else:
+        0'u64
+    if capture.captures() or screen != 0 or castFrame != 0:
       let time = uint64(getMonoTime().ticks)
       let withoutCursor =
         if interactive:
@@ -202,6 +250,14 @@ proc run() {.lameRaises.} =
       )
       if screen != 0:
         portal.step(display, completedScreen = screen, withoutCursor = withoutCursor)
+      when defined(lameScreenCastPortal):
+        if castFrame != 0:
+          castPortal.step(
+            display,
+            portal.selector,
+            completedFrame = castFrame,
+            withoutCursor = withoutCursor,
+          )
 
 try:
   run()

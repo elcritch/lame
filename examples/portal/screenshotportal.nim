@@ -13,7 +13,7 @@ import ./screenshotselector
 include ../../src/lame/private/errorpragmas
 
 export screenshotselector except
-  begin, dismiss, valid, refresh, capture, writePng, siblingPanelHelper
+  begin, beginScreenCast, dismiss, valid, refresh, capture, writePng, siblingPanelHelper
 
 type
   NativeBus {.importc: "LameScreenshotBus", header: "screenshotbus.h", nodecl.} = object
@@ -37,6 +37,11 @@ proc openBus(
 ): nil ptr NativeBus {.importc: "lame_screenshot_open".}
 
 proc closeBus(bus: ptr NativeBus) {.importc: "lame_screenshot_close".}
+proc connection(
+  bus: nil ptr NativeBus
+): nil pointer {.importc: "lame_screenshot_connection".}
+
+proc context(bus: nil ptr NativeBus): nil pointer {.importc: "lame_screenshot_context".}
 proc dispatch(bus: ptr NativeBus) {.importc: "lame_screenshot_dispatch".}
 proc take(
   bus: ptr NativeBus, interactive, checked: var cint, target: var cuint
@@ -101,11 +106,19 @@ proc start*(
   portal.grim = grim
   portal.displayPath = displayPath
 
+proc busConnection*(portal: ScreenshotPortal): nil pointer =
+  ## Borrow the backend connection when registering another portal interface.
+  connection(portal.bus)
+
+proc busContext*(portal: ScreenshotPortal): nil pointer =
+  context(portal.bus)
+
 proc close*(portal: var ScreenshotPortal) =
   ## Stop any capture and remove the private screenshot directory at session shutdown.
   let bus = portal.bus
   if bus != nil:
-    portal.selector.dismiss()
+    if not portal.selector.screenCast():
+      portal.selector.dismiss()
     portal.child.terminate()
     closeBus(bus)
     portal.bus = nil
@@ -114,7 +127,8 @@ proc close*(portal: var ScreenshotPortal) =
     portal.pendingScreen = 0
 
 proc complete(portal: var ScreenshotPortal, bus: ptr NativeBus, response: cuint) =
-  portal.selector.dismiss()
+  if not portal.selector.screenCast():
+    portal.selector.dismiss()
   portal.output = ScreenshotOutput()
   portal.pendingScreen = 0
   let kept = finish(bus, response, portal.image.toCString) != 0
@@ -162,7 +176,7 @@ proc step*(
     return
   dispatch(bus)
   let canCapture = available and not display.sessionLocked()
-  if portal.selector.active():
+  if portal.selector.active() and not portal.selector.screenCast():
     if cancelled(bus) != 0 or not canCapture or not portal.selector.valid(display) or
         getMonoTime() >= portal.deadline:
       portal.complete(bus, 1)
@@ -205,6 +219,9 @@ proc step*(
         portal.complete(bus, 2)
     return
 
+  # A ScreenCast prompt owns the host input grab until it is dismissed.
+  if portal.selector.active():
+    return
   var interactive, checked = 0.cint
   var target = 0.cuint
   if take(bus, interactive, checked, target) == 0:

@@ -26,6 +26,11 @@ when defined(lameLiveVnc):
   import ./vnc/livemirror
 when defined(lameScreenshotPortal):
   import ./portal/screenshotportal
+when defined(lameScreenCastPortal):
+  import ./portal/screencastportal
+const hasPortalSelector = defined(lameScreenshotPortal) or defined(lameScreenCastPortal)
+when hasPortalSelector:
+  import ./portal/screenshotselector
   type PortalSelector = ScreenshotSelector
 else:
   type PortalSelector = object
@@ -70,14 +75,14 @@ type
     vncSocket, windowManagerSocket, screenshotPanelHelper: string
     clipboardManager, sessionLocker, inputMethod, captureHelper, portalGrim: string
     devices, clipboardArgs, lockerArgs, inputMethodArgs, captureArgs: seq[string]
-    lockOnStart, portalNative: bool
+    lockOnStart, portalNative, screenCast: bool
     scale: uint32
     lockIdleSeconds: int
 
   CaptureSubmission = object
     request: OutputCaptureRequest
     withoutCursor: ShmFrame
-    epoch, screen: uint64
+    epoch, screen, stream: uint64
     mirror: bool
 
   InputState = object
@@ -197,8 +202,8 @@ const usage =
   "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start] " &
   "[--capture-helper absolute-path] [--capture-arg argument] " &
   "[--screenshot-portal-native | --screenshot-portal absolute-grim-path] " &
-  "[--screenshot-panel-helper absolute-path] " & "[--vnc-socket absolute-path] " &
-  "[--window-manager-socket absolute-path]"
+  "[--screencast-portal] " & "[--screenshot-panel-helper absolute-path] " &
+  "[--vnc-socket absolute-path] " & "[--window-manager-socket absolute-path]"
 
 const screenshotPortalBuild =
   "Build with -d:lameScreenshotPortal, Gio, and libpng to enable the screenshot portal."
@@ -233,6 +238,17 @@ proc configuration(): Configuration {.lameRaises.} =
         result.portalNative = true
       else:
         failWire(screenshotPortalBuild)
+      inc i
+      continue
+    if option == "--screencast-portal":
+      when defined(lameScreenCastPortal):
+        if result.screenCast:
+          failWire("Specify --screencast-portal once.")
+        result.screenCast = true
+      else:
+        failWire(
+          "Build with -d:lameScreenCastPortal, Gio, libpng, and PipeWire to enable screen sharing."
+        )
       inc i
       continue
     inc i
@@ -318,13 +334,15 @@ proc configuration(): Configuration {.lameRaises.} =
       else:
         failWire(screenshotPortalBuild)
     of "--screenshot-panel-helper":
-      when defined(lameScreenshotPortal):
+      when hasPortalSelector:
         if result.screenshotPanelHelper.len != 0 or value.len == 0 or value[0] != '/' or
             '\0' in value:
           failWire("Specify one absolute screenshot panel helper path.")
         result.screenshotPanelHelper = value
       else:
-        failWire(screenshotPortalBuild)
+        failWire(
+          "Build with a Screenshot or ScreenCast portal to enable the panel helper."
+        )
     of "--window-manager-socket":
       when defined(lameWindowManager):
         if result.windowManagerSocket.len != 0 or value.len == 0 or value[0] != '/':
@@ -430,7 +448,7 @@ proc dispatchInput(
   template route(event: InputEvent) =
     let forwarded = event
     display.sendInput(forwarded)
-    when defined(lameScreenshotPortal):
+    when hasPortalSelector:
       if selector != nil:
         selector[].observe(forwarded)
 
@@ -650,7 +668,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       locker.launch(config.sessionLocker, socketPath, config.lockerArgs)
     )
   let captureConfigured =
-    config.captureHelper.len > 0 or config.portalNative or config.portalGrim.len > 0
+    config.captureHelper.len > 0 or config.portalNative or config.portalGrim.len > 0 or
+    config.screenCast
   let captureActive = captureConfigured or config.vncSocket.len > 0
   var captureHelper = WaylandHelper()
   defer:
@@ -663,8 +682,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     )
   when defined(lameScreenshotPortal):
     var portal = ScreenshotPortal()
-    var lastSelectorRevision = 0'u64
-    var submittedSelectorPrompt = 0'u64
+    let activeSelector = addr portal.selector
+
     defer:
       portal.close()
     if config.portalNative:
@@ -676,6 +695,23 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         interactive = true,
         panelHelper = config.screenshotPanelHelper,
       )
+  elif defined(lameScreenCastPortal):
+    var selector = ScreenshotSelector()
+    let activeSelector = addr selector
+  when hasPortalSelector:
+    var lastSelectorRevision = 0'u64
+    var submittedSelectorPrompt = 0'u64
+  when defined(lameScreenCastPortal):
+    var castPortal = ScreenCastPortal()
+    defer:
+      castPortal.close(activeSelector[])
+    if config.screenCast:
+      when defined(lameScreenshotPortal):
+        castPortal.start(
+          config.screenshotPanelHelper, portal.busConnection(), portal.busContext()
+        )
+      else:
+        castPortal.start(config.screenshotPanelHelper)
   when defined(lameLiveVnc):
     var mirror = LiveMirror()
     defer:
@@ -726,9 +762,9 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       session.reloadOutput(config.outputControl)
     let presented = session.stepSession()
     presented.check(session)
-    when defined(lameScreenshotPortal):
+    when hasPortalSelector:
       if presented > 0 and submittedSelectorPrompt != 0:
-        portal.selector.markPresented(submittedSelectorPrompt)
+        activeSelector[].markPresented(submittedSelectorPrompt)
         submittedSelectorPrompt = 0
     var sample = default(Option[PresentationSample])
     if clock >= 0 or captureActive:
@@ -772,8 +808,8 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         )
     let geometry = display.outputGeometry()
     let inputActivity =
-      when defined(lameScreenshotPortal):
-        session.dispatchInput(display, geometry, input, addr portal.selector)
+      when hasPortalSelector:
+        session.dispatchInput(display, geometry, input, activeSelector)
       else:
         session.dispatchInput(display, geometry, input)
     if presented > 0:
@@ -828,12 +864,16 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       let submissionDone = session.presentationPending() == 0
       when defined(lameScreenshotPortal):
         var completedScreen = 0'u64
+      when defined(lameScreenCastPortal):
+        var completedStream = 0'u64
       if not available:
         captured = CaptureSubmission()
       elif submissionDone:
         if sample.isSome and captured.epoch == epoch:
           when defined(lameScreenshotPortal):
             completedScreen = captured.screen
+          when defined(lameScreenCastPortal):
+            completedStream = captured.stream
           let screenshot = captured.request.captures(true)
           var mirrorFrame = false
           when defined(lameLiveVnc):
@@ -859,6 +899,14 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         portal.step(
           display, available and not changed, completedScreen, captured.withoutCursor
         )
+      when defined(lameScreenCastPortal):
+        castPortal.step(
+          display,
+          activeSelector[],
+          available and not changed,
+          completedStream,
+          captured.withoutCursor,
+        )
       if submissionDone:
         captured = CaptureSubmission()
       when defined(lameLiveVnc):
@@ -880,10 +928,10 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           -1.cint
       let revision = display.sceneRevision()
       let cursorRevision = display.cursorRevision()
-      when defined(lameScreenshotPortal):
-        let selecting = portal.selector.active()
-        let showSelector = portal.selector.ready()
-        let selectorChanged = portal.selector.revision != lastSelectorRevision
+      when hasPortalSelector:
+        let selecting = activeSelector[].active()
+        let showSelector = activeSelector[].ready()
+        let selectorChanged = activeSelector[].revision != lastSelectorRevision
         var drawnPrompt = 0'u64
       else:
         const selecting = false
@@ -901,11 +949,16 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       when defined(lameScreenshotPortal):
         if not selecting:
           screen = portal.screenCaptureRequest()
-      let retainWithoutCursor = capture.captures() or screen != 0
+      var stream = 0'u64
+      when defined(lameScreenCastPortal):
+        if not selecting:
+          stream = castPortal.captureRequest()
+      let retainWithoutCursor = capture.captures() or screen != 0 or stream != 0
       var capturePending = retainWithoutCursor or capture.captures(true)
       if revision != lastRevision or cursorRevision != lastCursorRevision or
           epoch != lastEpoch or x != lastX or y != lastY or selectorChanged or
-          display.hasPendingPresentation() or capturePending or mirrorNeedsFrame:
+          display.hasPendingPresentation() or capturePending or
+          (mirrorNeedsFrame and not selecting):
         var withoutCursor = ShmFrame()
         if nativeRenderer != nil:
           var damage = display.takeSceneDamage()
@@ -931,10 +984,10 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
                 session.captureFrame(outputWidth, outputHeight, drawing = true)
               display.drawCursorTexture()
             elif showSelector:
-              when defined(lameScreenshotPortal):
+              when hasPortalSelector:
                 display.drawTextures(includeCursor = false)
-                if portal.selector.draw(renderBackend):
-                  drawnPrompt = portal.selector.prompt
+                if activeSelector[].draw(renderBackend):
+                  drawnPrompt = activeSelector[].prompt
                 display.drawCursorTexture()
             else:
               display.drawTextures()
@@ -965,16 +1018,16 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
               height: int32(frame.height),
             )
           var pixels = addr cachedFrame.pixels[0]
-          when defined(lameScreenshotPortal):
+          when hasPortalSelector:
             var withSelector = ShmFrame()
             if showSelector:
               withSelector = display.compose()
-              portal.selector.paint(withSelector)
+              activeSelector[].paint(withSelector)
               pixels = addr withSelector.pixels[0]
-              drawnPrompt = portal.selector.prompt
+              drawnPrompt = activeSelector[].prompt
           session.present(pixels, nativeX, nativeY, cursor).check(session)
         if session.presentationPending() != 0:
-          when defined(lameScreenshotPortal):
+          when hasPortalSelector:
             submittedSelectorPrompt = drawnPrompt
           if clock >= 0:
             display.submitPresentation()
@@ -982,18 +1035,20 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
             display.setOutputCaptureAvailable(false)
             capture = OutputCaptureRequest()
             screen = 0
+            stream = 0
             capturePending = false
-          if capturePending or mirrorViewers:
+          if capturePending or (mirrorViewers and not selecting):
             captured = CaptureSubmission(
               request: capture,
               withoutCursor: withoutCursor,
               epoch: epoch,
               screen: screen,
-              mirror: mirrorViewers,
+              stream: stream,
+              mirror: mirrorViewers and not selecting,
             )
         lastRevision = revision
-        when defined(lameScreenshotPortal):
-          lastSelectorRevision = portal.selector.revision
+        when hasPortalSelector:
+          lastSelectorRevision = activeSelector[].revision
         lastCursorRevision = cursorRevision
         lastEpoch = epoch
         lastX = x

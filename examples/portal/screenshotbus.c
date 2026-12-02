@@ -224,6 +224,14 @@ fail:
   return NULL;
 }
 
+GDBusConnection *lame_screenshot_connection(LameScreenshotBus *bus) {
+  return bus ? bus->connection : NULL;
+}
+
+GMainContext *lame_screenshot_context(LameScreenshotBus *bus) {
+  return bus ? bus->context : NULL;
+}
+
 void lame_screenshot_dispatch(LameScreenshotBus *bus) {
   /* Bound the amount of bus work before returning to display presentation. */
   for (int i = 0; i < 8 && g_main_context_iteration(bus->context, FALSE); ++i) {}

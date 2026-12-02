@@ -24,7 +24,7 @@ jobs:
             build-essential ca-certificates curl xz-utils pkg-config \
             libseat-dev libdrm-dev libinput-dev libxkbcommon-dev \
             libgbm-dev libegl-dev libgles-dev libxcursor-dev libglib2.0-dev libpng-dev \
-            foot fonts-dejavu-core
+            libpipewire-0.3-dev foot fonts-dejavu-core
       - name: Install Nimony
         run: sh tools/install-ci-nimony.sh "$RUNNER_TEMP/nimony-toolchain"
       - name: Build and test
@@ -53,7 +53,7 @@ jobs:
         with:
           release: '15.1'
           copyback: false
-          prepare: pkg install -y curl git pkgconf seatd libdrm libinput libxkbcommon mesa-libs libglvnd libXcursor glib png
+          prepare: pkg install -y curl git pkgconf seatd libdrm libinput libxkbcommon mesa-libs libglvnd libXcursor glib png pipewire
           run: |
             set -eu
             toolchain=$(mktemp -d /tmp/lame-toolchain.XXXXXX)

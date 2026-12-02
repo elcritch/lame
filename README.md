@@ -749,6 +749,56 @@ after the scene changes, cancellation on session lock, and capture after
 unlocking. Both modes check denial while the mock output is powered off and
 capture after power-on.
 
+## Share the primary display through PipeWire
+
+The standalone host can provide the XDG ScreenCast portal to video calling and
+recording applications. Each session shares one live primary monitor. A local
+FigDraw panel shows the requester and asks for approval. The selector requires a
+local pointer and a framebuffer of at least 320 by 180 pixels. Click Allow or
+press and release Enter on the displayed panel. Cancel or Escape declines.
+Every new session requires a fresh decision.
+
+Build the host with Gio, libpng, PipeWire, and the same FigDraw panel bundle
+used by the Screenshot portal. Start PipeWire and its session manager on the
+desktop session, then start LAME before the XDG portal frontend.
+
+```sh
+kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor'
+portal_packages='gio-2.0 libpng libpipewire-0.3'
+nimony c -d:lameScreenCastPortal --path:src --nimcache:build/screencast-cache \
+  --passC:"$(pkg-config --cflags $kms_packages $portal_packages)" \
+  --passL:"$(pkg-config --libs $kms_packages $portal_packages)" \
+  -o:build/lame-standalone examples/standalone.nim
+FIGDRAW_DIR=../figdraw sh tools/build-screenshot-panel.sh build/lame-screenshot-panel
+build/lame-standalone --drm /dev/dri/card0 --input /dev/input/eventN --screencast-portal
+```
+
+Install `examples/portal/lame-screencast.portal` in the frontend's backend
+directory and set `org.freedesktop.impl.portal.ScreenCast=lame-screencast`
+under `[preferred]` in the session's active `portals.conf`. To serve Screenshot
+alongside ScreenCast, also build with `-d:lameScreenshotPortal`, install its
+descriptor, and pass `--screenshot-portal-native`. Both interfaces use the same
+backend name and local input grab.
+
+The application receives a PipeWire node through the public portal after
+approval. The stream carries cursor-free video from completed presentations
+at framebuffer resolution, including on scaled outputs.
+Sharing pauses while a portal consent panel is visible. Session close, desktop
+lock, output loss, and display mode changes end the stream. This version
+supports one session at a time and video only.
+
+To exercise the complete path on a virtual output, run `sh tools/check-nimony.sh`
+with the PipeWire development files installed, then run the test below. It uses
+Python with PyGObject and GdkPixbuf, `dbus-run-session`, `pw-dump`, WirePlumber,
+and the real FigDraw panel. It starts private D-Bus and PipeWire servers.
+Adjust the two libexec paths for your installation.
+
+```sh
+python3 -B tests/portal/screencast.py --host build/nimony-ci/portal-cast-host \
+  --client build/nimony-ci/portal-cast-client --panel-helper build/lame-screenshot-panel \
+  --frontend /usr/local/libexec/xdg-desktop-portal --store /usr/local/libexec/xdg-permission-store
+```
+
 ## Try experimental xdg-shell
 
 Pass `--xdg-shell` to the headless executable to enable the toplevel configure and acknowledgement handshake. The headless loop drives frame callbacks for mapped windows from a 60 Hz monotonic clock.
