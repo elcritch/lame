@@ -21,12 +21,27 @@ for example in headless nested simple_shm; do
     -o:"$build/$example" "examples/$example.nim"
 done
 
+if pkg-config --exists gio-2.0; then
+  printf '\nBuilding the virtual Screenshot portal host\n'
+  "$nimony" c --path:src --nimcache:"$build/cache" \
+    --passC:"$(pkg-config --cflags gio-2.0)" --passL:"$(pkg-config --libs gio-2.0)" \
+    -o:"$build/portal-host" tests/portal/host.nim
+fi
+
 kms_cflags=$(pkg-config --cflags libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor)
 kms_libs=$(pkg-config --libs libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor)
 printf '\nBuilding standalone\n'
 "$nimony" c -d:release --path:src --nimcache:"$build/cache" \
   --passC:"$kms_cflags" --passL:"$kms_libs" \
   -o:"$build/standalone" examples/standalone.nim
+
+if pkg-config --exists gio-2.0; then
+  printf '\nBuilding standalone with Screenshot portal support\n'
+  "$nimony" c -d:release -d:lameScreenshotPortal --path:src --nimcache:"$build/cache" \
+    --passC:"$kms_cflags $(pkg-config --cflags gio-2.0)" \
+    --passL:"$kms_libs $(pkg-config --libs gio-2.0)" \
+    -o:"$build/standalone-portal" examples/standalone.nim
+fi
 
 printf '\nLoading cursor theme fixtures\n'
 "$nimony" c -r --path:src --nimcache:"$build/cache" --outdir:"$build" \
@@ -56,6 +71,19 @@ printf '\nRunning the KMS session lock test\n'
   tests/kms/mock_drm.c tests/kms/test_lock_output.c \
   $kms_libs -o "$build/test-kms-session-lock"
 "$build/test-kms-session-lock"
+
+printf '\nTesting offscreen GLES capture readback\n'
+# shellcheck disable=SC2086
+"$cc" -std=gnu17 -Wall -Wextra -Werror $kms_cflags -Iexamples \
+  tests/kms/test_gpu_capture.c $kms_libs -o "$build/test-gpu-capture"
+if LIBGL_ALWAYS_SOFTWARE=1 "$build/test-gpu-capture"; then
+  :
+else
+  status=$?
+  if [ "$status" -ne 77 ]; then
+    exit "$status"
+  fi
+fi
 
 printf '\nBuilding the GPU renderer test\n'
 # Running this test requires access to a DRM device with a GBM/EGL renderer.

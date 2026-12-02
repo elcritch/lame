@@ -59,6 +59,8 @@ void lame_session_set_idle_blank(struct lame_session *session, bool blank);
 void lame_session_set_lock(struct lame_session *session, bool locked, uint64_t frame);
 uint64_t lame_session_take_lock_frame(struct lame_session *session);
 int lame_session_can_present(const struct lame_session *session);
+int lame_session_capture_available(const struct lame_session *session);
+int lame_session_read_capture(struct lame_session *session, bool drawing, uint32_t *pixels);
 int lame_session_presentation_clock(const struct lame_session *session);
 int lame_session_presentation_pending(const struct lame_session *session);
 int lame_session_take_presentation(struct lame_session *session, struct lame_presentation_sample *sample);

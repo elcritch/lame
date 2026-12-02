@@ -38,6 +38,7 @@ int main(void) {
   uint32_t width, height;
   assert(lame_session_start(session, &width, &height, &stopping) == 0);
   assert(lame_session_presentation_clock(session) < 0);
+  assert(!lame_session_capture_available(session));
 
   const size_t count = 1280 * 720;
   uint32_t *desktop = malloc(count * sizeof(*desktop));

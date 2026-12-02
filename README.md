@@ -407,6 +407,43 @@ and capture kernel completion timestamps while the alternate mode renders 180
 frame callbacks. With 3840×2160 as the alternate mode, `4k-flips.tsv` contains
 the measured samples. Choose a new `--logs` directory for each live run.
 
+## Take a standalone screenshot
+
+Start the standalone KMS host with `--capture-helper` to authorize an executable
+on a private Wayland connection. Use a `grim` build with
+`ext-image-copy-capture-v1` support, such as grim 1.5.0. Pass each argument with
+`--capture-arg` and add `--capture-arg -c` to include the cursor.
+
+```sh
+build/lame-standalone --drm /dev/dri/card0 \
+  --capture-helper /usr/local/bin/grim \
+  --capture-arg -t --capture-arg png --capture-arg "$XDG_RUNTIME_DIR/screenshot.png"
+```
+
+The host launches the helper once at startup. The screenshot contains the
+requested output pixels from a completed DRM page flip. Capture follows the
+actual scanout mode and needs a usable DRM presentation clock. Locking, output
+power-off, connector changes, and VT release revoke existing capture sessions.
+
+The mock KMS test uses a private Wayland socket and `simple_shm`. Build the
+example client and link the standalone host against the mock before running the
+test.
+
+```sh
+mkdir -p build/kms-capture
+kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor'
+nimony c --path:src --nimcache:build/kms-capture/cache \
+  -o:build/kms-capture/simple-shm examples/simple_shm.nim
+cc $(pkg-config --cflags libseat libdrm) -c tests/kms/mock_drm.c \
+  -o build/kms-capture/mock_drm.o
+nimony c --path:src --nimcache:build/kms-capture/cache \
+  --passC:"$(pkg-config --cflags $kms_packages)" \
+  --passL:"$(pkg-config --libs $kms_packages) $(pwd)/build/kms-capture/mock_drm.o" \
+  -o:build/kms-capture/mock-standalone examples/standalone.nim
+python3 tests/kms/capture.py --mock-standalone build/kms-capture/mock-standalone \
+  --simple-shm build/kms-capture/simple-shm --grim /usr/local/bin/grim
+```
+
 ## Embed private output capture
 
 `attachOutputCapturePeer(fd)` takes ownership of a connected Unix stream and
@@ -427,6 +464,68 @@ on output loss or power-off. A mode change, output loss, or session lock stops
 existing sessions and invalidates their pending submissions. Hosts with several outputs
 pass the output ID to both availability and preparation calls. An output change
 revokes captures for that output, and session lock revokes them across all outputs.
+
+## Serve the Screenshot portal
+
+The standalone KMS host can serve whole-screen PNGs through the desktop
+session's XDG Screenshot portal. Build with Nimony, `-d:lameScreenshotPortal`,
+and the Gio development libraries. Pass an absolute path to a trusted `grim`
+with `ext-image-copy-capture-v1` support, such as grim 1.5.0. The host needs
+`DBUS_SESSION_BUS_ADDRESS` and a user-owned, mode-0700 `XDG_RUNTIME_DIR`.
+
+```sh
+kms_packages='libseat libdrm libinput xkbcommon gbm egl glesv2 xcursor gio-2.0'
+nimony c -d:lameScreenshotPortal --path:src --nimcache:build/nimony-cache \
+  --passC:"$(pkg-config --cflags $kms_packages)" \
+  --passL:"$(pkg-config --libs $kms_packages)" \
+  -o:build/lame-standalone examples/standalone.nim
+build/lame-standalone --drm /dev/dri/card0 --screenshot-portal /usr/local/bin/grim
+```
+
+Make `examples/portal/lame.portal` available in the frontend's backend directory
+and add `org.freedesktop.impl.portal.Screenshot=lame` under `[preferred]` in the
+session's active `portals.conf`. Keep a working
+`org.freedesktop.impl.portal.Access` backend configured so the frontend can ask
+the user to grant screenshot permission. Start Lame before the frontend.
+`examples/portal/lame-portals.conf` shows the Screenshot mapping.
+
+Other Nimony hosts can import `examples/portal/screenshotportal.nim` and call
+`portal.start(grimPath, socketPath)` after opening the display. Call
+`portal.step(display)` regularly on the display thread, outside `display.step`,
+and `portal.close()` on exit. Supply `available = false` to `portal.step` when
+the output is unavailable or has been replaced. Use the private output capture
+API above to report realized frames. Each approved request gives a fresh `grim`
+process a private connection to the compositor.
+
+The portal accepts noninteractive requests approved by the XDG desktop portal
+frontend. Interactive selection and color picking return an unsuccessful portal
+response until a consent and selection UI is available. Session lock and output
+loss cancel active requests and block new captures. The backend handles one active request at
+a time and removes incomplete captures on cancellation or failure. Successful
+PNGs are mode 0600 in a private runtime subdirectory and are removed when the
+host shuts down.
+
+To test with a deterministic virtual output on a separate D-Bus session, use
+`dbus-run-session`, Python with PyGObject and GdkPixbuf, and the installed XDG
+desktop portal and permission store binaries. The test uses a deny-only Access
+fixture and sets an explicit permission in the isolated store for capture.
+
+```sh
+mkdir -p build/portal
+nimony c --path:src --nimcache:build/portal/cache \
+  --passC:"$(pkg-config --cflags gio-2.0)" --passL:"$(pkg-config --libs gio-2.0)" \
+  -o:build/portal/host tests/portal/host.nim
+python3 tests/portal/screenshot.py --host build/portal/host \
+  --grim /usr/local/bin/grim \
+  --frontend /usr/local/libexec/xdg-desktop-portal \
+  --store /usr/local/libexec/xdg-permission-store
+```
+
+To test the standalone entry point, use the mock KMS build above, adding
+`-d:lameScreenshotPortal` and `gio-2.0` to its build flags and package list.
+Pass `--mock-standalone build/kms-capture/mock-standalone` in place of `--host`
+to the same test. This also checks screenshot denial while the mock output is
+powered off and recovery when the output returns.
 
 ## Try experimental xdg-shell
 

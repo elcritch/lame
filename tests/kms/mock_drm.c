@@ -295,7 +295,8 @@ int drmModePageFlip(int fd, uint32_t id, uint32_t fb, uint32_t flags, void *data
 }
 
 int drmHandleEvent(int fd, drmEventContextPtr ctx) {
-  if (flip_data && getenv("LAME_MOCK_HOLD_FLIP"))
+  const char *hold = getenv("LAME_MOCK_HOLD_FLIP_PATH");
+  if (flip_data && (getenv("LAME_MOCK_HOLD_FLIP") || (hold && access(hold, F_OK) == 0)))
     return 0;
   if (flip_data && getenv("LAME_MOCK_DELAY_FLIP") && pending_polls++ < 10)
     return 0;
@@ -311,8 +312,10 @@ int drmHandleEvent(int fd, drmEventContextPtr ctx) {
     clockid_t clock = getenv("LAME_MOCK_REALTIME_TIMESTAMP") ? CLOCK_REALTIME : CLOCK_MONOTONIC;
     if (clock_gettime(clock, &time) < 0)
       abort();
-    ctx->page_flip_handler(fd, ++flipped, (unsigned)time.tv_sec,
-                           (unsigned)(time.tv_nsec / 1000), flip_data);
+    unsigned seconds = (unsigned)time.tv_sec, microseconds = (unsigned)(time.tv_nsec / 1000);
+    ctx->page_flip_handler(fd, ++flipped, seconds, microseconds, flip_data);
+    if (getenv("LAME_MOCK_TRACE_FLIPS"))
+      fprintf(stderr, "mock flip %d %u %u\n", flipped, seconds, microseconds * 1000);
     flip_data = NULL;
   }
   return 0;

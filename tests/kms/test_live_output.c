@@ -32,6 +32,7 @@ int main(void) {
   assert(width == 640 && height == 480);
   check_mode(session, 640, 480);
   assert(lame_session_presentation_clock(session) == CLOCK_MONOTONIC);
+  assert(lame_session_capture_available(session));
 
   assert(lame_session_request_output(session, "1280x720@75") == 0);
   assert(lame_session_step(session) >= 0);
@@ -70,14 +71,20 @@ int main(void) {
   assert(unsetenv("LAME_MOCK_DELAY_FLIP") == 0);
 
   unsigned generation = lame_session_generation(session);
+  uint64_t capture_epoch = lame_session_output_epoch(session);
+  assert(lame_session_present(session, pixels, -1, -1) == 0);
   assert(lame_session_request_output(session, "off") == 0);
   assert(lame_session_step(session) >= 0);
+  assert(lame_session_take_presentation(session, &sample));
+  assert(lame_session_output_epoch(session) != capture_epoch);
   wait_for_presentation(session, false);
+  assert(!lame_session_capture_available(session));
   assert(lame_session_generation(session) != generation);
   check_mode(session, 1280, 720);
   assert(lame_session_request_output(session, "on") == 0);
   wait_for_presentation(session, true);
   check_mode(session, 1280, 720);
+  assert(lame_session_capture_available(session));
 
   const uint32_t cursor_pixels[] = {0x80800000, 0};
   const struct lame_cursor_overlay cursor = {
@@ -88,10 +95,23 @@ int main(void) {
   assert(setenv("LAME_MOCK_EXPECT_CURSOR", "1", 1) == 0);
   assert(lame_session_present_cursor(session, pixels, -1, -1, &cursor) == 0);
   assert(unsetenv("LAME_MOCK_EXPECT_CURSOR") == 0);
+  assert(!lame_session_take_presentation(session, &sample));
   wait_for_presentation(session, true);
+  assert(lame_session_take_presentation(session, &sample));
+  uint32_t *capture = calloc(1280 * 720, sizeof(uint32_t));
+  assert(capture && lame_session_read_capture(session, false, capture) == 0);
+  assert(capture[32 * 1280 + 63] == 0xff80007f);
+  assert(capture[32 * 1280 + 64] == 0xff123456);
+  assert(capture[32 * 1280 + 65] == 0xff000000);
+  lame_session_set_lock(session, true, 0);
+  assert(!lame_session_capture_available(session));
+  assert(lame_session_read_capture(session, false, capture) < 0);
+  lame_session_set_lock(session, false, 0);
+  free(capture);
 
   assert(setenv("LAME_MOCK_UNPLUGGED", "1", 1) == 0);
   wait_for_presentation(session, false);
+  assert(!lame_session_capture_available(session));
   assert(unsetenv("LAME_MOCK_UNPLUGGED") == 0);
   wait_for_presentation(session, true);
   check_mode(session, 1280, 720);
@@ -111,6 +131,7 @@ int main(void) {
 
   assert(setenv("LAME_MOCK_VT_DISABLE", "1", 1) == 0);
   wait_for_presentation(session, false);
+  assert(!lame_session_capture_available(session));
   assert(unsetenv("LAME_MOCK_VT_DISABLE") == 0);
   wait_for_presentation(session, true);
   check_mode(session, 1280, 720);

@@ -39,6 +39,7 @@ uint64_t lame_output_take_lock_frame(struct lame_output *output, uint64_t epoch)
 int lame_output_presentation_clock(const struct lame_output *output);
 bool lame_output_take_presentation(struct lame_output *output, struct lame_presentation_sample *sample);
 int lame_output_can_present(const struct lame_output *output);
+int lame_output_read_pixels(struct lame_output *output, bool drawing, uint32_t *pixels);
 int lame_output_present(struct lame_output *output, const uint32_t *pixels,
                         int cursor_x, int cursor_y);
 int lame_output_present_cursor(struct lame_output *output, const uint32_t *pixels,

@@ -802,6 +802,27 @@ int lame_gpu_target_end(struct lame_gpu_target *target, int cursor_x, int cursor
   return -1;
 }
 
+int lame_gpu_target_read(struct lame_gpu_target *target, uint32_t *pixels) {
+  if (!make_current(target->renderer))
+    return -1;
+  GLint previous;
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
+  glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
+  glReadPixels(0, 0, target->width, target->height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+  glBindFramebuffer(GL_FRAMEBUFFER, previous);
+  if (glGetError() != GL_NO_ERROR) {
+    errno = EIO;
+    return -1;
+  }
+  /* The draw transform places logical y=0 in the first GL row. */
+  for (size_t i = 0; i < (size_t)target->width * target->height; i++) {
+    const uint8_t *rgba = (const uint8_t *)&pixels[i];
+    pixels[i] = UINT32_C(0xff000000) | (uint32_t)rgba[0] << 16 |
+                (uint32_t)rgba[1] << 8 | (uint32_t)rgba[2];
+  }
+  return 0;
+}
+
 int lame_renderer_read(struct lame_renderer *renderer, struct lame_image *image,
                        uint32_t *pixels, int32_t width, int32_t height) {
   if (!make_current(renderer) || !attach_image(renderer->read_fbo, image))

@@ -21,6 +21,8 @@ import lame/private/[oscompat, posixcompat]
 from lame/private/scene import addDamage
 import ./kms/[cursortheme, renderer]
 import ./waylandhelper
+when defined(lameScreenshotPortal):
+  import ./portal/screenshotportal
 include ../src/lame/private/errorpragmas
 
 type
@@ -57,11 +59,16 @@ type
 
   Configuration = object
     card, connector, mode, socket, outputControl: string
-    clipboardManager, sessionLocker: string
-    devices, clipboardArgs, lockerArgs: seq[string]
+    clipboardManager, sessionLocker, captureHelper, portalGrim: string
+    devices, clipboardArgs, lockerArgs, captureArgs: seq[string]
     lockOnStart: bool
     scale: uint32
     lockIdleSeconds: int
+
+  CaptureSubmission = object
+    request: OutputCaptureRequest
+    withoutCursor: ShmFrame
+    epoch: uint64
 
   InputState = object
     capabilities: uint32
@@ -120,6 +127,14 @@ proc takeLockFrame(
 ): uint64 {.importc: "lame_session_take_lock_frame".}
 
 proc canPresent(session: ptr Session): cint {.importc: "lame_session_can_present".}
+proc captureAvailable(
+  session: ptr Session
+): cint {.importc: "lame_session_capture_available".}
+
+proc readCapture(
+  session: ptr Session, drawing: bool, pixels: ptr uint32
+): cint {.importc: "lame_session_read_capture".}
+
 proc presentationClock(
   session: ptr Session
 ): cint {.importc: "lame_session_presentation_clock".}
@@ -168,7 +183,9 @@ const usage =
   "[--mode 1920x1080[@60]] [--scale 1.5] [--output-control path] [--lock-idle-seconds N] " &
   "[--input /dev/input/eventN] [--socket path] " &
   "[--clipboard-manager absolute-path] [--clipboard-arg argument] " &
-  "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start]"
+  "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start] " &
+  "[--capture-helper absolute-path] [--capture-arg argument] " &
+  "[--screenshot-portal absolute-grim-path]"
 
 let SIGUSR1 {.importc, header: "<signal.h>".}: cint
 
@@ -244,6 +261,23 @@ proc configuration(): Configuration {.lameRaises.} =
       result.sessionLocker = value
     of "--locker-arg":
       result.lockerArgs.add(value)
+    of "--capture-helper":
+      if result.captureHelper.len != 0 or value.len == 0 or value[0] != '/':
+        failWire("Specify one absolute capture helper executable path.")
+      result.captureHelper = value
+    of "--capture-arg":
+      result.captureArgs.add(value)
+    of "--screenshot-portal":
+      when defined(lameScreenshotPortal):
+        if result.portalGrim.len != 0 or value.len == 0 or value[0] != '/':
+          failWire(
+            "Specify one absolute grim executable path for the screenshot portal."
+          )
+        result.portalGrim = value
+      else:
+        failWire(
+          "Build with -d:lameScreenshotPortal and gio-2.0 to enable the screenshot portal."
+        )
     of "--input":
       for existing in result.devices:
         if existing == value:
@@ -257,6 +291,8 @@ proc configuration(): Configuration {.lameRaises.} =
       failWire(usage)
     inc i
 
+  if result.captureHelper.len == 0 and result.captureArgs.len > 0:
+    failWire("Specify --capture-helper when passing --capture-arg.")
   if result.card.len == 0:
     failWire(usage)
   if result.scale == 0:
@@ -459,6 +495,22 @@ proc applyOutputMode(
     failWire("Invalid KMS output mode.")
   display.setOutputMode(w, h, refresh)
 
+proc canCapture(session: ptr Session, width, height: uint32): bool =
+  session.captureAvailable() != 0 and width > 0 and height > 0 and
+    width <= MaxShmDimension.uint32 and height <= MaxShmDimension.uint32 and
+    uint64(width) * uint64(height) <= uint64(MaxShmFrameBytes div sizeof(uint32))
+
+proc captureFrame(
+    session: ptr Session, width, height: uint32, drawing: bool
+): ShmFrame =
+  result = ShmFrame(
+    width: int(width),
+    height: int(height),
+    pixels: newSeq[uint32](int(width) * int(height)),
+  )
+  if session.readCapture(drawing, addr result.pixels[0]) < 0:
+    result = ShmFrame()
+
 proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   let socketPath = config.socket
   var outputWidth = 0'u32
@@ -514,6 +566,22 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     display.attachSessionLocker(
       locker.launch(config.sessionLocker, socketPath, config.lockerArgs)
     )
+  let captureConfigured = config.captureHelper.len > 0 or config.portalGrim.len > 0
+  var captureHelper = WaylandHelper()
+  defer:
+    captureHelper.terminate()
+  if captureConfigured:
+    display.setOutputCaptureAvailable(session.canCapture(outputWidth, outputHeight))
+  if config.captureHelper.len > 0:
+    display.attachOutputCapturePeer(
+      captureHelper.launch(config.captureHelper, socketPath, config.captureArgs)
+    )
+  when defined(lameScreenshotPortal):
+    var portal = ScreenshotPortal()
+    defer:
+      portal.close()
+    if config.portalGrim.len > 0:
+      portal.start(config.portalGrim, socketPath)
   echo "WAYLAND_DISPLAY=", socketPath
   stdout.flushFile()
   let start = getMonoTime()
@@ -529,11 +597,15 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   var lastX, lastY = -1.cint
   var input = InputState()
   var sessionGeneration = session.generation()
+  var captureEpoch = session.outputEpoch()
+  var captured = CaptureSubmission()
   while volatileLoad(addr stopping) == Sig_atomic(0):
     if clipboardManager.reap():
       stderr.writeLine("Clipboard manager exited")
     if locker.reap():
       stderr.writeLine("Session locker exited")
+    if captureHelper.reap():
+      stderr.writeLine("Capture helper exited")
     if volatileLoad(addr lockRequested) != Sig_atomic(0):
       volatileStore(addr lockRequested, Sig_atomic(0))
       if not locker.running():
@@ -549,22 +621,21 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       session.reloadOutput(config.outputControl)
     let presented = session.stepSession()
     presented.check(session)
-    if clock >= 0:
-      var sample = NativePresentation()
-      if session.takePresentation(sample) != 0:
-        display.finishPresentation(
-          some(
-            PresentationSample(
-              seconds: sample.seconds,
-              sequence: sample.sequence,
-              nanoseconds: sample.nanoseconds,
-              refresh: sample.refresh,
-              flags: sample.flags,
-            )
+    var sample = default(Option[PresentationSample])
+    if clock >= 0 or captureConfigured:
+      var nativeSample = NativePresentation()
+      if session.takePresentation(nativeSample) != 0:
+        sample = some(
+          PresentationSample(
+            seconds: nativeSample.seconds,
+            sequence: nativeSample.sequence,
+            nanoseconds: nativeSample.nanoseconds,
+            refresh: nativeSample.refresh,
+            flags: nativeSample.flags,
           )
         )
-      elif session.presentationPending() == 0:
-        display.finishPresentation(default(Option[PresentationSample]))
+      if clock >= 0 and (sample.isSome or session.presentationPending() == 0):
+        display.finishPresentation(sample)
     let nextGeneration = session.generation()
     if sessionGeneration != nextGeneration:
       sessionGeneration = nextGeneration
@@ -615,6 +686,36 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       allowBlank and (now - lastActivity).inSeconds >= int64(config.lockIdleSeconds)
     )
     session.syncPointerPosition(display, geometry, input)
+    let epoch = session.outputEpoch()
+    if captureConfigured:
+      # An output restart can keep the same dimensions but replace the scanout.
+      let changed = epoch != captureEpoch
+      if changed:
+        display.setOutputCaptureAvailable(false)
+        captureEpoch = epoch
+        captured = CaptureSubmission()
+      let available = session.canCapture(outputWidth, outputHeight)
+      display.setOutputCaptureAvailable(available)
+      if not available:
+        captured = CaptureSubmission()
+      elif session.presentationPending() == 0:
+        if sample.isSome and captured.epoch == epoch:
+          var withCursor = ShmFrame()
+          if captured.request.captures(true):
+            withCursor =
+              session.captureFrame(outputWidth, outputHeight, drawing = false)
+          if captured.request.captures(true) and withCursor.pixels.len == 0:
+            display.setOutputCaptureAvailable(false)
+          else:
+            display.finishOutputCapture(
+              captured.request,
+              sample.get(),
+              withoutCursor = captured.withoutCursor,
+              withCursor = withCursor,
+            )
+        captured = CaptureSubmission()
+      when defined(lameScreenshotPortal):
+        portal.step(display, available and not changed)
     if session.canPresent() != 0:
       let visible = display.pointerState().visible
       let x =
@@ -632,10 +733,16 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       let native = display.usesNativeCursor()
       let nativeX = if native: x else: -1.cint
       let nativeY = if native: y else: -1.cint
-      let epoch = session.outputEpoch()
+      let capture =
+        if captureConfigured:
+          display.prepareOutputCapture()
+        else:
+          OutputCaptureRequest()
+      let capturePending = capture.captures() or capture.captures(true)
       if revision != lastRevision or cursorRevision != lastCursorRevision or
           epoch != lastEpoch or x != lastX or y != lastY or
-          display.hasPendingPresentation():
+          display.hasPendingPresentation() or capturePending:
+        var withoutCursor = ShmFrame()
         if nativeRenderer != nil:
           var damage = display.takeSceneDamage()
           if cursorRevision != lastCursorRevision:
@@ -644,7 +751,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
             damage.addDamage(bounds)
             lastCursorBounds = bounds
           damage = geometry.physicalDamage(damage)
-          if epoch != lastEpoch:
+          if epoch != lastEpoch or capture.captures():
             damage = Rect(width: int64(outputWidth), height: int64(outputHeight))
           var nativeDamage = NativeDamage(
             x: int32(damage.x),
@@ -654,11 +761,27 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           )
           session.beginGpu(nativeDamage, nativeX, nativeY).check(session)
           if nativeDamage.width > 0:
-            display.drawTextures()
+            if capture.captures():
+              display.drawTextures(includeCursor = false)
+              withoutCursor =
+                session.captureFrame(outputWidth, outputHeight, drawing = true)
+              display.drawCursorTexture()
+            else:
+              display.drawTextures()
           session.presentGpu().check(session)
         else:
           if revision != lastRevision:
             cachedFrame = display.compose()
+          if capture.captures():
+            # KMS scans out XRGB, so the captured desktop is opaque even where
+            # composition has transparent pixels.
+            withoutCursor = ShmFrame(
+              width: cachedFrame.width,
+              height: cachedFrame.height,
+              pixels: newSeq[uint32](cachedFrame.pixels.len),
+            )
+            for i in 0 ..< cachedFrame.pixels.len:
+              withoutCursor.pixels[i] = cachedFrame.pixels[i] or 0xff00_0000'u32
           if cursorRevision != lastCursorRevision:
             cursorOverlay = display.composeCursor()
           let frame = cursorOverlay.frame
@@ -674,8 +797,15 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           session.present(addr cachedFrame.pixels[0], nativeX, nativeY, cursor).check(
             session
           )
-        if clock >= 0 and session.presentationPending() != 0:
-          display.submitPresentation()
+        if session.presentationPending() != 0:
+          if clock >= 0:
+            display.submitPresentation()
+          if capture.captures() and withoutCursor.pixels.len == 0:
+            display.setOutputCaptureAvailable(false)
+          elif capturePending:
+            captured = CaptureSubmission(
+              request: capture, withoutCursor: withoutCursor, epoch: epoch
+            )
         lastRevision = revision
         lastCursorRevision = cursorRevision
         lastEpoch = epoch
