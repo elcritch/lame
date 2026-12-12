@@ -1,7 +1,7 @@
 # LAME on a DRM/KMS display
 
-The standalone example runs on Linux and FreeBSD. It drives one output from an
-active seat and uses libseat to open the DRM card and input devices.
+The standalone example runs on Linux and FreeBSD. It drives displays on one
+DRM card and uses libseat to open the card and input devices.
 
 ## Build and start
 
@@ -42,6 +42,13 @@ GPU finishes reading it. For the rendering and scanout tests, see the
 Pass `--connector DP-3` to choose a connected output. LAME normally uses its
 active mode. To select a mode the monitor advertises, pass
 `--mode 1920x1080@60`. The console on another VT can have its own mode.
+
+For two monitors on the same card, list both connected ports in left-to-right
+order. For example, `--connector DP-3 --connector DP-4` places DP-4 to the
+right of DP-3. Each gets its own Wayland output. A shared `--mode` must be
+supported by both monitors, and `--scale` applies to both. The output control
+file addresses the first configured connector. If you unplug a monitor, the
+remaining one becomes primary. Reconnecting the monitor adds it on the right.
 
 Set `--scale 1.5` for fractional scaling. For example, a 3840×2160 output
 at 1.5× gives apps a 2560×1440 logical desktop. Clients using integer

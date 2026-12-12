@@ -53,7 +53,7 @@ jobs:
         with:
           release: '15.1'
           copyback: false
-          prepare: pkg install -y curl git pkgconf seatd libdrm libinput libxkbcommon mesa-libs libglvnd libXcursor glib png pipewire
+          prepare: pkg install -y curl git python3 pkgconf seatd libdrm libinput libxkbcommon mesa-libs libglvnd libXcursor glib png pipewire
           run: |
             set -eu
             toolchain=$(mktemp -d /tmp/lame-toolchain.XXXXXX)

@@ -42,13 +42,17 @@ struct lame_output_card {
   int fd;
   struct lame_output *outputs;
   struct output_flip *retired_flips;
+  unsigned connector_count;
+  const char *connector_names[];
 };
+
+enum { connector_name_size = 32 };
 
 struct lame_output {
   struct lame_output_card *card;
   struct lame_output *next;
   struct output_flip *flip;
-  char name[32];
+  char name[connector_name_size];
   uint32_t connector, crtc;
   drmModeModeInfo mode;
   drmModeCrtc *saved_crtc;
@@ -72,11 +76,24 @@ struct lame_output {
 static int64_t clock_ns(clockid_t clock);
 static int dispatch_events(struct lame_output_card *card, int timeout_ms);
 
-struct lame_output_card *lame_output_card_create(int fd) {
-  struct lame_output_card *card = calloc(1, sizeof(*card));
-  if (card)
-    card->fd = fd;
+struct lame_output_card *lame_output_card_create_for_connectors(int fd, const char *const *names,
+                                                               unsigned count) {
+  if (count > LAME_MAX_OUTPUTS) {
+    errno = E2BIG;
+    return NULL;
+  }
+  struct lame_output_card *card = calloc(1, sizeof(*card) + count * sizeof(*names));
+  if (!card)
+    return NULL;
+  card->fd = fd;
+  card->connector_count = count;
+  for (unsigned i = 0; i < count; i++)
+    card->connector_names[i] = names[i];
   return card;
+}
+
+struct lame_output_card *lame_output_card_create(int fd) {
+  return lame_output_card_create_for_connectors(fd, NULL, 0);
 }
 
 void lame_output_card_destroy(struct lame_output_card *card) {
@@ -91,15 +108,36 @@ void lame_output_card_destroy(struct lame_output_card *card) {
   free(card);
 }
 
+static void connector_name(const drmModeConnector *connector, char *name, size_t capacity) {
+  const char *type = drmModeGetConnectorTypeName(connector->connector_type);
+  snprintf(name, capacity, "%s-%u", type ? type : "Unknown", connector->connector_type_id);
+}
+
+static bool independently_configured(const struct lame_output_card *card, uint32_t id) {
+  if (card->connector_count < 2)
+    return false;
+  drmModeConnector *connector = drmModeGetConnectorCurrent(card->fd, id);
+  if (!connector)
+    return false;
+  char name[connector_name_size];
+  connector_name(connector, name, sizeof(name));
+  drmModeFreeConnector(connector);
+  for (unsigned i = 0; i < card->connector_count; i++)
+    if (!strcmp(card->connector_names[i], name))
+      return true;
+  return false;
+}
+
 static bool connector_claimed(const struct lame_output *output, uint32_t connector) {
   for (const struct lame_output *other = output->card->outputs; other; other = other->next) {
     if (other == output)
       continue;
     if (other->connector == connector)
       return true;
-    // Keep an existing clone group on one CRTC until its owner releases it.
+    // Keep unconfigured members of a clone group on their original CRTC.
     for (int i = 0; i < other->saved_count; i++)
-      if (other->saved_connectors[i] == connector)
+      if (other->saved_connectors[i] == connector &&
+          !independently_configured(output->card, connector))
         return true;
   }
   return false;
@@ -244,9 +282,8 @@ static drmModeConnector *choose_output(struct lame_output *output, const drmMode
     drmModeConnector *connector = drmModeGetConnectorCurrent(output->card->fd, id);
     if (!connector)
       continue;
-    const char *type = drmModeGetConnectorTypeName(connector->connector_type);
     char name[sizeof(output->name)];
-    snprintf(name, sizeof(name), "%s-%u", type ? type : "Unknown", connector->connector_type_id);
+    connector_name(connector, name, sizeof(name));
     bool matches = !requested[0] || !strcmp(requested, name);
     if (matches && probe && requested[0] && connector->connection != DRM_MODE_CONNECTED) {
       drmModeFreeConnector(connector);
@@ -368,7 +405,8 @@ static int set_crtc(struct lame_output *output, uint32_t fb, drmModeModeInfo *mo
   int count = 0;
   for (int i = 0; i < output->saved_count; i++) {
     uint32_t connector = output->saved_connectors[i];
-    if (connector == output->connector || !connector_claimed(output, connector))
+    if (connector == output->connector || (!independently_configured(output->card, connector) &&
+                                           !connector_claimed(output, connector)))
       connectors[count++] = connector;
     selected |= connector == output->connector;
   }
@@ -680,6 +718,10 @@ void lame_output_inherit_restore(struct lame_output *output, struct lame_output 
   previous->saved_count = 0;
 }
 
+bool lame_output_restores_clone_group(const struct lame_output *output) {
+  return output && output->saved_count > 1;
+}
+
 const char *lame_output_name(const struct lame_output *output) {
   return output->name;
 }
@@ -700,9 +742,42 @@ int lame_output_connected(const struct lame_output *output, bool probe) {
     drmModeGetConnectorCurrent(output->card->fd, output->connector);
   if (!connector)
     return -1;
-  int connected = connector->connection == DRM_MODE_CONNECTED;
+  drmModeConnection status = connector->connection;
   drmModeFreeConnector(connector);
-  return connected;
+  if (status == DRM_MODE_UNKNOWNCONNECTION) {
+    errno = EAGAIN;
+    return -1;
+  }
+  return status == DRM_MODE_CONNECTED;
+}
+
+// A detached output still identifies its connector. A failed modeset alone
+// cannot establish whether the monitor has gone away.
+int lame_output_card_connected(const struct lame_output_card *card, const struct lame_output *previous) {
+  drmModeRes *resources = drmModeGetResources(card->fd);
+  if (!resources)
+    return -1;
+  int status = 0;
+  for (int i = 0; i < resources->count_connectors; i++) {
+    drmModeConnector *connector = drmModeGetConnectorCurrent(card->fd, resources->connectors[i]);
+    if (!connector) {
+      status = -1;
+      continue;
+    }
+    // A dock can assign a new DRM object ID to the same named connector.
+    char name[connector_name_size];
+    connector_name(connector, name, sizeof(name));
+    drmModeConnection connection = connector->connection;
+    drmModeFreeConnector(connector);
+    if (!strcmp(name, previous->name)) {
+      status = connection == DRM_MODE_CONNECTED;
+      if (connection == DRM_MODE_UNKNOWNCONNECTION)
+        status = -1;
+      break;
+    }
+  }
+  drmModeFreeResources(resources);
+  return status;
 }
 
 bool lame_output_pending(const struct lame_output *output) {

@@ -10,9 +10,14 @@
 struct lame_output;
 struct lame_output_card;
 struct lame_renderer;
+enum { LAME_MAX_OUTPUTS = 32 }; /* DRM encoder possible_crtcs is a 32-bit mask. */
 
 /* The card borrows the seat's DRM fd. Release its outputs and close the fd before destruction. */
 struct lame_output_card *lame_output_card_create(int fd);
+/* Named connectors can use independent CRTCs even if the previous desktop
+ * cloned them. The card borrows the strings until destruction. */
+struct lame_output_card *lame_output_card_create_for_connectors(int fd, const char *const *names,
+                                                               unsigned count);
 void lame_output_card_destroy(struct lame_output_card *card);
 /* Dispatch once per card, then collect each output's flip and presentation. */
 int lame_output_card_dispatch(struct lame_output_card *card);
@@ -32,11 +37,13 @@ int lame_output_present_gpu(struct lame_output *output);
 int lame_output_release(struct lame_output *output, bool restore, bool drain_flip, bool locked);
 void lame_output_destroy(struct lame_output *output);
 void lame_output_inherit_restore(struct lame_output *output, struct lame_output *previous);
+bool lame_output_restores_clone_group(const struct lame_output *output);
 const char *lame_output_name(const struct lame_output *output);
 uint32_t lame_output_connector(const struct lame_output *output);
 void lame_output_mode(const struct lame_output *output, uint32_t *width, uint32_t *height,
                       uint32_t *refresh_mhz);
 int lame_output_connected(const struct lame_output *output, bool probe);
+int lame_output_card_connected(const struct lame_output_card *card, const struct lame_output *previous);
 bool lame_output_pending(const struct lame_output *output);
 bool lame_output_powered(const struct lame_output *output);
 int lame_output_set_power(struct lame_output *output, bool power, bool locked);

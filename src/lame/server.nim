@@ -546,20 +546,31 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   ## Waits up to `timeoutMs` milliseconds and services ready clients once.
   server.step(timeoutMs, wakeFd = -1)
 
-proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
-  ## Completes committed frame callbacks on mapped surfaces. The host supplies
-  ## a wrapping, monotonic millisecond timestamp from its repaint clock.
+proc repaint(
+    server: DisplayServer, output: DisplayOutput, timeMs: uint32
+) {.lameRaises.} =
   if server.endpoint.fd < 0:
     failWire("display is closed")
   if server.stepping:
     failWire("cannot repaint during a display step")
   for i in countdown(server.clients.high, 0):
     let c = server.clients[i]
-    if not c.repaint(timeMs):
+    if not c.repaint(timeMs, output):
       c.close()
       server.clients.delete(i)
   if server.seat != nil:
     refreshInput(server.scene, server.seat, server.clients)
+
+proc repaint*(server: DisplayServer, timeMs: uint32) {.lameRaises.} =
+  ## Completes committed frame callbacks on mapped surfaces. The host supplies
+  ## a wrapping, monotonic millisecond timestamp from its repaint clock.
+  server.repaint(nil, timeMs)
+
+proc repaint*(server: DisplayServer, id: OutputId, timeMs: uint32) {.lameRaises.} =
+  ## Completes frame callbacks for surfaces visible on the repainted output.
+  let output = server.scene.findOutput(id)
+  if output != nil:
+    server.repaint(output, timeMs)
 
 func windowActivityToken*(server: DisplayServer): uint64 =
   ## A conservative hint for observers. A client may change its title or size
@@ -1086,12 +1097,20 @@ proc takeSceneDamage*(server: DisplayServer): Rect =
   ## that target is redrawn. Newly allocated targets need a full redraw.
   server.scene.takeDamage()
 
-func hasPendingFrames*(server: DisplayServer): bool =
-  ## True when a visible client awaits a frame callback.
+func hasPendingFrames(server: DisplayServer, output: DisplayOutput): bool =
   for i in 0 ..< server.clients.len:
-    if server.clients[i].hasPendingFrames():
+    if server.clients[i].hasPendingFrames(output):
       return true
   false
+
+func hasPendingFrames*(server: DisplayServer): bool =
+  ## True when a visible client awaits a frame callback.
+  server.hasPendingFrames(nil)
+
+func hasPendingFrames*(server: DisplayServer, id: OutputId): bool =
+  ## True when a surface visible on this output awaits a frame callback.
+  let output = server.scene.findOutput(id)
+  output != nil and server.hasPendingFrames(output)
 
 proc setRenderer*(server: DisplayServer, renderer: Renderer) {.lameRaises.} =
   ## Installs the host's texture backend before the first client connects.

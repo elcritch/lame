@@ -67,10 +67,11 @@ Qt, terminal, and browser checks.
 
 ## Run on a DRM/KMS output
 
-The standalone example runs from an active seat on Linux or FreeBSD and drives
-one display. It uses libseat to open the DRM card and the evdev devices you
-select. See the [standalone guide](docs/standalone.md) for the build command,
-input devices, scaling, and changing the mode while LAME is running.
+The standalone example runs from an active seat on Linux or FreeBSD. It uses
+libseat to open the DRM card and the evdev devices you select. To use two
+monitors side by side, pass `--connector` once for each. See the
+[standalone guide](docs/standalone.md) for the build command, input devices,
+scaling, and changing the mode while LAME is running.
 
 - [Screenshots and screen sharing](docs/portals.md) covers the XDG Screenshot
   and ScreenCast portals, the FigDraw consent panel, and PipeWire setup.

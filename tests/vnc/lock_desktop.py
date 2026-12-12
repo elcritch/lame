@@ -40,7 +40,8 @@ class WaylandPeer:
         for object_id, opcode, data in self.pending:
             assert (object_id, opcode) == (self.registry, 0)
             name, length = struct.unpack_from("=II", data)
-            self.globals[data[8:8 + length - 1].decode()] = name
+            interface = data[8:8 + length - 1].decode()
+            self.globals.setdefault(interface, []).append(name)
         self.pending.clear()
 
     def allocate(self):
@@ -52,10 +53,12 @@ class WaylandPeer:
         payload = struct.pack(f"={len(words)}I", *words) + extra
         self.stream.sendall(struct.pack("=II", object_id, ((8 + len(payload)) << 16) | opcode) + payload)
 
-    def bind(self, interface):
+    def bind(self, interface, name=None, version=1):
         object_id = self.allocate()
-        self.request(self.registry, 0, self.globals[interface],
-                     extra=word_string(interface) + struct.pack("=II", 1, object_id))
+        if name is None:
+            name = self.globals[interface][-1]
+        self.request(self.registry, 0, name,
+                     extra=word_string(interface) + struct.pack("=II", version, object_id))
         return object_id
 
     def read(self, length):
@@ -85,6 +88,12 @@ class WaylandPeer:
         callback = self.allocate()
         self.request(1, 0, callback)
         self.event(callback, 0)
+
+    def solid_buffer(self, pixel_manager, rgb):
+        buffer = self.allocate()
+        channels = [(rgb >> shift & 255) * 0x01010101 for shift in (16, 8, 0)]
+        self.request(pixel_manager, 1, buffer, *channels, 0xFFFFFFFF)
+        return buffer
 
 
 class SolidDesktop:
@@ -124,9 +133,7 @@ class SolidDesktop:
 
     def paint(self, rgb):
         peer = self.peer
-        buffer = peer.allocate()
-        channels = [(rgb >> shift & 255) * 0x01010101 for shift in (16, 8, 0)]
-        peer.request(self.pixel_manager, 1, buffer, *channels, 0xFFFFFFFF)
+        buffer = peer.solid_buffer(self.pixel_manager, rgb)
         peer.request(self.surface, 1, buffer, 0, 0)
         peer.request(self.surface, 2, 0, 0, *self.size)
         peer.request(self.surface, 6)

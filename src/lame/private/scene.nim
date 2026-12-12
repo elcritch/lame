@@ -129,10 +129,7 @@ func width*(scene: Scene): int32 {.inline.} =
 func height*(scene: Scene): int32 {.inline.} =
   scene.output.logicalHeight
 
-func outputBounds(scene: Scene): Rect =
-  Rect(width: scene.width, height: scene.height)
-
-proc addDamage*(bounds: var Rect, damage: Rect) =
+func addDamage*(bounds: var Rect, damage: Rect) =
   if damage.width > 0 and damage.height > 0:
     if bounds.width == 0 or bounds.height == 0:
       bounds = damage
@@ -146,9 +143,16 @@ proc addDamage*(bounds: var Rect, damage: Rect) =
         height: max(bounds.y + bounds.height, damage.y + damage.height) - y,
       )
 
+func desktopBounds*(scene: Scene): Rect =
+  if scene.outputs.len == 0:
+    return Rect(width: scene.width, height: scene.height)
+  result = Rect()
+  for i in 0 ..< scene.outputs.len:
+    result.addDamage(scene.outputs[i].bounds())
+
 proc markChanged*(scene: Scene) =
   inc scene.revision
-  scene.damage = scene.outputBounds()
+  scene.damage = scene.desktopBounds()
 
 proc takeDamage*(scene: Scene): Rect =
   result = scene.damage
@@ -218,12 +222,15 @@ func outputAt*(scene: Scene, x, y: int64): DisplayOutput =
       return output
   nil
 
+func cursorOutput*(scene: Scene): DisplayOutput =
+  scene.outputAt(scene.cursorX, scene.cursorY)
+
 func showsCursor*(scene: Scene, output: DisplayOutput = nil): bool =
   if not scene.cursorVisible:
     return false
   if not scene.sessionLocked:
     return true
-  let target = scene.outputAt(scene.cursorX, scene.cursorY)
+  let target = scene.cursorOutput()
   target != nil and (output == nil or output == target) and
     scene.activeLockLayer(target) != nil and
     (scene.cursorSurface == nil or scene.cursorSurface.clientId == scene.lockClient)
@@ -320,7 +327,7 @@ proc markSurfaceChanged*(scene: Scene, layer: Layer, damage: SurfaceDamage) =
     dirty.addDamage(layer.bufferDamage(damage.buffer, bounds))
   dirty.x += layer.x
   dirty.y += layer.y
-  let visible = intersect(dirty, scene.outputBounds())
+  let visible = intersect(dirty, scene.desktopBounds())
   if visible.width > 0 and visible.height > 0:
     inc scene.revision
     scene.damage.addDamage(visible)
@@ -912,7 +919,7 @@ func cursorBounds*(scene: Scene): Rect =
   if scene.showsCursor() and layer != nil and layer.opacity != 0:
     let (x, y) = scene.cursorPosition()
     let (width, height) = layer.surfaceDimensions()
-    intersect(Rect(x: x, y: y, width: width, height: height), scene.outputBounds())
+    intersect(Rect(x: x, y: y, width: width, height: height), scene.desktopBounds())
   else:
     Rect()
 
