@@ -144,13 +144,29 @@ proc bindEndpoint(
   if systemPosix.listen(socket, 32) < 0:
     failOs(osLastError(), path)
 
-proc openExclusiveSocket*(path: string): DisplaySocket {.lameRaises.} =
-  ## The caller reserves the display name. Refuse every existing socket path.
+when defined(linux):
+  let pathOffset {.
+    importc: "offsetof(struct sockaddr_un, sun_path)", header: "<sys/un.h>"
+  .}: csize_t
+
+proc openX11Socket*(path: string): DisplaySocket {.lameRaises.} =
+  ## The caller owns the traditional PID lock. Refuse occupied socket names.
   let endpoint = newEndpoint(path)
   var opened = false
   defer:
     if not opened:
       endpoint.close()
+  when defined(linux):
+    # Xlib probes the abstract address before the filesystem one. Reserve
+    # that name without listening, so clients fall through to the mode-0600
+    # socket and another process cannot claim the same DISPLAY.
+    var address = makeUnixAddress("@" & path)
+    address.sun_path[0] = '\0'
+    let abstractFd = streamSocket()
+    endpoint.lockFd = cint(abstractFd)
+    let size = SockLen(pathOffset + csize_t(1 + path.len))
+    if bindSocket(abstractFd, cast[ptr SockAddr](addr address), size) < 0:
+      failOs(osLastError(), "abstract X11 address " & path)
   endpoint.bindEndpoint(path, ownerOnly = true)
   opened = true
   result = endpoint

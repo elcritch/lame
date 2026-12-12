@@ -59,8 +59,9 @@ desktop applications require more core requests, fonts, pixmaps, input
 events, selections, window manager conventions, or extensions such as
 RENDER and MIT-SHM. Those features are outside this experiment.
 
-The listener binds only the filesystem socket and checks the peer's effective
-user ID. This is same-user access, without Xauthority cookie authentication
+The listener accepts connections only on the filesystem socket and checks
+the peer's effective user ID. On Linux it also reserves the matching abstract
+socket name so Xlib reliably reaches the filesystem listener. This is same-user access, without Xauthority cookie authentication
 or TCP. LAME claims the conventional display PID lock before binding and
 refuses occupied paths. Normal shutdown removes its socket and lock. After
 an unclean exit, choose a free display number or check the old files before

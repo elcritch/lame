@@ -1,5 +1,6 @@
 """Drive a real Xlib client and compare every pixel of each LAME output frame."""
 
+import errno
 import os
 import select
 import socket
@@ -91,6 +92,14 @@ def run(host_exe, client_exe, directory):
     with process(args) as host:
         assert line(host) == b"ready"
         assert int(lock.read_text()) == host.pid
+        if sys.platform.startswith("linux"):
+            with socket.socket(socket.AF_UNIX) as probe:
+                try:
+                    probe.bind("\0" + str(path))
+                except OSError as error:
+                    assert error.errno == errno.EADDRINUSE
+                else:
+                    raise AssertionError("Linux abstract display address was available")
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         collision = subprocess.run([host_exe, str(directory / "other"), str(number)],
                                    capture_output=True, timeout=5)
@@ -113,6 +122,12 @@ def run(host_exe, client_exe, directory):
         host.stdin.write(b"q")
         assert host.wait(timeout=5) == 0
     assert not path.exists() and not lock.exists()
+
+    if sys.platform.startswith("linux"):
+        with socket.socket(socket.AF_UNIX) as occupant:
+            occupant.bind("\0" + str(path))
+            collision = subprocess.run(args, capture_output=True, timeout=5)
+            assert collision.returncode and not path.exists() and not lock.exists()
 
     # With no X lock, an occupied filesystem entry must still survive startup.
     with path.open("xb") as occupant:

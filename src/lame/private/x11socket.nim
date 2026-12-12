@@ -69,7 +69,7 @@ proc reserveDisplay*(number: int): DisplayLock {.lameRaises.} =
   DisplayLock(path: path, dev: info.st_dev, ino: info.st_ino)
 
 proc listenOnDisplay*(number: int): DisplaySocket {.lameRaises.} =
-  openExclusiveSocket("/tmp/.X11-unix/X" & $number)
+  openX11Socket("/tmp/.X11-unix/X" & $number)
 
 proc close*(lock: DisplayLock) =
   lock[].release()
