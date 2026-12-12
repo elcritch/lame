@@ -1,0 +1,77 @@
+## Serve X11 and report the entire software output to the integration harness.
+import std/[os, strutils]
+when defined(nimony):
+  import std/syncio
+  import lame/private/posixcompat
+  {.feature: "assumeSync".}
+else:
+  import std/posix
+  import lame/private/errors
+import lame/[server, transport, wire]
+import ../fixtures/localclient
+include ../../src/lame/private/errorpragmas
+
+proc mapBackdrop(peer: Transport, display: DisplayServer) {.lameRaises.} =
+  let globals = peer.discover(display)
+  for (name, id) in [
+    ("wl_compositor", 4'u32),
+    ("xdg_wm_base", 5'u32),
+    ("wp_single_pixel_buffer_manager_v1", 6'u32),
+    ("wp_viewporter", 7'u32),
+  ]:
+    peer.bindGlobal(globals.globalId(name), name, id)
+  peer.request(4, 0, [8'u32]) # wl_surface
+  peer.request(5, 2, [9'u32, 8]) # xdg_surface
+  peer.request(9, 1, [10'u32]) # xdg_toplevel
+  peer.request(8, 6)
+  peer.exchange(display)
+  discard peer.event(10, 0)
+  let configure = peer.event(9, 0)
+  var pos = HeaderSize
+  peer.request(9, 4, [configure.readUint(pos)])
+  peer.request(7, 1, [11'u32, 8])
+  peer.request(11, 2, [12'u32, 12]) # Scale the blue Wayland pixel to the output.
+  peer.request(6, 1, [12'u32, 0, 0, high(uint32), high(uint32)])
+  peer.request(8, 1, [12'u32, 0, 0])
+  peer.request(8, 6)
+  peer.exchange(display)
+
+proc main() {.lameRaises.} =
+  let display = newDisplayServer(paramStr(1), 12, 12, experimentalXdgShell = true)
+  defer:
+    display.close()
+  var number = 0
+  when defined(nimony):
+    type NumberError = ErrorCode
+  else:
+    type NumberError = ValueError
+  try:
+    number = parseInt(paramStr(2))
+  except NumberError:
+    quit 1
+  display.listenX11(number)
+  let backdrop = connectClient(paramStr(1))
+  defer:
+    backdrop.close()
+  backdrop.mapBackdrop(display)
+  echo "ready"
+  stdout.flushFile()
+  var control = TPollfd(fd: 0, events: POLLIN)
+  while true:
+    display.step(-1, wakeFd = 0)
+    if poll(addr control, Tnfds(1), 0) > 0:
+      var cmd = default(char)
+      proc read(fd: cint, dest: pointer, n: int): int {.importc, header: "<unistd.h>".}
+      if read(0, addr cmd, 1) != 1 or cmd == 'q':
+        break
+      let frame = display.compose()
+      var pixels = ""
+      for pixel in frame.pixels:
+        pixels.add($pixel & " ")
+      echo pixels
+      stdout.flushFile()
+
+try:
+  main()
+except LameError as err:
+  quit err.msg, 1

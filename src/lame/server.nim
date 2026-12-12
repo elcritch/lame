@@ -19,6 +19,8 @@ import
   ]
 import ./[input, shm, transport]
 from ./wire import WireFixed
+when defined(lameNativeX11):
+  import ./private/x11
 import ./private/textinput
 from ./private/xdgshell import Rect, intersect
 
@@ -33,6 +35,8 @@ export TextInputUpdate, TextInputBatch
 
 type
   DisplayServer* = ref object
+    when defined(lameNativeX11):
+      nativeX11: X11Server
     endpoint: DisplaySocket
     scene: Scene
     seat: Seat
@@ -203,12 +207,22 @@ proc updateInputMethod(server: DisplayServer) =
     else:
       server.scene.deliverVirtualKeyboard(seat, server.clients, events[i])
 
+when defined(lameNativeX11):
+  proc listenX11*(server: DisplayServer, displayNumber: int) {.lameRaises.} =
+    ## Start the experimental local X11 listener. Configure the renderer first.
+    if server.endpoint.fd < 0 or server.stepping or server.nativeX11 != nil:
+      failWire("enable X11 once on an idle, open display")
+    server.nativeX11 = openX11(displayNumber)
+
 proc close*(server: DisplayServer) =
   ## Disconnects clients, removes the listening socket and releases renderer
   ## resources. The host may release its renderer context after this returns.
   ## Safe to call again, including from the frame observer during dispatch.
   if server == nil or server.endpoint.fd < 0:
     return
+  when defined(lameNativeX11):
+    server.nativeX11.close(server.scene)
+    server.nativeX11 = nil
   server.endpoint.close()
   for i in 0 ..< server.clients.len:
     server.clients[i].close()
@@ -480,11 +494,17 @@ proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.}
   polls[0] = TPollfd(fd: server.endpoint.fd, events: POLLIN)
   if wakeCount != 0:
     polls[polls.len - 1] = TPollfd(fd: wakeFd, events: POLLIN)
+  when defined(lameNativeX11):
+    if server.nativeX11 != nil:
+      server.nativeX11.pollInterests(polls)
   var timeout = timeoutMs
   let now = getMonoTime()
   let retryIn = server.retryAcceptAt - now
   if retryIn.inNanoseconds > 0:
     polls[0].fd = -1
+    when defined(lameNativeX11):
+      if server.nativeX11 != nil:
+        polls[polls.len - 2].fd = -1
     let retryMs = int32(retryIn.inMilliseconds + 1)
     if timeout < 0 or retryMs < timeout:
       timeout = retryMs
@@ -522,6 +542,12 @@ proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.}
     if not keep:
       c.close()
       server.clients.delete(i)
+  when defined(lameNativeX11):
+    if server.nativeX11 != nil and
+        not server.nativeX11.dispatchX11(
+          server.scene, polls[polls.len - 2].revents, polls[polls.len - 1].revents
+        ):
+      server.retryAcceptAt = getMonoTime() + initDuration(milliseconds = 100)
   if (polls[0].revents and POLLIN) != 0:
     server.acceptClients()
   server.updateOutputCapture()
@@ -1122,6 +1148,9 @@ proc setRenderer*(server: DisplayServer, renderer: Renderer) {.lameRaises.} =
   ## Replacing the backend releases any cursor theme uploaded to it.
   if server.endpoint.fd < 0 or server.stepping or server.nextClient != 0:
     failWire("set the renderer before accepting clients")
+  when defined(lameNativeX11):
+    if server.nativeX11 != nil:
+      failWire("set the renderer before enabling X11")
   server.scene.detachRenderer()
   server.scene.renderer = renderer
 
