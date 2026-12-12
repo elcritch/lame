@@ -9,6 +9,7 @@ type
     windowBand
     topBand
     overlayBand
+    inputPopupBand
 
   LayerKeyboard* = enum
     keyboardNone

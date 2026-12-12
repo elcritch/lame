@@ -3379,6 +3379,14 @@ proc readEdit(peer: Transport, text: string, serial: uint32) {.lameRaises.} =
   pos = HeaderSize
   check peer.takeTextEvent(5).readUint(pos) == serial
 
+proc expectPopupRectangle(
+    peer: Transport, popup: uint32, x, y, width, height: int32
+) {.lameRaises.} =
+  let bytes = peer.event(popup, 0)
+  var pos = HeaderSize
+  for expected in [x, y, width, height]:
+    check cast[int32](bytes.readUint(pos)) == expected
+
 suite "Trusted Wayland input method":
   test "only a private peer can bind the manager and only one method owns the seat":
     withSeat(display, path):
@@ -3411,6 +3419,158 @@ suite "Trusted Wayland input method":
       discard ime.event(1, 1)
       pos = HeaderSize
       check ime.event(2, 1).readUint(pos) == textInputGlobal
+
+  test "places candidate popups at the committed caret and keeps keyboard focus on the field":
+    withSeatOutput(display, path, 100, 80, true):
+      const
+        appColor = 0xff224466'u32
+        popupColor = 0xffff0000'u32
+        popup = 8'u32
+        popupSurface = 7'u32
+      let caps = SeatPointer or SeatKeyboard
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
+      let ime = display.connectInputMethod()
+      defer:
+        ime.close()
+      let globals = ime.discover(display)
+      ime.bindInputMethod(display, globals)
+      discard ime.event(2, 0)
+      ime.bindGlobal(globals.globalId("wl_compositor"), "wl_compositor", 6)
+      ime.request(6, 0, [popupSurface])
+      ime.request(imeObject, 4, [popup, popupSurface])
+      ime.bindGlobal(globals.globalId("wp_viewporter"), "wp_viewporter", 9)
+      ime.request(9, 1, [10'u32, popupSurface])
+      ime.request(10, 2, [24'u32, 12])
+      const pixelManager = "wp_single_pixel_buffer_manager_v1"
+      ime.bindGlobal(globals.globalId(pixelManager), pixelManager, 11)
+      ime.request(11, 1, [12'u32, high(uint32), 0, 0, high(uint32)])
+      ime.request(popupSurface, 1, [12'u32, 0, 0])
+      ime.request(popupSurface, 6)
+      ime.request(imeSeat, 0, [pointerId])
+      ime.exchange(display)
+      discard ime.event(12, 0)
+      check display.pixel(0, 0) == 0
+
+      let app = connectClient(path)
+      defer:
+        app.close()
+      app.mapWindow(display, 100, caps, 80, appColor, bindTextInput = true)
+      display.installKeymap()
+      app.receive(display)
+      app.readKeymap()
+      display.sendInput(point(pointerEnter, 2, 2))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      app.receive(display)
+      discard app.takeTextEvent(0)
+      app.request(16, 1)
+      app.request(16, 6, [10'u32, 10, 2, 5])
+      app.request(16, 7)
+      app.exchange(display)
+      ime.receive(display)
+      discard ime.event(imeObject, 0)
+      ime.expectPopupRectangle(popup, 0, -5, 2, 5)
+      discard ime.event(imeObject, 3)
+      discard ime.event(imeObject, 5)
+      check display.pixel(10, 14) == appColor
+      check display.pixel(10, 15) == popupColor
+      display.sendInput(point(pointerMotion, 11, 16))
+      display.click(1)
+      display.click(0)
+      ime.receive(display)
+      let events = ime.seatEvents()
+      check events.pointerEnter == popupSurface and events.buttons == 2
+      check display.textInputUpdate().generation != 0
+
+      app.request(16, 6, [96'u32, 70, 2, 5])
+      app.exchange(display)
+      check display.pixel(10, 15) == popupColor
+      app.request(16, 7)
+      app.exchange(display)
+      ime.receive(display)
+      ime.expectPopupRectangle(popup, 20, 12, 2, 5)
+      discard ime.event(imeObject, 3)
+      discard ime.event(imeObject, 5)
+      discard ime.seatEvents()
+      check display.pixel(10, 15) == appColor
+      check display.pixel(76, 58) == popupColor
+      check display.pixel(99, 69) == popupColor
+      check display.pixel(96, 70) == appColor
+
+      # A method may need the rectangle before it draws its first buffer.
+      ime.request(6, 0, [14'u32])
+      ime.request(imeObject, 4, [15'u32, 14])
+      ime.exchange(display)
+      ime.expectPopupRectangle(15, 0, -5, 2, 5)
+      ime.request(14, 1, [12'u32, 0, 0])
+      ime.request(14, 6)
+      ime.exchange(display)
+      discard ime.event(12, 0)
+      check display.pixel(96, 75) == popupColor
+      ime.request(15, 0)
+      ime.request(14, 0)
+      ime.exchange(display)
+      discard ime.event(1, 1)
+      discard ime.event(1, 1)
+      check display.pixel(96, 75) == appColor
+      check display.pixel(76, 58) == popupColor
+
+      # Acknowledging a move changes the caret's output without a text-input commit.
+      let secondary = display.addOutput(200, 160, x = -100, scale = 240)
+      let window = display.managedWindows()[0]
+      check display.placeWindow(window.id, Rect(x: -100, width: 100, height: 80))
+      app.receive(display)
+      var configure = 0'u32
+      while app.peekHeader().isSome:
+        let h = app.peekHeader().get()
+        let bytes = app.event(h.objectId, h.opcode)
+        if h.objectId == shell and h.opcode == 0:
+          var pos = HeaderSize
+          configure = bytes.readUint(pos)
+      check configure != 0
+      app.request(shell, 4, [configure])
+      app.request(core, 6)
+      app.exchange(display)
+      check display.pixel(76, 58) == 0
+      let frame = display.compose(secondary)
+      check frame.pixels[116 * 200 + 152] == popupColor
+      check frame.pixels[140 * 200 + 192] == appColor
+
+      app.request(16, 2)
+      app.request(16, 7)
+      app.exchange(display)
+      check display.compose(secondary).pixels[116 * 200 + 152] == appColor
+      app.request(16, 1)
+      app.request(16, 7)
+      app.exchange(display)
+      check display.compose(secondary).pixels[0] == popupColor
+      ime.request(imeObject, 6)
+      ime.exchange(display)
+      check display.compose(secondary).pixels[0] == appColor
+      # Destroying the method also destroys its popup role object.
+      ime.request(popupSurface, 0)
+      ime.exchange(display)
+      check display.clientCount() == 2
+
+  test "rejects assigning a second popup role or destroying its surface first":
+    for duplicate in [true, false]:
+      withSeat(display, path):
+        let ime = display.connectInputMethod()
+        defer:
+          ime.close()
+        let globals = ime.discover(display)
+        ime.bindInputMethod(display, globals)
+        discard ime.event(2, 0)
+        ime.bindGlobal(globals.globalId("wl_compositor"), "wl_compositor", 6)
+        ime.request(6, 0, [7'u32])
+        ime.request(imeObject, 4, [8'u32, 7])
+        if duplicate:
+          ime.request(imeObject, 4, [9'u32, 7])
+          ime.exchange(display)
+          ime.expectDisplayError(imeObject, 0)
+        else:
+          ime.request(7, 0)
+          ime.exchange(display)
+          ime.expectDisplayError(7, 4)
 
   test "negotiates text state and applies atomic edits only to their focus generation":
     withSeatOutput(display, path, 240, 180, true):

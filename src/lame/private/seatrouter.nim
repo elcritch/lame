@@ -183,7 +183,8 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
     else:
       nil
   if seat.popupGrabs.len > 0 and target != nil and
-      target.identity.clientId != seat.popupGrabs[0].clientId:
+      target.identity.clientId != seat.popupGrabs[0].clientId and
+      target.rootLayer().band != inputPopupBand:
     target = nil
   let constraint = scene.eligibleConstraint(seat, clients, target)
   if seat.constraint != constraint or (constraint != nil and constraint.layer != target):
@@ -432,7 +433,8 @@ proc pointerButton(
         seat.lockSelected = candidate
       elif candidate.canFocusKeyboard():
         seat.selected = candidate
-      elif seat.selected != nil and seat.selected.rootLayer().band != windowBand:
+      elif candidate.rootLayer().band != inputPopupBand and seat.selected != nil and
+          seat.selected.rootLayer().band != windowBand:
         seat.selected = nil
       refreshKeyboard(scene, seat, clients)
   elif event.state == 0 and index >= 0:

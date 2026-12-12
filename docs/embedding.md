@@ -69,8 +69,10 @@ Give the helper one end of a Unix socket pair through `WAYLAND_SOCKET`.
 LAME takes ownership of the other end when you call an attach method.
 Use `attachClipboardManager(fd)` on an input-enabled display for access
 to the clipboard and primary selection independently of focus.
-`attachInputMethod(fd)` exposes text state, editing, and keyboard grabs
-for the active text field. Session lock suspends these capabilities.
+`attachInputMethod(fd)` exposes text state, editing, keyboard grabs, and
+candidate popups for the active text field. LAME places the popup using the
+field's committed cursor rectangle, or its surface origin if the client
+omits the rectangle. Session lock suspends these capabilities.
 
 `attachSessionLocker(fd)` grants access to the lock protocol. The locker
 authenticates the user. If it exits or disconnects, LAME stays locked and

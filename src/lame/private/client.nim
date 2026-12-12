@@ -141,6 +141,7 @@ type
     subsurfaceRole
     layerShellRole
     sessionLockRole
+    inputPopupRole
 
   SizeLimits = object
     minWidth, minHeight, maxWidth, maxHeight: int32
@@ -180,6 +181,11 @@ type
       inputMethodSerial: uint32
       inputMethodSerials: TextInputSerials
       inputMethodPending: TextInputBatch
+      popupIds: seq[uint32]
+    of inputMethodPopupSurface:
+      methodId: uint32
+      candidateCore: Resource
+      lastTextRectangle: Option[TextRectangle]
     of virtualKeyboard:
       virtualKeymapProvided: bool
       virtualKeymapRevision: uint64
@@ -957,6 +963,8 @@ proc showSurface(
     let band =
       if core.role == layerShellRole:
         c.objects.getOrDefault(core.roleId).desktop.state.band
+      elif core.role == inputPopupRole:
+        inputPopupBand
       else:
         windowBand
     c.scene.show(
@@ -2889,6 +2897,67 @@ proc grabInputMethodKeyboard*(c: Client, event: InputEvent): bool =
     c.dropClient()
     false
 
+proc syncInputPopup(
+    c: Client, popup: Resource, input: TextInputObject, activated: bool
+) {.lameRaises.} =
+  let core = popup.candidateCore
+  if input == nil or c.scene.outputs.len == 0:
+    if core.layer != nil and core.layer.mapped:
+      c.hideSubsurfaces(core)
+      c.hideSurface(core)
+    popup.lastTextRectangle = default(Option[TextRectangle])
+    return
+
+  let focus = c.seat.keyboardFocus
+  let rectangle = input.update.fields.rectangle.get(TextRectangle())
+  let caret = Rect(
+    x: focus.originX + rectangle.x,
+    y: focus.originY + rectangle.y,
+    width: rectangle.width,
+    height: rectangle.height,
+  )
+  let fixed = c.scene.findOutput(focus.rootLayer().fixedOutputId)
+  let output =
+    if fixed != nil:
+      fixed
+    else:
+      c.scene.outputFor(caret)
+  let area = output.bounds()
+  # Include attached subsurfaces and surface offsets in the popup's logical size.
+  let bounds = c.surfaceBounds(core)
+  let x = clamp(caret.x, area.x, max(area.x, area.x + area.width - bounds.width))
+  let below = caret.y + caret.height
+  let roomBelow = area.y + area.height - below
+  let top =
+    if roomBelow < bounds.height and caret.y - area.y > roomBelow:
+      caret.y - bounds.height
+    else:
+      below
+  let y = clamp(top, area.y, max(area.y, area.y + area.height - bounds.height))
+  if core.hasBuffer:
+    if not core.layer.mapped:
+      c.showSurface(core, nil, nil)
+      c.updateSurfaceTree(core, ownCommit = false)
+    if core.layer.fixedOutputId != output.id:
+      core.layer.fixedOutputId = output.id
+      c.scene.markChanged()
+    c.scene.moveWindow(core.layer, x, y)
+
+  if input.update.fields.rectangle.isSome:
+    let relative = TextRectangle(
+      x: int32(clamp(caret.x - x + bounds.x, int64(low(int32)), int64(high(int32)))),
+      y: int32(clamp(caret.y - y + bounds.y, int64(low(int32)), int64(high(int32)))),
+      width: rectangle.width,
+      height: rectangle.height,
+    )
+    if activated or popup.lastTextRectangle != some(relative):
+      c.send encodeZwpInputPopupSurfaceV2TextInputRectangle(
+        popup.id, relative.x, relative.y, relative.width, relative.height
+      )
+      popup.lastTextRectangle = some(relative)
+  else:
+    popup.lastTextRectangle = default(Option[TextRectangle])
+
 proc syncInputMethod*(c: Client, input: TextInputObject) =
   let ime = c.activeInputMethod
   if c.closing or ime == nil:
@@ -2907,13 +2976,15 @@ proc syncInputMethod*(c: Client, input: TextInputObject) =
       c.send encodeZwpInputMethodV2Deactivate(ime.id)
       c.send encodeZwpInputMethodV2Done(ime.id)
       ime.inputMethodSerials.record(TextInputUpdate())
-    if update.generation == 0:
-      return
-    let activated = ime.inputMethodGeneration != update.generation
-    if not activated and ime.inputMethodSerial == update.serial:
-      return
+    let activated =
+      update.generation != 0 and ime.inputMethodGeneration != update.generation
     if activated:
       c.send encodeZwpInputMethodV2Activate(ime.id)
+    for i in 0 ..< ime.popupIds.len:
+      c.syncInputPopup(c.lookup(ime.popupIds[i]), input, activated)
+    if update.generation == 0 or
+        (not activated and ime.inputMethodSerial == update.serial):
+      return
     let fields = update.fields
     if fields.surrounding.isSome:
       let surrounding = fields.surrounding.get()
@@ -4456,6 +4527,14 @@ proc handleInputMethodManager(
     discard packet.decode(decodeZwpInputMethodManagerV2Destroy)
     c.retire(manager.id)
 
+proc retireInputPopup(c: Client, popup: Resource) {.lameRaises.} =
+  let core = popup.candidateCore
+  if core != nil:
+    c.hideSubsurfaces(core)
+    c.hideSurface(core)
+    core.roleId = 0
+  c.retire(popup.id)
+
 proc handleInputMethod(
     c: Client, ime: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
@@ -4497,7 +4576,16 @@ proc handleInputMethod(
         )
   of "get_input_popup_surface":
     let req = packet.decode(decodeZwpInputMethodV2GetInputPopupSurface)
-    discard c.register(req.id, inputMethodPopupSurface)
+    let popup = c.register(req.id, inputMethodPopupSurface)
+    popup.methodId = ime.id
+    ime.popupIds.add(popup.id)
+    if owned:
+      let core = c.nullable(req.surface, surface)
+      if core == nil or core.role != noRole or core.xdgSurfaceId != 0:
+        fail(ime.id, 0, "input popup requires a wl_surface without a role")
+      core.role = inputPopupRole
+      core.roleId = popup.id
+      popup.candidateCore = core
   of "grab_keyboard":
     let req = packet.decode(decodeZwpInputMethodV2GrabKeyboard)
     let grab = c.register(req.keyboard, inputMethodKeyboardGrab)
@@ -4513,6 +4601,8 @@ proc handleInputMethod(
       c.sendInputMethodKeyboard(c.seat.modifiers)
   else:
     discard packet.decode(decodeZwpInputMethodV2Destroy)
+    for i in 0 ..< ime.popupIds.len:
+      c.retireInputPopup(c.lookup(ime.popupIds[i]))
     if owned:
       c.seat.inputMethodClient = 0
       c.endInputMethodGrab()
@@ -4744,8 +4834,10 @@ proc handleSurface(
     resource.pendingFrames.add(id)
   of "destroy":
     discard packet.decode(decodeWlSurfaceDestroy)
-    if resource.xdgSurfaceId != 0 or resource.subsurfaceId != 0 or
-        (resource.role in {layerShellRole, sessionLockRole} and resource.roleId != 0):
+    if resource.xdgSurfaceId != 0 or resource.subsurfaceId != 0 or (
+      resource.role in {layerShellRole, sessionLockRole, inputPopupRole} and
+      resource.roleId != 0
+    ):
       fail(resource.id, WlDefunctRole, "destroy role objects before wl_surface")
     let constraint = resource.pointerConstraint
     if constraint != nil:
@@ -5785,7 +5877,9 @@ proc dispatch(
     c.retire(resource.id)
   of inputMethodPopupSurface:
     discard packet.decode(decodeZwpInputPopupSurfaceV2Destroy)
-    c.retire(resource.id)
+    let ime = c.lookup(resource.methodId)
+    ime.popupIds.delete(ime.popupIds.find(resource.id))
+    c.retireInputPopup(resource)
   of virtualKeyboardManager:
     let req = packet.decode(decodeZwpVirtualKeyboardManagerV1CreateVirtualKeyboard)
     if c.nullable(req.seat, inputSeat) == nil:

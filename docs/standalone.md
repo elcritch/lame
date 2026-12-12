@@ -84,8 +84,9 @@ Helper launching requires FreeBSD or Linux with glibc 2.34 or later.
 - Use `--input-method` with a helper that supports `zwp_input_method_v2` and
   `zwp_virtual_keyboard_v1`. Repeat `--input-method-arg` to pass arguments.
   The helper gets the active text field's state and can compose text or
-  forward keys through its virtual keyboard. Candidate popup placement is
-  still pending.
+  forward keys through its virtual keyboard. Its candidate popup follows
+  the active text field's cursor rectangle and can move above the caret near
+  the bottom of a display. Clicking a candidate keeps the text field focused.
 - Use `--session-locker` with an `ext-session-lock-v1` locker that authenticates
   the user. Pass its arguments with `--locker-arg`. Send SIGUSR1 to the
   compositor to launch the locker or replace one that exited. Add

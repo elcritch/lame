@@ -186,7 +186,10 @@ proc updateInputMethod(server: DisplayServer) =
   if seat.inputMethodClient != 0:
     for i in 0 ..< server.clients.len:
       if server.clients[i].connected(seat.inputMethodClient):
+        let previousRevision = server.scene.revision
         server.clients[i].syncInputMethod(input)
+        if previousRevision != server.scene.revision:
+          refreshInput(server.scene, seat, server.clients)
         break
   if seat.virtualKeyboardGrabSerial != 0 and (
     seat.inputMethodGrabGeneration == 0 or
@@ -719,6 +722,7 @@ proc validateOutputMode(
 proc syncOutputLayout(server: DisplayServer) =
   if server.seat != nil:
     refreshInput(server.scene, server.seat, server.clients)
+    server.updateInputMethod()
   for i in 0 ..< server.clients.len:
     server.clients[i].syncSurfaceOutputs(allSurfaces = true)
 
