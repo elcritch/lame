@@ -24,11 +24,15 @@ jobs:
             build-essential ca-certificates curl xz-utils pkg-config \
             libseat-dev libdrm-dev libinput-dev libxkbcommon-dev \
             libgbm-dev libegl-dev libgles-dev libxcursor-dev libglib2.0-dev libpng-dev \
-            libpipewire-0.3-dev foot fonts-dejavu-core
+            libpipewire-0.3-dev libx11-dev foot fonts-dejavu-core
       - name: Install Nimony
         run: sh tools/install-ci-nimony.sh "$RUNNER_TEMP/nimony-toolchain"
       - name: Build and test
         run: NIMONY="$RUNNER_TEMP/nimony-toolchain/nimony/bin/nimony" sh tools/check-nimony.sh
+      - name: Exercise the experimental native X11 listener
+        run: |
+          if [ ! -d /tmp/.X11-unix ]; then sudo install -d -m 1777 /tmp/.X11-unix; fi
+          NIMONY="$RUNNER_TEMP/nimony-toolchain/nimony/bin/nimony" sh tools/check-x11.sh
       - name: Replay the Atlas lock and test the external manager
         env:
           NIMONY: ${{ runner.temp }}/nimony-toolchain/nimony/bin/nimony

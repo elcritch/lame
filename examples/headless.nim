@@ -2,6 +2,12 @@
 
 import std/[monotimes, os, times, volatile]
 import lame/server
+when defined(lameNativeX11):
+  from std/strutils import parseInt
+  when defined(nimony):
+    type DisplayNumberError = ErrorCode
+  else:
+    type DisplayNumberError = ValueError
 when defined(lameWindowManager):
   import lame/windowmanager
 
@@ -20,6 +26,8 @@ proc stop(signal: cint) {.noconv.} =
 
 proc main() {.lameRaises.} =
   var path = ""
+  when defined(lameNativeX11):
+    var x11Number = -1
   var managerPath = ""
   var xdgShell = false
   var i = 1
@@ -27,6 +35,19 @@ proc main() {.lameRaises.} =
     let arg = paramStr(i)
     if arg == "--xdg-shell":
       xdgShell = true
+    elif arg == "--x11-display":
+      when defined(lameNativeX11):
+        inc i
+        if x11Number >= 0 or i > paramCount():
+          quit "Specify one X11 display number.", 1
+        try:
+          x11Number = parseInt(paramStr(i))
+        except DisplayNumberError:
+          quit "Expected a numeric X11 display.", 1
+        if x11Number < 0:
+          quit "Expected a nonnegative X11 display number.", 1
+      else:
+        quit "Build with -d:lameNativeX11 to enable native X11.", 1
     elif arg == "--window-manager-socket":
       when defined(lameWindowManager):
         inc i
@@ -55,6 +76,10 @@ proc main() {.lameRaises.} =
   )
   defer:
     display.close()
+  when defined(lameNativeX11):
+    if x11Number >= 0:
+      display.listenX11(x11Number)
+      echo "DISPLAY=:", x11Number
   when defined(lameWindowManager):
     let manager: WindowManagerHost =
       if managerPath.len == 0:

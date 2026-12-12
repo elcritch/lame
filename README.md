@@ -35,6 +35,9 @@ socket path, the server listens at `$XDG_RUNTIME_DIR/wayland-nim-test`.
 Ctrl+C shuts it down and removes the socket. The reusable `.lock` file stays
 in the runtime directory.
 
+For an opt-in Xlib client on the same display, see the
+[experimental native X11 listener](docs/native-x11.md).
+
 You can also build the headless server with Nim 2.2.12 or later.
 
 ```sh

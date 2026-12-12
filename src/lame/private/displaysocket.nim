@@ -111,26 +111,19 @@ proc removeStaleSocket(path: string, address: var UnixAddress) {.lameRaises.} =
   if unlink(nativePath.cPath) < 0:
     failOs(osLastError(), path)
 
-proc openDisplaySocket*(path: string): DisplaySocket {.lameRaises.} =
+proc newEndpoint(path: string): DisplaySocket {.lameRaises.} =
   const invalidPath = "expected an absolute path that fits in a Unix socket address"
   if not path.isAbsolute:
     failWire(invalidPath)
-  let endpoint =
-    DisplaySocket(address: makeUnixAddress(path, invalidPath), socketFd: -1, lockFd: -1)
-  var opened = false
-  defer:
-    if not opened:
-      endpoint.close()
-  var lockPath = path & ".lock"
-  let lockFd = systemPosix.open(
-    lockPath.cPath, O_RDWR or O_CREAT or O_CLOEXEC or noFollow, Mode(0o600)
-  )
-  if lockFd < 0:
-    failOs(osLastError(), path & ".lock")
-  endpoint.lockFd = lockFd
-  if flock(lockFd, lockExclusive or lockNonblocking) < 0:
-    failOs(osLastError(), path & ".lock")
-  removeStaleSocket(path, endpoint.address)
+  DisplaySocket(address: makeUnixAddress(path, invalidPath), socketFd: -1, lockFd: -1)
+
+proc chmodSocket(
+  path: cstring, mode: Mode
+): cint {.importc: "chmod", header: "<sys/stat.h>".}
+
+proc bindEndpoint(
+    endpoint: DisplaySocket, path: string, ownerOnly = false
+) {.lameRaises.} =
   let socket = streamSocket()
   endpoint.socketFd = cint(socket)
   setNonblocking(socket)
@@ -145,7 +138,39 @@ proc openDisplaySocket*(path: string): DisplaySocket {.lameRaises.} =
   endpoint.device = info.st_dev
   endpoint.inode = info.st_ino
   endpoint.bound = true
+  if ownerOnly:
+    if chmodSocket(nativePath.cPath, Mode(0o600)) < 0:
+      failOs(osLastError(), path)
   if systemPosix.listen(socket, 32) < 0:
     failOs(osLastError(), path)
+
+proc openExclusiveSocket*(path: string): DisplaySocket {.lameRaises.} =
+  ## The caller reserves the display name. Refuse every existing socket path.
+  let endpoint = newEndpoint(path)
+  var opened = false
+  defer:
+    if not opened:
+      endpoint.close()
+  endpoint.bindEndpoint(path, ownerOnly = true)
+  opened = true
+  result = endpoint
+
+proc openDisplaySocket*(path: string): DisplaySocket {.lameRaises.} =
+  let endpoint = newEndpoint(path)
+  var opened = false
+  defer:
+    if not opened:
+      endpoint.close()
+  var lockPath = path & ".lock"
+  let lockFd = systemPosix.open(
+    lockPath.cPath, O_RDWR or O_CREAT or O_CLOEXEC or noFollow, Mode(0o600)
+  )
+  if lockFd < 0:
+    failOs(osLastError(), path & ".lock")
+  endpoint.lockFd = lockFd
+  if flock(lockFd, lockExclusive or lockNonblocking) < 0:
+    failOs(osLastError(), path & ".lock")
+  removeStaleSocket(path, endpoint.address)
+  endpoint.bindEndpoint(path)
   opened = true
   result = endpoint
