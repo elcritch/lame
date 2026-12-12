@@ -66,6 +66,6 @@ stream. The FigDraw helper renders the consent panel. The compositor
 handles local input, approval, and captured pixels. See the
 [portal guide](docs/portals.md) for setup.
 
-The library and external tiler support multiple logical outputs. The
-standalone host currently drives one scanout, and ScreenCast shares the
-primary monitor. The input method still needs candidate popup placement.
+The external tiler arranges windows per logical output. ScreenCast shares the
+primary monitor. See the [standalone guide](docs/standalone.md) for DRM
+connector selection and input-method setup.
