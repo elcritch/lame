@@ -28,9 +28,9 @@ Choose an unused absolute socket path in a directory you own with mode
 vncviewer -ViewOnly -Shared "$XDG_RUNTIME_DIR/lame-desktop.rfb"
 ```
 
-The mirror reads completed DRM page flips at the physical output resolution,
-including the cursor. It needs a monotonic presentation clock and reads
-frames only while viewers are connected. A viewer may see black while
+The mirror reads completed DRM page flips from the primary output at its
+physical resolution, including the cursor. It needs a monotonic presentation
+clock and reads frames only while viewers are connected. A viewer may see black while
 waiting for a flip or when the output is unavailable. Viewers that support
 desktop resizing follow mode changes.
 

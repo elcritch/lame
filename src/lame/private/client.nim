@@ -4105,13 +4105,23 @@ func activeCursor(c: Client): Resource =
       return core
   nil
 
-func hasPendingFrames*(c: Client): bool =
+func frameVisible(c: Client, core: Resource, output: DisplayOutput): bool =
+  c.scene.visibleOnOutput(core.layer, output) and
+    (output == nil or core.layer.intersectsOutput(output))
+
+func frameCursor(c: Client, output: DisplayOutput): Resource =
+  if output == nil or c.scene.cursorOutput() == output:
+    c.activeCursor()
+  else:
+    nil
+
+func hasPendingFrames*(c: Client, output: DisplayOutput): bool =
   if not c.closing:
     for i in 0 ..< c.mappedSurfaces.len:
       let core = c.mappedSurfaces[i]
-      if core.committedFrames.len != 0 and c.scene.visibleOnOutput(core.layer):
+      if core.committedFrames.len != 0 and c.frameVisible(core, output):
         return true
-    let cursor = c.activeCursor()
+    let cursor = c.frameCursor(output)
     if cursor != nil and cursor.committedFrames.len != 0:
       return true
   false
@@ -4126,14 +4136,14 @@ proc repaintFrames(c: Client, core: Resource, timeMs: uint32): bool {.lameRaises
   core.committedFrames.setLen(0)
   true
 
-proc repaint*(c: Client, timeMs: uint32): bool =
+proc repaint*(c: Client, timeMs: uint32, output: DisplayOutput): bool =
   if c.closing:
     return true
   try:
-    var queued = c.repaintFrames(c.activeCursor(), timeMs)
+    var queued = c.repaintFrames(c.frameCursor(output), timeMs)
     for i in 0 ..< c.mappedSurfaces.len:
       let core = c.mappedSurfaces[i]
-      if c.scene.visibleOnOutput(core.layer) and c.repaintFrames(core, timeMs):
+      if c.frameVisible(core, output) and c.repaintFrames(core, timeMs):
         queued = true
     if queued:
       c.transport.flush()

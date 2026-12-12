@@ -24,8 +24,7 @@ type
 func pointerBounds(scene: Scene, layer: Layer): Rect =
   let (width, height) = layer.surfaceDimensions()
   intersect(
-    Rect(x: layer.x, y: layer.y, width: width, height: height),
-    Rect(width: scene.width, height: scene.height),
+    Rect(x: layer.x, y: layer.y, width: width, height: height), scene.desktopBounds()
   )
 
 func acceptsPoint(constraint: PointerConstraint, layer: Layer, x, y: int64): bool =

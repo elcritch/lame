@@ -48,6 +48,15 @@ printf '\nBuilding standalone\n'
   --passC:"$kms_cflags" --passL:"$kms_libs" \
   -o:"$build/standalone" examples/standalone.nim
 
+printf '\nTesting standalone on two mock DRM outputs\n'
+# shellcheck disable=SC2086
+"$cc" -std=gnu17 -Wall -Wextra -Werror -DLAME_MOCK_PRIVATE_TEST $kms_cflags \
+  -c tests/kms/mock_drm.c -o "$build/mock-drm.o"
+"$nimony" c -d:release --path:src --nimcache:"$build/cache" \
+  --passC:"$kms_cflags" --passL:"$PWD/$build/mock-drm.o -Wl,--wrap=connect $kms_libs" \
+  -o:"$build/mock-standalone" examples/standalone.nim
+python3 -B tests/kms/dual_output.py "$build/mock-standalone"
+
 if pkg-config --exists $portal_packages; then
   printf '\nBuilding standalone with Screenshot portal support\n'
   "$nimony" c -d:release -d:lameScreenshotPortal --path:src --nimcache:"$build/cache" \

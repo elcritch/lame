@@ -217,37 +217,47 @@ static void test_shared_card(void) {
   puts("Shared DRM card claims, flip routing, drain, and independent recovery passed.");
 }
 
-static void check_cloned_routes(int fd) {
+static void check_routes(int fd, bool split) {
   drmModeRes *resources = drmModeGetResources(fd);
   assert(resources && resources->count_connectors == 2);
   for (int i = 0; i < resources->count_connectors; i++) {
     drmModeConnector *connector = drmModeGetConnectorCurrent(fd, resources->connectors[i]);
     assert(connector && connector->encoder_id);
     drmModeEncoder *encoder = drmModeGetEncoder(fd, connector->encoder_id);
-    assert(encoder && encoder->crtc_id == resources->crtcs[0]);
+    // DP-4 acquired the first CRTC, DP-3 gets the spare when independently requested.
+    assert(encoder && encoder->crtc_id == resources->crtcs[split ? 1 - i : 0]);
     drmModeFreeEncoder(encoder);
     drmModeFreeConnector(connector);
   }
   drmModeFreeResources(resources);
 }
 
-static void test_cloned_output(void) {
+static void test_cloned_output(bool split) {
   assert(setenv("LAME_MOCK_MULTI_OUTPUT", "1", 1) == 0);
   assert(setenv("LAME_MOCK_CLONED_OUTPUTS", "1", 1) == 0);
   struct libseat *seat = libseat_open_seat(NULL, NULL);
   int fd;
   int device = libseat_open_device(seat, "/dev/null", &fd);
   assert(device >= 0);
-  struct lame_output_card *card = lame_output_card_create(fd);
+  const char *names[] = {"DP-4", "DP-3"};
+  struct lame_output_card *card = lame_output_card_create_for_connectors(fd, names, split ? 2 : 1);
   assert(card);
   struct lame_output *output = lame_output_open(card, "DP-4", "", NULL, true, false, false);
   assert(output);
   assert(lame_output_set_power(output, false, false) == 0);
-  assert(!lame_output_open(card, "DP-3", "", NULL, true, false, false) && errno == ENODEV);
+  struct lame_output *other = lame_output_open(card, "DP-3", "", NULL, true, false, false);
+  if (split)
+    assert(other);
+  else
+    assert(!other && errno == ENODEV);
   assert(lame_output_set_power(output, true, false) == 0);
-  check_cloned_routes(fd);
+  check_routes(fd, split);
+  if (other) {
+    assert(lame_output_release(other, true, true, false) == 0);
+    lame_output_destroy(other);
+  }
   assert(lame_output_release(output, true, true, false) == 0);
-  check_cloned_routes(fd);
+  check_routes(fd, false);
   lame_output_destroy(output);
   assert(libseat_close_device(seat, device) == 0);
   assert(close(fd) == 0);
@@ -255,11 +265,12 @@ static void test_cloned_output(void) {
   assert(libseat_close_seat(seat) == 0);
   assert(unsetenv("LAME_MOCK_CLONED_OUTPUTS") == 0);
   assert(unsetenv("LAME_MOCK_MULTI_OUTPUT") == 0);
-  puts("Single-output clone routing and restoration passed.");
+  puts("Clone routing and restoration passed.");
 }
 
 int main(void) {
   test_live_session();
   test_shared_card();
-  test_cloned_output();
+  test_cloned_output(false);
+  test_cloned_output(true);
 }

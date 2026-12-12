@@ -5,7 +5,7 @@ for the Nim unit tests and the local macOS display test.
 
 ## Linux and FreeBSD CI
 
-Install Nimony 0.6.4 and the [DRM/KMS development files](standalone.md#build-and-start).
+Install Nimony 0.6.4, Python 3, and the [DRM/KMS development files](standalone.md#build-and-start).
 With GLib and libpng installed, the script builds the Screenshot fixtures.
 Add the PipeWire development files to build the ScreenCast fixtures too.
 
@@ -104,8 +104,11 @@ python3 -B tests/real-apps/browser.py --nested build/lame-nested \
 ## DRM/KMS
 
 `tools/check-nimony.sh` runs the KMS lifecycle, damage, and lock tests with
-mock DRM and seat interfaces. It also builds a GPU renderer test for a
-host with a GBM/EGL render device. The benchmark reports median and p95
+mock DRM and seat interfaces. Its two-monitor test maps a fullscreen Wayland
+window on each connector, checks the scanout colors, holds one page flip
+during lock confirmation, and unplugs and reconnects the primary monitor.
+It also builds a GPU renderer test for a host with a GBM/EGL render device.
+The benchmark reports median and p95
 4K redraw, shared-memory texture upload, and DMA-BUF copy times.
 
 ```sh

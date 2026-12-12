@@ -41,6 +41,10 @@ struct lame_input_event {
 
 struct lame_session *lame_session_create(const char *card, const char *connector,
                                          const char *mode);
+/* Add named connectors before start. Output indices follow registration order,
+ * with the connector passed to create at index zero. */
+int lame_session_add_connector(struct lame_session *session, const char *name);
+void lame_session_set_pointer_bounds(struct lame_session *session, uint32_t width, uint32_t height);
 int lame_session_add_input(struct lame_session *session, const char *path);
 int lame_session_start(struct lame_session *session, uint32_t *width, uint32_t *height,
                        const volatile sig_atomic_t *stopping);
@@ -64,7 +68,25 @@ int lame_session_read_capture(struct lame_session *session, bool drawing, uint32
 int lame_session_presentation_clock(const struct lame_session *session);
 int lame_session_presentation_pending(const struct lame_session *session);
 int lame_session_take_presentation(struct lame_session *session, struct lame_presentation_sample *sample);
+
+uint64_t lame_session_output_epoch_at(const struct lame_session *session, unsigned index);
+int lame_session_connected_at(const struct lame_session *session, unsigned index);
+void lame_session_mode_at(const struct lame_session *session, unsigned index,
+                          uint32_t *width, uint32_t *height, uint32_t *refresh_mhz);
+int lame_session_take_flip_at(struct lame_session *session, unsigned index);
+uint64_t lame_session_take_lock_frame_at(struct lame_session *session, unsigned index);
+int lame_session_can_present_at(const struct lame_session *session, unsigned index);
+int lame_session_capture_available_at(const struct lame_session *session, unsigned index);
+int lame_session_read_capture_at(struct lame_session *session, unsigned index, bool drawing, uint32_t *pixels);
+int lame_session_presentation_pending_at(const struct lame_session *session, unsigned index);
+int lame_session_take_presentation_at(struct lame_session *session, unsigned index,
+                                      struct lame_presentation_sample *sample);
+int lame_session_present_cursor_at(struct lame_session *session, unsigned index, const uint32_t *pixels,
+                                   int cursor_x, int cursor_y, const struct lame_cursor_overlay *cursor);
 #ifdef LAME_GPU
+int lame_session_begin_gpu_at(struct lame_session *session, unsigned index, struct lame_damage *damage,
+                              int cursor_x, int cursor_y);
+int lame_session_present_gpu_at(struct lame_session *session, unsigned index);
 struct lame_renderer *lame_session_renderer(const struct lame_session *session);
 int lame_session_begin_gpu(struct lame_session *session, struct lame_damage *damage,
                            int cursor_x, int cursor_y);

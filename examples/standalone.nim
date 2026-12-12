@@ -1,4 +1,4 @@
-## Run LAME on one DRM/KMS output with libseat-managed display and input devices.
+## Run LAME on DRM/KMS outputs with libseat-managed display and input devices.
 
 when not (defined(nimony) and (defined(linux) or defined(bsd))):
   {.error: "Build this standalone example with Nimony's C backend on Linux or BSD.".}
@@ -71,10 +71,11 @@ type
     x, y, width, height: int32
 
   Configuration = object
-    card, connector, mode, socket, outputControl: string
+    card, mode, socket, outputControl: string
     vncSocket, windowManagerSocket, screenshotPanelHelper: string
     clipboardManager, sessionLocker, inputMethod, captureHelper, portalGrim: string
-    devices, clipboardArgs, lockerArgs, inputMethodArgs, captureArgs: seq[string]
+    connectors, devices, clipboardArgs, lockerArgs, inputMethodArgs, captureArgs:
+      seq[string]
     lockOnStart, portalNative, screenCast: bool
     scale: uint32
     lockIdleSeconds: int
@@ -84,6 +85,21 @@ type
     withoutCursor: ShmFrame
     epoch, screen, stream: uint64
     mirror: bool
+
+  Scanout = object
+    id: OutputId
+    geometry: OutputGeometry
+    logicalX, physicalX: int32
+    epoch, drawnEpoch, revision, cursorRevision: uint64
+    lastFrame: MonoTime
+    damage: Rect
+    frame: ShmFrame
+    cursor: CursorOverlay
+    cursorX, cursorY: cint
+
+  OutputLayout = object
+    outputs: seq[Scanout]
+    primary: int
 
   InputState = object
     capabilities: uint32
@@ -95,6 +111,22 @@ type
 proc createSession(
   card, connector, mode: cstring
 ): nil ptr Session {.importc: "lame_session_create".}
+
+proc addConnector(
+  session: ptr Session, name: cstring
+): cint {.importc: "lame_session_add_connector".}
+
+proc connected(
+  session: ptr Session, slot: cuint
+): cint {.importc: "lame_session_connected_at".}
+
+proc takeFlip(
+  session: ptr Session, slot: cuint
+): cint {.importc: "lame_session_take_flip_at".}
+
+proc setPointerBounds(
+  session: ptr Session, width, height: uint32
+) {.importc: "lame_session_set_pointer_bounds".}
 
 proc addInput(
   session: ptr Session, path: cstring
@@ -108,10 +140,13 @@ proc closeSession(session: ptr Session): cint {.importc: "lame_session_close".}
 proc sessionError(session: ptr Session): cstring {.importc: "lame_session_error".}
 proc stepSession(session: ptr Session): cint {.importc: "lame_session_step".}
 proc generation(session: ptr Session): cuint {.importc: "lame_session_generation".}
-proc outputEpoch(session: ptr Session): uint64 {.importc: "lame_session_output_epoch".}
+proc outputEpoch(
+  session: ptr Session, slot: cuint
+): uint64 {.importc: "lame_session_output_epoch_at".}
+
 proc outputMode(
-  session: ptr Session, width, height, refreshMilliHz: var uint32
-) {.importc: "lame_session_mode".}
+  session: ptr Session, slot: cuint, width, height, refreshMilliHz: var uint32
+) {.importc: "lame_session_mode_at".}
 
 proc requestOutput(
   session: ptr Session, request: cstring
@@ -138,46 +173,52 @@ proc setLock(
 ) {.importc: "lame_session_set_lock".}
 
 proc takeLockFrame(
-  session: ptr Session
-): uint64 {.importc: "lame_session_take_lock_frame".}
+  session: ptr Session, slot: cuint
+): uint64 {.importc: "lame_session_take_lock_frame_at".}
 
-proc canPresent(session: ptr Session): cint {.importc: "lame_session_can_present".}
+proc canPresent(
+  session: ptr Session, slot: cuint
+): cint {.importc: "lame_session_can_present_at".}
+
 proc captureAvailable(
-  session: ptr Session
-): cint {.importc: "lame_session_capture_available".}
+  session: ptr Session, slot: cuint
+): cint {.importc: "lame_session_capture_available_at".}
 
 proc readCapture(
-  session: ptr Session, drawing: bool, pixels: ptr uint32
-): cint {.importc: "lame_session_read_capture".}
+  session: ptr Session, slot: cuint, drawing: bool, pixels: ptr uint32
+): cint {.importc: "lame_session_read_capture_at".}
 
 proc presentationClock(
   session: ptr Session
 ): cint {.importc: "lame_session_presentation_clock".}
 
 proc presentationPending(
-  session: ptr Session
-): cint {.importc: "lame_session_presentation_pending".}
+  session: ptr Session, slot: cuint
+): cint {.importc: "lame_session_presentation_pending_at".}
 
 proc takePresentation(
-  session: ptr Session, sample: var NativePresentation
-): cint {.importc: "lame_session_take_presentation".}
+  session: ptr Session, slot: cuint, sample: var NativePresentation
+): cint {.importc: "lame_session_take_presentation_at".}
 
 proc getRenderer(
   session: ptr Session
 ): nil ptr NativeRenderer {.importc: "lame_session_renderer".}
 
 proc beginGpu(
-  session: ptr Session, damage: var NativeDamage, cursorX, cursorY: cint
-): cint {.importc: "lame_session_begin_gpu".}
+  session: ptr Session, slot: cuint, damage: var NativeDamage, cursorX, cursorY: cint
+): cint {.importc: "lame_session_begin_gpu_at".}
 
-proc presentGpu(session: ptr Session): cint {.importc: "lame_session_present_gpu".}
+proc presentGpu(
+  session: ptr Session, slot: cuint
+): cint {.importc: "lame_session_present_gpu_at".}
 
 proc present(
   session: ptr Session,
+  slot: cuint,
   pixels: ptr uint32,
   cursorX, cursorY: cint,
   cursor: var NativeCursor,
-): cint {.importc: "lame_session_present_cursor".}
+): cint {.importc: "lame_session_present_cursor_at".}
 
 let
   capsEvent {.importc: "LAME_CAPABILITIES".}: cint
@@ -194,7 +235,7 @@ proc statDevice(
 ): cint {.importc: "stat", header: "<sys/stat.h>".}
 
 const usage =
-  "Usage: lame-standalone --drm /dev/dri/card0 [--connector DP-3] " &
+  "Usage: lame-standalone --drm /dev/dri/card0 [--connector NAME ...] " &
   "[--mode 1920x1080[@60]] [--scale 1.5] [--output-control path] [--lock-idle-seconds N] " &
   "[--input /dev/input/eventN] [--socket path] " &
   "[--clipboard-manager absolute-path] [--clipboard-arg argument] " &
@@ -261,9 +302,9 @@ proc configuration(): Configuration {.lameRaises.} =
         failWire("Specify one DRM card.")
       result.card = value
     of "--connector":
-      if result.connector.len != 0 or value.len == 0:
-        failWire("Specify one connector name.")
-      result.connector = value
+      if value.len == 0 or '\0' in value or value in result.connectors:
+        failWire("Specify a distinct name for each DRM connector.")
+      result.connectors.add(value)
     of "--mode":
       if result.mode.len != 0 or value.len == 0:
         failWire("Specify one DRM mode name.")
@@ -405,18 +446,56 @@ proc check(status: cint, session: ptr Session) {.lameRaises.} =
     let error = osLastError()
     failOs(error, session.sessionError().fromCString)
 
+func outputAt(layout: OutputLayout, x: int32, physical: bool): int =
+  # Select the column containing x, clamping to the nearest end of the desktop.
+  var best = layout.primary
+  var distance = high(int64)
+  for i in 0 ..< layout.outputs.len:
+    let output = addr layout.outputs[i]
+    if output.id != 0:
+      let left = int64(if physical: output.physicalX else: output.logicalX) * 256
+      let width =
+        if physical: output.geometry.modeWidth else: output.geometry.logicalWidth
+      let right = left + int64(width) * 256 - 1
+      let delta = max(left - int64(x), int64(x) - right)
+      if delta < distance:
+        distance = delta
+        best = i
+  best
+
+proc setLocation(
+    session: ptr Session, layout: OutputLayout, input: var InputState, x, y: int32
+) =
+  let i = layout.outputAt(x, physical = true)
+  if i >= 0:
+    let output = addr layout.outputs[i]
+    let left = output.physicalX * 256
+    input.physicalX = clamp(x, left, left + output.geometry.modeWidth * 256 - 1)
+    input.physicalY = clamp(y, 0'i32, output.geometry.modeHeight * 256 - 1)
+    let (lx, ly) =
+      output.geometry.logicalPointer(input.physicalX - left, input.physicalY)
+    input.x = WireFixed(int32(lx) + output.logicalX * 256)
+    input.y = ly
+    if input.physicalX != x or input.physicalY != y:
+      session.setPointerPosition(input.physicalX, input.physicalY)
+
 proc syncPointerPosition(
     session: ptr Session,
     display: DisplayServer,
-    geometry: OutputGeometry,
+    layout: OutputLayout,
     input: var InputState,
 ) =
-  if (input.capabilities and SeatPointer) != 0:
+  if layout.primary >= 0 and (input.capabilities and SeatPointer) != 0:
     let pointer = display.pointerState()
     if int32(input.x) != int32(pointer.x) or int32(input.y) != int32(pointer.y):
       input.x = pointer.x
       input.y = pointer.y
-      (input.physicalX, input.physicalY) = geometry.physicalPointer(input.x, input.y)
+      let i = layout.outputAt(int32(input.x), physical = false)
+      let output = addr layout.outputs[i]
+      let localX = WireFixed(int32(input.x) - output.logicalX * 256)
+      let (px, py) = output.geometry.physicalPointer(localX, input.y)
+      input.physicalX = px + output.physicalX * 256
+      input.physicalY = py
       session.setPointerPosition(input.physicalX, input.physicalY)
 
 proc sendGesture(
@@ -441,7 +520,7 @@ proc sendGesture(
 proc dispatchInput(
     session: ptr Session,
     display: DisplayServer,
-    geometry: OutputGeometry,
+    layout: OutputLayout,
     input: var InputState,
     selector: nil ptr PortalSelector = nil,
 ): bool {.lameRaises.} =
@@ -459,6 +538,12 @@ proc dispatchInput(
     received.check(session)
     if received == 0:
       break
+    let index = layout.outputAt(input.physicalX, physical = true)
+    let geometry =
+      if index >= 0:
+        layout.outputs[index].geometry
+      else:
+        display.outputGeometry()
     if event.kind != capsEvent:
       result = true
     if event.kind == capsEvent:
@@ -470,10 +555,9 @@ proc dispatchInput(
       let added = event.capabilities and not input.capabilities
       input.capabilities = event.capabilities
       if (added and SeatPointer) != 0:
-        (input.physicalX, input.physicalY) = (event.x, event.y)
-        (input.x, input.y) = geometry.logicalPointer(event.x, event.y)
+        session.setLocation(layout, input, event.x, event.y)
         display.sendInput(InputEvent(kind: pointerEnter, x: input.x, y: input.y))
-        session.syncPointerPosition(display, geometry, input)
+        session.syncPointerPosition(display, layout, input)
       if (added and SeatKeyboard) != 0:
         var size = 0'u32
         let fd = session.keymap(size)
@@ -483,12 +567,11 @@ proc dispatchInput(
         display.sendInput(InputEvent(kind: keyboardEnter))
         input.modifiers = default(array[4, uint32])
     elif event.kind == motionEvent:
-      (input.physicalX, input.physicalY) = (event.x, event.y)
-      (input.x, input.y) = geometry.logicalPointer(event.x, event.y)
+      session.setLocation(layout, input, event.x, event.y)
       route(
         InputEvent(kind: pointerMotion, motionTime: event.time, x: input.x, y: input.y)
       )
-      session.syncPointerPosition(display, geometry, input)
+      session.syncPointerPosition(display, layout, input)
       if event.relativeTime != 0:
         let (dx, dy) = geometry.logicalPointer(event.dx, event.dy)
         let (dxUnaccel, dyUnaccel) =
@@ -566,33 +649,97 @@ proc reloadOutput(session: ptr Session, path: string) {.lameRaises.} =
   if session.requestOutput(request.toCString) < 0:
     stderr.writeLine("Could not queue KMS output request: " & osErrorMsg(osLastError()))
 
-func clampCoordinate(value: int32, dimension: uint32): int32 =
-  clamp(value, 0'i32, int32(dimension) * 256 - 1)
-
-proc applyOutputMode(
-    display: DisplayServer, width, height, refreshMilliHz: uint32
-) {.lameRaises.} =
-  let w = int(width)
-  let h = int(height)
-  let refresh = int(refreshMilliHz)
-  if w <= 0 or h <= 0 or refresh < 0:
+proc checkedMode(
+    width, height, refresh: int
+): tuple[w, h: Positive, rate: Natural] {.lameRaises.} =
+  if width <= 0 or height <= 0 or refresh < 0:
     failWire("Invalid KMS output mode.")
-  display.setOutputMode(w, h, refresh)
+  (w: Positive(width), h: Positive(height), rate: Natural(refresh))
 
-proc canCapture(session: ptr Session, width, height: uint32): bool =
-  session.captureAvailable() != 0 and width > 0 and height > 0 and
+proc syncOutputs(
+    layout: var OutputLayout,
+    session: ptr Session,
+    display: DisplayServer,
+    config: Configuration,
+): bool {.lameRaises.} =
+  var changed = false
+  for i in 0 ..< layout.outputs.len:
+    let slot = cuint(i)
+    let epoch = session.outputEpoch(slot)
+    # Keep a single-output session's published mode across VT switches and power loss.
+    let attached = layout.outputs.len == 1 or session.connected(slot) != 0
+    if not attached:
+      if layout.outputs[i].id != 0:
+        display.removeOutput(layout.outputs[i].id)
+        layout.outputs[i] = Scanout()
+        changed = true
+    elif layout.outputs[i].id == 0 or layout.outputs[i].epoch != epoch:
+      var width, height, refresh = 0'u32
+      session.outputMode(slot, width, height, refresh)
+      let mode = checkedMode(int(width), int(height), int(refresh))
+      var id = layout.outputs[i].id
+      if id == 0:
+        let name =
+          if layout.outputs.len > 1:
+            config.connectors[i]
+          else:
+            "LAME-1"
+        id = display.addOutput(
+          mode.w, mode.h, refreshMilliHz = mode.rate, scale = config.scale, name = name
+        )
+        layout.outputs[i] =
+          Scanout(id: id, revision: high(uint64), cursorRevision: high(uint64))
+      else:
+        display.configureOutput(
+          id, mode.w, mode.h, layout.outputs[i].logicalX, 0, mode.rate, config.scale
+        )
+        display.invalidateSessionLockPresentation(id)
+      layout.outputs[i].geometry = display.outputGeometry(id)
+      layout.outputs[i].epoch = epoch
+      changed = true
+  if changed:
+    layout.primary = -1
+    var logicalX, physicalX, physicalHeight = 0'i32
+    # Match the scene's primary-first order. A reconnected monitor joins on the right.
+    for id in display.outputIds():
+      for i in 0 ..< layout.outputs.len:
+        if layout.outputs[i].id == id:
+          let g = layout.outputs[i].geometry
+          if int64(logicalX) + g.logicalWidth > high(int32) div 256 or
+              int64(physicalX) + g.modeWidth > high(int32) div 256 or
+              g.logicalHeight > high(int32) div 256:
+            failWire("KMS desktop exceeds the pointer coordinate range.")
+          if layout.primary < 0:
+            layout.primary = i
+          if layout.outputs[i].logicalX != logicalX:
+            let mode =
+              checkedMode(int(g.modeWidth), int(g.modeHeight), int(g.refreshMilliHz))
+            display.configureOutput(
+              id, mode.w, mode.h, logicalX, 0, mode.rate, config.scale
+            )
+          layout.outputs[i].logicalX = logicalX
+          layout.outputs[i].physicalX = physicalX
+          logicalX += g.logicalWidth
+          physicalX += g.modeWidth
+          physicalHeight = max(physicalHeight, g.modeHeight)
+          break
+    session.setPointerBounds(uint32(max(1, physicalX)), uint32(max(1, physicalHeight)))
+  changed
+
+proc canCapture(session: ptr Session, slot: cuint, width, height: uint32): bool =
+  session.captureAvailable(slot) != 0 and width > 0 and height > 0 and
     width <= MaxShmDimension.uint32 and height <= MaxShmDimension.uint32 and
     uint64(width) * uint64(height) <= uint64(MaxShmFrameBytes div sizeof(uint32))
 
 proc captureFrame(
-    session: ptr Session, width, height: uint32, drawing: bool
+    session: ptr Session, slot: cuint, width, height: uint32, drawing: bool
 ): ShmFrame =
   result = ShmFrame(
     width: int(width),
     height: int(height),
     pixels: newSeq[uint32](int(width) * int(height)),
   )
-  if session.readCapture(drawing, addr result.pixels[0]) < 0:
+  if session.readCapture(slot, drawing, addr result.pixels[0]) < 0:
     result = ShmFrame()
 
 proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
@@ -614,6 +761,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     experimentalXdgShell = true,
     enableInput = true,
     manageWindows = true,
+    enableOutput = false,
     outputScale = config.scale,
   )
   defer:
@@ -643,9 +791,9 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     display.setRenderer(renderBackend)
   display.setCursorTheme(loadCursorTheme(useBuiltIn = config.scale != OutputScaleUnit))
 
-  var refreshMilliHz = 0'u32
-  session.outputMode(outputWidth, outputHeight, refreshMilliHz)
-  display.applyOutputMode(outputWidth, outputHeight, refreshMilliHz)
+  var layout =
+    OutputLayout(outputs: newSeq[Scanout](max(1, config.connectors.len)), primary: -1)
+  discard layout.syncOutputs(session, display, config)
   var clipboardManager = WaylandHelper()
   defer:
     clipboardManager.terminate()
@@ -675,7 +823,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   defer:
     captureHelper.terminate()
   if captureConfigured:
-    display.setOutputCaptureAvailable(session.canCapture(outputWidth, outputHeight))
+    display.setOutputCaptureAvailable(session.canCapture(0, outputWidth, outputHeight))
   if config.captureHelper.len > 0:
     display.attachOutputCapturePeer(
       captureHelper.launch(config.captureHelper, socketPath, config.captureArgs)
@@ -724,19 +872,12 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   let start = getMonoTime()
   var lastActivity = start
   var idleTimerActive = false
-  var lastFrame = start
-  var cachedFrame = ShmFrame()
-  var cursorOverlay = CursorOverlay()
   var lastCursorBounds = Rect()
-  var lastCursorRevision = high(uint64)
-  var lastRevision = high(uint64)
-  var lastEpoch = 0'u64
-  var lastLockEpoch = session.outputEpoch()
-  let lockOutput = display.outputIds()[0]
-  var lastX, lastY = -1.cint
+  var previousCursorRevision = high(uint64)
   var input = InputState()
   var sessionGeneration = session.generation()
-  var captureEpoch = session.outputEpoch()
+  var captureEpoch = session.outputEpoch(0)
+  var captureOutput = layout.outputs[0].id
   var captured = CaptureSubmission()
   while volatileLoad(addr stopping) == Sig_atomic(0):
     if clipboardManager.reap():
@@ -760,66 +901,71 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     if volatileLoad(addr reloadRequested) != Sig_atomic(0):
       volatileStore(addr reloadRequested, Sig_atomic(0))
       session.reloadOutput(config.outputControl)
-    let presented = session.stepSession()
-    presented.check(session)
-    when hasPortalSelector:
-      if presented > 0 and submittedSelectorPrompt != 0:
-        activeSelector[].markPresented(submittedSelectorPrompt)
-        submittedSelectorPrompt = 0
+    session.stepSession().check(session)
+    let layoutChanged = layout.syncOutputs(session, display, config)
+    let primary = layout.primary
+    let primaryId =
+      if primary >= 0:
+        layout.outputs[primary].id
+      else:
+        0'u32
+    let primarySlot = cuint(max(0, primary))
     var sample = default(Option[PresentationSample])
-    if clock >= 0 or captureActive:
-      var nativeSample = NativePresentation()
-      if session.takePresentation(nativeSample) != 0:
-        sample = some(
-          PresentationSample(
-            seconds: nativeSample.seconds,
-            sequence: nativeSample.sequence,
-            nanoseconds: nativeSample.nanoseconds,
-            refresh: nativeSample.refresh,
-            flags: nativeSample.flags,
+    for i in 0 ..< layout.outputs.len:
+      let slot = cuint(i)
+      let id = layout.outputs[i].id
+      if id == 0:
+        continue
+      let flipped = session.takeFlip(slot) != 0
+      if flipped:
+        let now = getMonoTime()
+        layout.outputs[i].lastFrame = now
+        let time = (now - start).inMilliseconds and int64(high(uint32))
+        display.repaint(id, uint32(time))
+      when hasPortalSelector:
+        if i == primary and flipped and submittedSelectorPrompt != 0 and
+            captureOutput == id and captureEpoch == layout.outputs[i].epoch:
+          activeSelector[].markPresented(submittedSelectorPrompt)
+          submittedSelectorPrompt = 0
+      if clock >= 0 or (captureActive and i == primary):
+        var realized = default(Option[PresentationSample])
+        var nativeSample = NativePresentation()
+        if session.takePresentation(slot, nativeSample) != 0:
+          realized = some(
+            PresentationSample(
+              seconds: nativeSample.seconds,
+              sequence: nativeSample.sequence,
+              nanoseconds: nativeSample.nanoseconds,
+              refresh: nativeSample.refresh,
+              flags: nativeSample.flags,
+            )
           )
-        )
-      if clock >= 0 and (sample.isSome or session.presentationPending() == 0):
-        display.finishPresentation(sample)
+        if clock >= 0 and (realized.isSome or session.presentationPending(slot) == 0):
+          display.finishPresentation(id, realized)
+        if i == primary:
+          sample = realized
     let nextGeneration = session.generation()
     if sessionGeneration != nextGeneration:
       sessionGeneration = nextGeneration
       display.sendInput(InputEvent(kind: seatCapabilities))
       input = InputState()
-    var width = 0'u32
-    var height = 0'u32
-    var refresh = 0'u32
-    session.outputMode(width, height, refresh)
-    if width != outputWidth or height != outputHeight or refresh != refreshMilliHz:
-      display.applyOutputMode(width, height, refresh)
-      outputWidth = width
-      outputHeight = height
-      refreshMilliHz = refresh
-      if (input.capabilities and SeatPointer) != 0:
-        input.physicalX = clampCoordinate(input.physicalX, width)
-        input.physicalY = clampCoordinate(input.physicalY, height)
-        (input.x, input.y) =
-          display.outputGeometry().logicalPointer(input.physicalX, input.physicalY)
-        let time = (getMonoTime() - start).inMilliseconds and int64(high(uint32))
-        display.sendInput(
-          InputEvent(
-            kind: pointerMotion, x: input.x, y: input.y, motionTime: uint32(time)
-          )
+    if primary >= 0:
+      let geometry = layout.outputs[primary].geometry
+      outputWidth = uint32(geometry.modeWidth)
+      outputHeight = uint32(geometry.modeHeight)
+    if layoutChanged and primary >= 0 and (input.capabilities and SeatPointer) != 0:
+      session.setLocation(layout, input, input.physicalX, input.physicalY)
+      let time = (getMonoTime() - start).inMilliseconds and int64(high(uint32))
+      display.sendInput(
+        InputEvent(
+          kind: pointerMotion, x: input.x, y: input.y, motionTime: uint32(time)
         )
-    let geometry = display.outputGeometry()
+      )
     let inputActivity =
       when hasPortalSelector:
-        session.dispatchInput(display, geometry, input, activeSelector)
+        session.dispatchInput(display, layout, input, activeSelector)
       else:
-        session.dispatchInput(display, geometry, input)
-    if presented > 0:
-      lastFrame = getMonoTime()
-      let time = (lastFrame - start).inMilliseconds and int64(high(uint32))
-      display.repaint(uint32(time))
-    let lockEpoch = session.outputEpoch()
-    if lockEpoch != lastLockEpoch:
-      lastLockEpoch = lockEpoch
-      display.invalidateSessionLockPresentation(lockOutput)
+        session.dispatchInput(display, layout, input)
     try:
       when defined(lameLiveVnc):
         display.step(8, wakeFd = mirror.eventFd())
@@ -831,10 +977,11 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         mirror.setLock(display.sessionLocked())
     when defined(lameWindowManager):
       manager.step(display)
-    let lockedFrame = session.takeLockFrame()
-    if lockedFrame != 0:
-      display.confirmSessionLock(lockOutput, lockedFrame)
-      session.setLock(display.sessionLocked(), display.sessionLockFrame())
+    for i in 0 ..< layout.outputs.len:
+      let lockedFrame = session.takeLockFrame(cuint(i))
+      if lockedFrame != 0 and layout.outputs[i].id != 0:
+        display.confirmSessionLock(layout.outputs[i].id, lockedFrame)
+    session.setLock(display.sessionLocked(), display.sessionLockFrame())
     let allowBlank =
       config.lockIdleSeconds > 0 and display.sessionLockConfirmed() and
       not display.idleInhibited()
@@ -845,23 +992,27 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     session.setIdleBlank(
       allowBlank and (now - lastActivity).inSeconds >= int64(config.lockIdleSeconds)
     )
-    session.syncPointerPosition(display, geometry, input)
-    let epoch = session.outputEpoch()
+    session.syncPointerPosition(display, layout, input)
+    let primaryEpoch = session.outputEpoch(primarySlot)
     var mirrorViewers, mirrorNeedsFrame = false
     if captureActive:
       # An output restart can keep the same dimensions but replace the scanout.
-      let changed = epoch != captureEpoch
+      let changed = primaryId != captureOutput or primaryEpoch != captureEpoch
       if changed:
-        if captureConfigured:
-          display.setOutputCaptureAvailable(false)
-        captureEpoch = epoch
+        if captureConfigured and primaryId != 0:
+          display.setOutputCaptureAvailable(primaryId, false)
+        captureOutput = primaryId
+        captureEpoch = primaryEpoch
         captured = CaptureSubmission()
-      let available = session.canCapture(outputWidth, outputHeight)
-      if captureConfigured:
-        display.setOutputCaptureAvailable(available)
+        when hasPortalSelector:
+          submittedSelectorPrompt = 0
+      let available =
+        primary >= 0 and session.canCapture(primarySlot, outputWidth, outputHeight)
+      if captureConfigured and primaryId != 0:
+        display.setOutputCaptureAvailable(primaryId, available)
       when defined(lameLiveVnc):
         mirror.update(available, changed, int(outputWidth), int(outputHeight))
-      let submissionDone = session.presentationPending() == 0
+      let submissionDone = session.presentationPending(primarySlot) == 0
       when defined(lameScreenshotPortal):
         var completedScreen = 0'u64
       when defined(lameScreenCastPortal):
@@ -869,7 +1020,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       if not available:
         captured = CaptureSubmission()
       elif submissionDone:
-        if sample.isSome and captured.epoch == epoch:
+        if sample.isSome and captured.epoch == primaryEpoch:
           when defined(lameScreenshotPortal):
             completedScreen = captured.screen
           when defined(lameScreenCastPortal):
@@ -880,8 +1031,9 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
             mirrorFrame = captured.mirror and mirror.hasViewers()
           var withCursor = ShmFrame()
           if screenshot or mirrorFrame:
-            withCursor =
-              session.captureFrame(outputWidth, outputHeight, drawing = false)
+            withCursor = session.captureFrame(
+              primarySlot, outputWidth, outputHeight, drawing = false
+            )
           if captureConfigured:
             if screenshot and withCursor.pixels.len == 0:
               display.setOutputCaptureAvailable(false)
@@ -914,24 +1066,51 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         mirror.dispatch()
         mirrorViewers = available and mirror.hasViewers()
         mirrorNeedsFrame = mirrorViewers and mirror.needsFrame()
-    if session.canPresent() != 0:
-      let visible = display.pointerState().visible
+    let cursorRevision = display.cursorRevision()
+    if nativeRenderer != nil:
+      var damage = display.takeSceneDamage()
+      if cursorRevision != previousCursorRevision:
+        let bounds = display.cursorBounds()
+        damage.addDamage(lastCursorBounds)
+        damage.addDamage(bounds)
+        lastCursorBounds = bounds
+        previousCursorRevision = cursorRevision
+      for i in 0 ..< layout.outputs.len:
+        if layout.outputs[i].id != 0:
+          var localDamage = damage
+          localDamage.x -= layout.outputs[i].logicalX
+          layout.outputs[i].damage.addDamage(
+            layout.outputs[i].geometry.physicalDamage(localDamage)
+          )
+    for i in 0 ..< layout.outputs.len:
+      let slot = cuint(i)
+      let output = addr layout.outputs[i]
+      if output.id == 0 or session.canPresent(slot) == 0:
+        continue
+      let isPrimary = i == primary
+      let epoch = output.epoch
+      let geometry = output.geometry
+      let pixelX = input.physicalX div 256 - output.physicalX
+      let pixelY = input.physicalY div 256
+      let visible =
+        display.pointerState().visible and pixelX >= 0 and pixelY >= 0 and
+        pixelX < geometry.modeWidth and pixelY < geometry.modeHeight
       let x =
         if visible:
-          cint(input.physicalX div 256)
+          cint(pixelX)
         else:
           -1.cint
       let y =
         if visible:
-          cint(input.physicalY div 256)
+          cint(pixelY)
         else:
           -1.cint
       let revision = display.sceneRevision()
-      let cursorRevision = display.cursorRevision()
       when hasPortalSelector:
         let selecting = activeSelector[].active()
-        let showSelector = activeSelector[].ready()
-        let selectorChanged = activeSelector[].revision != lastSelectorRevision
+        let showSelector = isPrimary and activeSelector[].ready()
+        let selectorChanged =
+          isPrimary and activeSelector[].revision != lastSelectorRevision
         var drawnPrompt = 0'u64
       else:
         const selecting = false
@@ -941,47 +1120,42 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       let nativeX = if native: x else: -1.cint
       let nativeY = if native: y else: -1.cint
       var capture =
-        if captureConfigured and not selecting:
+        if isPrimary and captureConfigured and not selecting:
           display.prepareOutputCapture()
         else:
           OutputCaptureRequest()
       var screen = 0'u64
       when defined(lameScreenshotPortal):
-        if not selecting:
+        if isPrimary and not selecting:
           screen = portal.screenCaptureRequest()
       var stream = 0'u64
       when defined(lameScreenCastPortal):
-        if not selecting:
+        if isPrimary and not selecting:
           stream = castPortal.captureRequest()
       let retainWithoutCursor = capture.captures() or screen != 0 or stream != 0
       var capturePending = retainWithoutCursor or capture.captures(true)
-      if revision != lastRevision or cursorRevision != lastCursorRevision or
-          epoch != lastEpoch or x != lastX or y != lastY or selectorChanged or
-          display.hasPendingPresentation() or capturePending or
-          (mirrorNeedsFrame and not selecting):
+      if revision != output.revision or cursorRevision != output.cursorRevision or
+          epoch != output.drawnEpoch or x != output.cursorX or y != output.cursorY or
+          selectorChanged or display.hasPendingPresentation(output.id) or capturePending or
+          (isPrimary and mirrorNeedsFrame and not selecting):
         var withoutCursor = ShmFrame()
         if nativeRenderer != nil:
-          var damage = display.takeSceneDamage()
-          if cursorRevision != lastCursorRevision:
-            let bounds = display.cursorBounds()
-            damage.addDamage(lastCursorBounds)
-            damage.addDamage(bounds)
-            lastCursorBounds = bounds
-          damage = geometry.physicalDamage(damage)
-          if epoch != lastEpoch or retainWithoutCursor or selectorChanged:
-            damage = Rect(width: int64(outputWidth), height: int64(outputHeight))
+          var damage = output.damage
+          output.damage = Rect()
+          if epoch != output.drawnEpoch or retainWithoutCursor or selectorChanged:
+            damage = Rect(width: geometry.modeWidth, height: geometry.modeHeight)
           var nativeDamage = NativeDamage(
             x: int32(damage.x),
             y: int32(damage.y),
             width: int32(damage.width),
             height: int32(damage.height),
           )
-          session.beginGpu(nativeDamage, nativeX, nativeY).check(session)
+          session.beginGpu(slot, nativeDamage, nativeX, nativeY).check(session)
           if nativeDamage.width > 0:
             if retainWithoutCursor:
               display.drawTextures(includeCursor = false)
               withoutCursor =
-                session.captureFrame(outputWidth, outputHeight, drawing = true)
+                session.captureFrame(slot, outputWidth, outputHeight, drawing = true)
               display.drawCursorTexture()
             elif showSelector:
               when hasPortalSelector:
@@ -990,54 +1164,55 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
                   drawnPrompt = activeSelector[].prompt
                 display.drawCursorTexture()
             else:
-              display.drawTextures()
-          session.presentGpu().check(session)
+              display.drawTextures(output.id)
+          session.presentGpu(slot).check(session)
         else:
-          if revision != lastRevision:
-            cachedFrame = display.compose()
+          if revision != output.revision or epoch != output.drawnEpoch:
+            output.frame = display.compose(output.id)
           if retainWithoutCursor:
             # KMS scans out XRGB, so the captured desktop is opaque even where
             # composition has transparent pixels.
             withoutCursor = ShmFrame(
-              width: cachedFrame.width,
-              height: cachedFrame.height,
-              pixels: newSeq[uint32](cachedFrame.pixels.len),
+              width: output.frame.width,
+              height: output.frame.height,
+              pixels: newSeq[uint32](output.frame.pixels.len),
             )
-            for i in 0 ..< cachedFrame.pixels.len:
-              withoutCursor.pixels[i] = cachedFrame.pixels[i] or 0xff00_0000'u32
-          if cursorRevision != lastCursorRevision:
-            cursorOverlay = display.composeCursor()
-          let frame = cursorOverlay.frame
+            for i in 0 ..< output.frame.pixels.len:
+              withoutCursor.pixels[i] = output.frame.pixels[i] or 0xff00_0000'u32
+          if cursorRevision != output.cursorRevision or epoch != output.drawnEpoch:
+            output.cursor = display.composeCursor(output.id)
+          let frame = output.cursor.frame
           var cursor = NativeCursor()
           if frame.pixels.len > 0:
             cursor = NativeCursor(
               pixels: addr frame.pixels[0],
-              x: cursorOverlay.x,
-              y: cursorOverlay.y,
+              x: output.cursor.x,
+              y: output.cursor.y,
               width: int32(frame.width),
               height: int32(frame.height),
             )
-          var pixels = addr cachedFrame.pixels[0]
+          var pixels = addr output.frame.pixels[0]
           when hasPortalSelector:
             var withSelector = ShmFrame()
             if showSelector:
-              withSelector = display.compose()
+              withSelector = display.compose(output.id)
               activeSelector[].paint(withSelector)
               pixels = addr withSelector.pixels[0]
               drawnPrompt = activeSelector[].prompt
-          session.present(pixels, nativeX, nativeY, cursor).check(session)
-        if session.presentationPending() != 0:
+          session.present(slot, pixels, nativeX, nativeY, cursor).check(session)
+        if session.presentationPending(slot) != 0:
           when hasPortalSelector:
-            submittedSelectorPrompt = drawnPrompt
+            if isPrimary:
+              submittedSelectorPrompt = drawnPrompt
           if clock >= 0:
-            display.submitPresentation()
+            display.submitPresentation(output.id)
           if retainWithoutCursor and withoutCursor.pixels.len == 0:
             display.setOutputCaptureAvailable(false)
             capture = OutputCaptureRequest()
             screen = 0
             stream = 0
             capturePending = false
-          if capturePending or (mirrorViewers and not selecting):
+          if capturePending or (isPrimary and mirrorViewers and not selecting):
             captured = CaptureSubmission(
               request: capture,
               withoutCursor: withoutCursor,
@@ -1046,21 +1221,23 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
               stream: stream,
               mirror: mirrorViewers and not selecting,
             )
-        lastRevision = revision
+        output.revision = revision
         when hasPortalSelector:
-          lastSelectorRevision = activeSelector[].revision
-        lastCursorRevision = cursorRevision
-        lastEpoch = epoch
-        lastX = x
-        lastY = y
-      elif display.hasPendingFrames():
+          if isPrimary:
+            lastSelectorRevision = activeSelector[].revision
+        output.cursorRevision = cursorRevision
+        output.drawnEpoch = epoch
+        output.cursorX = x
+        output.cursorY = y
+      elif display.hasPendingFrames(output.id):
         # A client can request a frame callback without submitting damage.
-        let period = 1_000_000_000_000'i64 div max(1'i64, int64(refreshMilliHz))
+        let period =
+          1_000_000_000_000'i64 div max(1'i64, int64(geometry.refreshMilliHz))
         let now = getMonoTime()
-        if (now - lastFrame).inNanoseconds >= period:
-          lastFrame = now
+        if (now - output.lastFrame).inNanoseconds >= period:
+          output.lastFrame = now
           let time = (now - start).inMilliseconds and int64(high(uint32))
-          display.repaint(uint32(time))
+          display.repaint(output.id, uint32(time))
 
 proc run() {.lameRaises.} =
   var config = configuration()
@@ -1073,8 +1250,13 @@ proc run() {.lameRaises.} =
     discard signal(SIGHUP, reload)
   if config.sessionLocker.len != 0:
     discard signal(SIGUSR1, requestLock)
+  var firstConnector =
+    if config.connectors.len > 0:
+      config.connectors[0]
+    else:
+      ""
   let session = createSession(
-    config.card.toCString, config.connector.toCString, config.mode.toCString
+    config.card.toCString, firstConnector.toCString, config.mode.toCString
   )
   if session == nil:
     failOs(osLastError(), "create KMS session")
@@ -1082,6 +1264,9 @@ proc run() {.lameRaises.} =
   defer:
     if sessionOpen:
       discard session.closeSession()
+  for i in 1 ..< config.connectors.len:
+    var connector = config.connectors[i]
+    session.addConnector(connector.toCString).check(session)
   for path in config.devices:
     var nativePath = path
     session.addInput(nativePath.toCString).check(session)

@@ -38,6 +38,10 @@ output. `compose`, `composeCursor`, `drawTextures`, `submitPresentation`,
 and `finishPresentation` use the primary output by default and accept an
 output ID for other displays.
 
+For independently timed outputs, call `repaint(outputId, timeMs)` when
+that output presents a frame. Only surfaces visible on it receive frame
+callbacks. Use `hasPendingFrames(outputId)` to check for waiting clients.
+
 ## Wayland protocols
 
 The host's options and renderer determine which globals clients see.

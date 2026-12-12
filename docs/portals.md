@@ -2,8 +2,9 @@
 
 LAME's standalone host can answer Screenshot and ScreenCast requests from
 desktop apps. Screenshot saves a PNG. ScreenCast shares live video of the
-primary monitor with one app at a time. Both use a local FigDraw consent
-panel when asking you to share.
+primary monitor with one app at a time. On a two-monitor desktop, Screenshot
+also captures the primary monitor. The FigDraw consent panel appears there
+when either portal asks you to share.
 
 ## Build the standalone host
 

@@ -45,10 +45,22 @@ struct input_path {
   ino_t inode;
 };
 
+struct session_output {
+  char *connector;
+  char selected_connector[32];
+  struct lame_output *output;
+  bool attached, connected, power_requested, inherit_restore, resume_pending;
+  uint32_t width, height, refresh_mhz;
+  uint64_t epoch, next_check, next_probe, next_retry, flip_deadline;
+  struct lame_presentation_sample presentation;
+  bool presentation_ready, flipped;
+};
+
 struct lame_session {
   struct libseat *seat;
   struct lame_output_card *output_card;
-  struct lame_output *output;
+  struct session_output outputs[LAME_MAX_OUTPUTS];
+  unsigned output_count;
 #ifdef LAME_GPU
   struct lame_renderer *renderer;
   bool renderer_attempted;
@@ -59,18 +71,16 @@ struct lame_session {
   struct xkb_state *keyboard;
   struct input_fd inputs[max_devices];
   struct input_path input_paths[max_devices];
-  char *paths[max_devices], *card, *connector, *mode;
-  char selected_connector[32], *request;
+  char *paths[max_devices], *card, *mode, *request;
   unsigned path_count, generation, pointers, keyboards;
-  uint64_t output_epoch, lock_frame;
-  uint32_t width, height, refresh_mhz, keymap_size;
-  struct lame_presentation_sample presentation;
-  bool presentation_ready, locked, idle_blank;
+  uint64_t lock_frame;
+  uint32_t pointer_width, pointer_height, keymap_size;
+  bool locked, idle_blank;
   int drm_fd, drm_id, keymap;
-  bool enabled, pending_disable, connected, power_requested, inherit_restore, resume_pending;
+  bool enabled, pending_disable;
   int lost_access;
   struct timespec deactivate_deadline;
-  uint64_t next_check, next_probe, next_retry, next_input, flip_deadline;
+  uint64_t card_retry, next_input;
 #if defined(__FreeBSD__)
   int devd;
   uint64_t devd_retry;
@@ -123,11 +133,6 @@ static bool matching_hotplug(struct lame_session *session, char *message) {
     else if (!strncmp(part, "cdev=", 5) && !strncmp(session->card, "/dev/dri/", 9) &&
              strcmp(part + 5, session->card + 5))
       return false;
-    else if (!strncmp(part, "connector=", 10)) {
-      uint32_t connector = lame_output_connector(session->output);
-      if (connector && strtoul(part + 10, NULL, 10) != connector)
-        return false;
-    }
   }
   return drm && hotplug;
 }
@@ -414,58 +419,87 @@ static int close_drm(struct lame_session *session) {
   return result;
 }
 
-static int release_output(struct lame_session *session, bool restore) {
-  if (session->drm_fd < 0)
+static int release_output(struct lame_session *session, struct session_output *port, bool restore) {
+  if (!port->attached)
     return 0;
-  int error = lame_output_release(session->output, restore, !session->lost_access,
-                                  session->locked) < 0 ?
-    errno : 0;
-  if (lame_output_take_presentation(session->output, &session->presentation))
-    session->presentation_ready = true;
+  int result = lame_output_release(port->output, restore, !session->lost_access, session->locked);
+  int error = errno;
+  if (lame_output_take_presentation(port->output, &port->presentation))
+    port->presentation_ready = true;
+  // Keep the published connector across a seat switch or transient device failure.
+  // Only a DRM connector query can remove it from the session lock quorum.
+  port->attached = port->resume_pending = false;
+  port->flip_deadline = 0;
+  port->inherit_restore = !restore;
+  port->epoch++;
+  errno = error;
+  return result;
+}
+
+static int release_card(struct lame_session *session, bool restore) {
+  int error = 0;
+  // Restore clone groups after their other connectors have been released,
+  // including when the monitors came back in a different order after VT resume.
+  for (int clones = 0; clones <= 1; clones++) {
+    for (unsigned i = 0; i < session->output_count; i++) {
+      struct session_output *port = &session->outputs[i];
+      if (port->attached && lame_output_restores_clone_group(port->output) == clones &&
+          release_output(session, port, restore) < 0 && !error)
+        error = errno;
+    }
+  }
   if (close_drm(session) < 0) {
     int release_error = errno;
-    fprintf(stderr, "KMS could not release device %s: %s\n",
-            session->card, strerror(release_error));
+    fprintf(stderr, "KMS could not release device %s: %s\n", session->card, strerror(release_error));
     if (!error)
       error = release_error;
   }
-  session->connected = false;
-  session->resume_pending = false;
-  session->flip_deadline = 0;
-  session->inherit_restore = !restore;
-  session->output_epoch++;
   if (error)
     errno = error;
   return error ? -1 : 0;
 }
 
-static void update_mode(struct lame_session *session) {
-  session->output_epoch++;
-  uint32_t previous_width = session->width;
-  uint32_t previous_height = session->height;
-  lame_output_mode(session->output, &session->width, &session->height, &session->refresh_mhz);
-  if (!previous_width) {
-    session->x = session->width / 2.0;
-    session->y = session->height / 2.0;
-  } else if (previous_width != session->width || previous_height != session->height) {
-    session->x = clamp_position(session->x, session->width);
-    session->y = clamp_position(session->y, session->height);
+void lame_session_set_pointer_bounds(struct lame_session *session, uint32_t width, uint32_t height) {
+  if (!width || !height)
+    return;
+  if (!session->pointer_width) {
+    session->x = width / 2.0;
+    session->y = height / 2.0;
+  } else {
+    session->x = clamp_position(session->x, width);
+    session->y = clamp_position(session->y, height);
   }
+  session->pointer_width = width;
+  session->pointer_height = height;
 }
 
-static int open_output(struct lame_session *session, bool probe) {
+static void update_mode(struct lame_session *session, struct session_output *port) {
+  port->epoch++;
+  lame_output_mode(port->output, &port->width, &port->height, &port->refresh_mhz);
+  if (session->output_count == 1 || !session->pointer_width)
+    lame_session_set_pointer_bounds(session, port->width, port->height);
+}
+
+static int open_card(struct lame_session *session) {
   session->drm_id = open_device(session, session->card, &session->drm_fd);
   if (session->drm_id < 0)
     return fail(session, "open DRM device through libseat");
-  session->output_card = lame_output_card_create(session->drm_fd);
+  const char *names[LAME_MAX_OUTPUTS];
+  for (unsigned i = 0; i < session->output_count; i++)
+    names[i] = session->outputs[i].connector;
+  session->output_card = lame_output_card_create_for_connectors(session->drm_fd, names, session->output_count);
   if (!session->output_card) {
     int error = errno;
     close_drm(session);
     errno = error;
     return fail(session, "allocate the DRM output card");
   }
-  const char *connector =
-    session->selected_connector[0] ? session->selected_connector : session->connector;
+  return 0;
+}
+
+static int open_output(struct lame_session *session, struct session_output *port) {
+  const char *connector = port->selected_connector[0] ? port->selected_connector : port->connector;
+  bool power = port->power_requested && !session->idle_blank;
   struct lame_output *output = NULL;
 #ifdef LAME_GPU
   bool first = !session->renderer_attempted;
@@ -476,8 +510,8 @@ static int open_output(struct lame_session *session, bool probe) {
       fprintf(stderr, "KMS using CPU rendering: %s\n", strerror(errno));
   }
   if (session->renderer) {
-    output = lame_output_open_gpu(session->output_card, connector, session->mode, session->output,
-                                  session->power_requested && !session->idle_blank, probe, session->locked, session->renderer);
+    output = lame_output_open_gpu(session->output_card, connector, session->mode, port->output,
+                                  power, true, session->locked, session->renderer);
     if (!output && first) {
       fprintf(stderr, "KMS GPU scanout unavailable, using CPU rendering: %s\n", strerror(errno));
       lame_renderer_destroy(session->renderer);
@@ -486,26 +520,19 @@ static int open_output(struct lame_session *session, bool probe) {
   }
   if (!session->renderer)
 #endif
-    output = lame_output_open(session->output_card, connector, session->mode, session->output,
-                              session->power_requested && !session->idle_blank, probe, session->locked);
-  if (!output) {
-    int error = errno;
-    close_drm(session);
-    errno = error;
+    output = lame_output_open(session->output_card, connector, session->mode, port->output,
+                              power, true, session->locked);
+  if (!output)
     return fail(session, "configure a connected DRM/KMS output");
-  }
-  if (session->inherit_restore)
-    lame_output_inherit_restore(output, session->output);
-  lame_output_destroy(session->output);
-  session->output = output;
-  snprintf(session->selected_connector, sizeof(session->selected_connector), "%s",
-           lame_output_name(output));
-  session->connected = true;
-  session->resume_pending = false;
-  session->inherit_restore = false;
-  session->next_check = session->next_probe = session->next_input = 0;
-  update_mode(session);
-  session->generation++;
+  if (port->inherit_restore)
+    lame_output_inherit_restore(output, port->output);
+  lame_output_destroy(port->output);
+  port->output = output;
+  snprintf(port->selected_connector, sizeof(port->selected_connector), "%s", lame_output_name(output));
+  port->connected = port->attached = true;
+  port->resume_pending = port->inherit_restore = false;
+  port->next_check = port->next_probe = 0;
+  update_mode(session, port);
   return 0;
 }
 
@@ -529,20 +556,43 @@ struct lame_session *lame_session_create(const char *card, const char *connector
   if (!session)
     return NULL;
   session->drm_fd = session->keymap = -1;
-  session->power_requested = true;
 #if defined(__FreeBSD__)
   session->devd = -1;
 #endif
   for (unsigned i = 0; i < max_devices; i++)
     session->inputs[i].fd = -1;
-  if (!(session->card = strdup(card)) || !(session->connector = strdup(connector)) ||
-      !(session->mode = strdup(mode))) {
+  if (!(session->card = strdup(card)) || !(session->mode = strdup(mode)) ||
+      lame_session_add_connector(session, connector) < 0) {
     int error = errno;
     (void)lame_session_close(session);
     errno = error;
     return NULL;
   }
   return session;
+}
+
+int lame_session_add_connector(struct lame_session *session, const char *name) {
+  if (session->seat || !name || (session->output_count && !*name)) {
+    errno = EINVAL;
+    return fail(session, "add KMS connector before starting the seat");
+  }
+  if (session->output_count >= LAME_MAX_OUTPUTS) {
+    errno = E2BIG;
+    return fail(session, "KMS connector count");
+  }
+  for (unsigned i = 0; i < session->output_count; i++) {
+    if (!strcmp(session->outputs[i].connector, name)) {
+      errno = EINVAL;
+      return fail(session, "duplicate KMS connector");
+    }
+  }
+  char *copy = strdup(name);
+  if (!copy)
+    return fail(session, "store KMS connector name");
+  session->outputs[session->output_count++] = (struct session_output){
+    .connector = copy, .power_requested = true,
+  };
+  return 0;
 }
 
 int lame_session_add_input(struct lame_session *session, const char *path) {
@@ -561,7 +611,7 @@ static int acknowledge_disable(struct lame_session *session) {
   // The provider must get its acknowledgement even if restoration failed.
   bool was_active = session->drm_fd >= 0;
   stop_input(session);
-  (void)release_output(session, true);
+  (void)release_card(session, true);
   session->lost_access = 0;
   session->pending_disable = false;
   if (libseat_disable_seat(session->seat) < 0)
@@ -591,10 +641,15 @@ int lame_session_start(struct lame_session *session, uint32_t *width, uint32_t *
     errno = ETIMEDOUT;
     return fail(session, "wait for libseat activation");
   }
-  if (open_output(session, true) < 0 || start_input(session) < 0)
+  if (open_card(session) < 0)
     return -1;
-  *width = session->width;
-  *height = session->height;
+  for (unsigned i = 0; i < session->output_count; i++)
+    if (open_output(session, &session->outputs[i]) < 0)
+      return -1;
+  if (start_input(session) < 0)
+    return -1;
+  *width = session->outputs[0].width;
+  *height = session->outputs[0].height;
   return 0;
 }
 
@@ -602,8 +657,11 @@ int lame_session_close(struct lame_session *session) {
   if (!session)
     return 0;
   stop_input(session);
-  int error = release_output(session, true) < 0 ? errno : 0;
-  lame_output_destroy(session->output);
+  int error = release_card(session, true) < 0 ? errno : 0;
+  for (unsigned i = 0; i < session->output_count; i++) {
+    lame_output_destroy(session->outputs[i].output);
+    free(session->outputs[i].connector);
+  }
 #ifdef LAME_GPU
   lame_renderer_destroy(session->renderer);
 #endif
@@ -620,7 +678,6 @@ int lame_session_close(struct lame_session *session) {
   for (unsigned i = 0; i < session->path_count; i++)
     free(session->paths[i]);
   free(session->card);
-  free(session->connector);
   free(session->mode);
   free(session->request);
   free(session);
@@ -637,15 +694,20 @@ unsigned lame_session_generation(const struct lame_session *session) {
   return session->generation;
 }
 
-uint64_t lame_session_output_epoch(const struct lame_session *session) {
-  return session->output_epoch;
+uint64_t lame_session_output_epoch_at(const struct lame_session *session, unsigned index) {
+  return session->outputs[index].epoch;
 }
 
-void lame_session_mode(const struct lame_session *session, uint32_t *width, uint32_t *height,
-                       uint32_t *refresh_mhz) {
-  *width = session->width;
-  *height = session->height;
-  *refresh_mhz = session->refresh_mhz;
+int lame_session_connected_at(const struct lame_session *session, unsigned index) {
+  return session->outputs[index].connected;
+}
+
+void lame_session_mode_at(const struct lame_session *session, unsigned index,
+                          uint32_t *width, uint32_t *height, uint32_t *refresh_mhz) {
+  const struct session_output *port = &session->outputs[index];
+  *width = port->width;
+  *height = port->height;
+  *refresh_mhz = port->refresh_mhz;
 }
 
 int lame_session_request_output(struct lame_session *session, const char *request) {
@@ -666,53 +728,74 @@ static void pause_input(struct lame_session *session) {
   session->generation++;
 }
 
-static void recover_display(struct lame_session *session, uint64_t now, const char *reason) {
-  fprintf(stderr, "KMS output %s unavailable after %s; retrying the device\n",
-          session->selected_connector, reason);
-  pause_input(session);
-  (void)release_output(session, false);
-  session->next_retry = now + device_retry_ms;
+static bool can_dispatch_input(const struct lame_session *session) {
+  if (!session->enabled || session->lost_access)
+    return false;
+  for (unsigned i = 0; i < session->output_count; i++) {
+    const struct session_output *port = &session->outputs[i];
+    // A blanked lock screen still receives the input that wakes it.
+    if (port->attached && port->connected && port->power_requested &&
+        (session->idle_blank || (!port->resume_pending && lame_output_powered(port->output))))
+      return true;
+  }
+  return false;
 }
 
-static int handle_display_error(struct lame_session *session, uint64_t now, const char *context) {
+static void recover_display(struct lame_session *session, struct session_output *port,
+                            uint64_t now, const char *reason) {
+  fprintf(stderr, "KMS unavailable after %s; retrying %s\n", reason,
+          port ? port->selected_connector : session->card);
+  if (!port || session->output_count == 1) {
+    (void)release_card(session, false);
+    session->card_retry = now + device_retry_ms;
+  } else {
+    (void)release_output(session, port, false);
+    port->next_retry = now + device_retry_ms;
+  }
+}
+
+static int handle_display_error(struct lame_session *session, struct session_output *port,
+                                uint64_t now, const char *context) {
   if (errno == EIO || errno == ENODEV || errno == ENXIO || errno == ENOENT) {
-    recover_display(session, now, context);
+    recover_display(session, port, now, context);
     return 0;
   }
   return handle_device_error(session, context);
 }
 
-static int check_connector(struct lame_session *session, uint64_t now, bool hotplug) {
-  if (!hotplug && now < session->next_check)
+static int check_connector(struct lame_session *session, struct session_output *port,
+                           uint64_t now, bool hotplug) {
+  if (!hotplug && now < port->next_check)
     return 0;
-  session->next_check = now + connector_check_ms;
+  port->next_check = now + connector_check_ms;
   if (hotplug)
-    session->next_probe = now + connector_probe_ms;
-  int status = lame_output_connected(session->output, hotplug);
-  if (!session->connected && status == 0 && now >= session->next_probe) {
-    session->next_probe = now + connector_probe_ms;
-    status = lame_output_connected(session->output, true);
+    port->next_probe = now + connector_probe_ms;
+  int status = lame_output_connected(port->output, hotplug);
+  if (!port->connected && status == 0 && now >= port->next_probe) {
+    port->next_probe = now + connector_probe_ms;
+    status = lame_output_connected(port->output, true);
   }
+  if (status < 0 && errno == EAGAIN)
+    return 0;
   if (status < 0)
-    return handle_display_error(session, now, "check KMS connector connection");
-  if (session->connected && !status) {
-    session->output_epoch++;
-    session->connected = false;
-    session->resume_pending = false;
-    session->next_probe = now + connector_probe_ms;
-    pause_input(session);
-    fprintf(stderr, "KMS connector %s disconnected\n", session->selected_connector);
-  } else if (!session->connected && status) {
-    session->connected = session->resume_pending = true;
-    session->next_retry = 0;
-    fprintf(stderr, "KMS connector %s reconnected\n", session->selected_connector);
+    return handle_display_error(session, port, now, "check KMS connector connection");
+  if (port->connected && !status) {
+    port->epoch++;
+    port->connected = false;
+    port->resume_pending = false;
+    port->next_probe = now + connector_probe_ms;
+    fprintf(stderr, "KMS connector %s disconnected\n", port->selected_connector);
+  } else if (!port->connected && status) {
+    port->connected = port->resume_pending = true;
+    port->next_retry = 0;
+    fprintf(stderr, "KMS connector %s reconnected\n", port->selected_connector);
   }
   return 0;
 }
 
 static int apply_request(struct lame_session *session) {
-  if (!session->request ||
-      (session->drm_fd >= 0 && lame_output_pending(session->output)))
+  struct session_output *port = &session->outputs[0];
+  if (!session->request || (port->attached && lame_output_pending(port->output)))
     return 0;
   char *request = session->request;
   session->request = NULL;
@@ -720,36 +803,31 @@ static int apply_request(struct lame_session *session) {
   bool off = !strcmp(request, "off");
   bool on = !strcmp(request, "on");
   if (off || on) {
-    if (session->drm_fd >= 0 && session->connected) {
+    if (port->attached && port->connected) {
       bool power = on && !session->idle_blank;
-      if (power && session->resume_pending) {
-        result = lame_output_resume(session->output, session->locked);
+      if (power && port->resume_pending) {
+        result = lame_output_resume(port->output, session->locked);
         if (!result) {
-          session->resume_pending = false;
-          update_mode(session);
+          port->resume_pending = false;
+          update_mode(session, port);
         }
       } else {
-        bool changed = lame_output_powered(session->output) != power;
-        result = lame_output_set_power(session->output, power, session->locked);
+        bool changed = lame_output_powered(port->output) != power;
+        result = lame_output_set_power(port->output, power, session->locked);
         if (!result && changed)
-          session->output_epoch++;
+          port->epoch++;
       }
     }
-    if (!result || errno == EACCES || errno == EPERM) {
-      if (session->power_requested != on) {
-        session->power_requested = on;
-        if (off)
-          pause_input(session);
-      }
-    }
-  } else if (session->drm_fd < 0 || !session->connected || session->resume_pending ||
-             !lame_output_powered(session->output)) {
+    if (!result || errno == EACCES || errno == EPERM)
+      port->power_requested = on;
+  } else if (!port->attached || !port->connected || port->resume_pending ||
+             !lame_output_powered(port->output)) {
     errno = ENODEV;
     result = -1;
   } else {
-    result = lame_output_change_mode(session->output, request);
+    result = lame_output_change_mode(port->output, request);
     if (!result)
-      update_mode(session);
+      update_mode(session, port);
   }
   int error = errno;
   if (result < 0)
@@ -762,51 +840,106 @@ static int apply_request(struct lame_session *session) {
   return 0;
 }
 
-static int settle_output(struct lame_session *session, uint64_t now) {
-  if (lame_output_pending(session->output))
+static int settle_output(struct lame_session *session, struct session_output *port, uint64_t now) {
+  if (lame_output_pending(port->output))
     return 0;
-  if ((!session->connected || !session->power_requested || session->idle_blank) &&
-      lame_output_powered(session->output)) {
-    if (lame_output_set_power(session->output, false, session->locked) < 0) {
+  if ((!port->connected || !port->power_requested || session->idle_blank) &&
+      lame_output_powered(port->output)) {
+    if (lame_output_set_power(port->output, false, session->locked) < 0) {
       if (errno == EACCES || errno == EPERM)
         return handle_device_error(session, "disable KMS output");
-      recover_display(session, now, "disable KMS output");
+      recover_display(session, port, now, "disable KMS output");
     } else {
-      session->output_epoch++;
+      port->epoch++;
     }
     return 0;
   }
-  if (!session->connected || !session->power_requested)
+  if (!port->connected || !port->power_requested)
     return 0;
-  if (!session->idle_blank && (session->resume_pending || !lame_output_powered(session->output)) &&
-      now >= session->next_retry) {
-    session->next_retry = now + device_retry_ms;
-    if (lame_output_resume(session->output, session->locked) < 0) {
+  if (!session->idle_blank && (port->resume_pending || !lame_output_powered(port->output)) &&
+      now >= port->next_retry) {
+    port->next_retry = now + device_retry_ms;
+    if (lame_output_resume(port->output, session->locked) < 0) {
       if (errno == EACCES || errno == EPERM)
         return handle_device_error(session, "resume KMS output");
       return 0;
     }
-    session->resume_pending = false;
-    update_mode(session);
-  }
-  if ((!session->resume_pending || session->idle_blank) && session->path_count && now >= session->next_input) {
-    session->next_input = now + input_scan_ms;
-    if (session->input)
-      rescan_input(session);
-    else if (start_input(session) < 0)
-      fprintf(stderr, "KMS could not reopen input %s: %s\n", session->error, strerror(errno));
+    port->resume_pending = false;
+    update_mode(session, port);
   }
   return 0;
 }
 
-// A blanked lock screen still receives the input that wakes it.
-static bool can_dispatch_input(const struct lame_session *session) {
-  return session->connected && session->enabled && session->power_requested && !session->lost_access &&
-    (session->idle_blank || (!session->resume_pending && lame_output_powered(session->output)));
+static int step_outputs(struct lame_session *session, uint64_t now, bool hotplug) {
+  if (!session->output_card) {
+    if (apply_request(session) < 0)
+      return -1;
+    if (now < session->card_retry)
+      return 0;
+    session->card_retry = now + device_retry_ms;
+    if (open_card(session) < 0)
+      return 0;
+  }
+  if (lame_output_card_dispatch(session->output_card) < 0)
+    return handle_display_error(session, NULL, now, "dispatch KMS page flip");
+
+  bool presented = false;
+  bool any_attached = false;
+  for (unsigned i = 0; i < session->output_count; i++) {
+    struct session_output *port = &session->outputs[i];
+    if (!port->attached && (hotplug || now >= port->next_retry)) {
+      port->next_retry = now + device_retry_ms;
+      if (open_output(session, port) == 0) {
+        fprintf(stderr, "KMS output %s available\n", port->selected_connector);
+      } else if (port->connected && port->output &&
+                 lame_output_card_connected(session->output_card, port->output) == 0) {
+        port->connected = false;
+        port->epoch++;
+      }
+    }
+    if (port->attached && check_connector(session, port, now, hotplug) < 0)
+      return -1;
+    if (!session->output_card || session->lost_access)
+      return 0;
+    if (i == 0 && !port->attached && apply_request(session) < 0)
+      return -1;
+    if (!port->attached)
+      continue;
+
+    if (lame_output_take_flip(port->output)) {
+      presented = port->flipped = true;
+      if (lame_output_take_presentation(port->output, &port->presentation))
+        port->presentation_ready = true;
+    }
+    if (!lame_output_pending(port->output)) {
+      port->flip_deadline = 0;
+    } else if (!port->flip_deadline) {
+      port->flip_deadline = now + flip_timeout_ms;
+    } else if (now >= port->flip_deadline) {
+      recover_display(session, port, now, "waiting for a KMS page flip");
+      if (!session->output_card)
+        return 0;
+      continue;
+    }
+    if ((i == 0 && apply_request(session) < 0) || settle_output(session, port, now) < 0)
+      return -1;
+    if (!session->output_card || session->lost_access)
+      return 0;
+    any_attached |= port->attached;
+  }
+  if (!any_attached && now >= session->card_retry) {
+    // All configured outputs may have been lost with the underlying device.
+    (void)close_drm(session);
+    session->card_retry = now + device_retry_ms;
+  }
+  return presented;
 }
 
 int lame_session_step(struct lame_session *session) {
-  session->presentation_ready = false;
+  for (unsigned i = 0; i < session->output_count; i++) {
+    session->outputs[i].presentation_ready = false;
+    session->outputs[i].flipped = false;
+  }
   if (libseat_dispatch(session->seat, 0) < 0 && errno != EINTR)
     return fail(session, "dispatch libseat");
   if (session->pending_disable && acknowledge_disable(session) < 0)
@@ -819,39 +952,22 @@ int lame_session_step(struct lame_session *session) {
   uint64_t now;
   if (monotonic_time(&now) < 0)
     return fail(session, "read the KMS event loop clock");
-  bool hotplug = read_hotplug(session, now);
-  if (session->drm_fd < 0) {
-    if (apply_request(session) < 0)
-      return -1;
-    if (now < session->next_retry)
-      return 0;
-    session->next_retry = now + device_retry_ms;
-    if (open_output(session, true) < 0)
-      return 0;
-    fprintf(stderr, "KMS output %s available\n", session->selected_connector);
-  }
-  if (check_connector(session, now, hotplug) < 0)
+  bool had_input = can_dispatch_input(session);
+  int presented = step_outputs(session, now, read_hotplug(session, now));
+  if (presented < 0)
     return -1;
-  if (session->drm_fd < 0 || session->lost_access)
-    return 0;
-  if (lame_output_card_dispatch(session->output_card) < 0)
-    return handle_display_error(session, now, "dispatch KMS page flip");
-  bool presented = lame_output_take_flip(session->output);
-  if (presented && lame_output_take_presentation(session->output, &session->presentation))
-    session->presentation_ready = true;
-  if (!lame_output_pending(session->output)) {
-    session->flip_deadline = 0;
-  } else if (!session->flip_deadline) {
-    session->flip_deadline = now + flip_timeout_ms;
-  } else if (now >= session->flip_deadline) {
-    recover_display(session, now, "waiting for a KMS page flip");
+  if (!can_dispatch_input(session)) {
+    if (had_input)
+      pause_input(session);
     return 0;
   }
-
-  if (apply_request(session) < 0 || settle_output(session, now) < 0)
-    return -1;
-  if (!can_dispatch_input(session))
-    return 0;
+  if (session->path_count && now >= session->next_input) {
+    session->next_input = now + input_scan_ms;
+    if (session->input)
+      rescan_input(session);
+    else if (start_input(session) < 0)
+      fprintf(stderr, "KMS could not reopen input %s: %s\n", session->error, strerror(errno));
+  }
   if (session->input) {
     int status = libinput_dispatch(session->input);
     if (status < 0) {
@@ -860,6 +976,12 @@ int lame_session_step(struct lame_session *session) {
     }
   }
   return presented;
+}
+
+int lame_session_take_flip_at(struct lame_session *session, unsigned index) {
+  bool flipped = session->outputs[index].flipped;
+  session->outputs[index].flipped = false;
+  return flipped;
 }
 
 static uint32_t capabilities(const struct lame_session *session) {
@@ -918,8 +1040,8 @@ static double clamp_position(double position, uint32_t size) {
 }
 
 void lame_session_set_pointer_position(struct lame_session *session, int32_t x, int32_t y) {
-  session->x = clamp_position((double)x / 256, session->width);
-  session->y = clamp_position((double)y / 256, session->height);
+  session->x = clamp_position((double)x / 256, session->pointer_width);
+  session->y = clamp_position((double)y / 256, session->pointer_height);
 }
 
 static int32_t fixed_motion(double pixels) {
@@ -948,8 +1070,8 @@ static int pointer_event(struct lame_session *session, enum libinput_event_type 
     break;
   }
   case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE:
-    session->x = libinput_event_pointer_get_absolute_x_transformed(event, session->width);
-    session->y = libinput_event_pointer_get_absolute_y_transformed(event, session->height);
+    session->x = libinput_event_pointer_get_absolute_x_transformed(event, session->pointer_width);
+    session->y = libinput_event_pointer_get_absolute_y_transformed(event, session->pointer_height);
     break;
   case LIBINPUT_EVENT_POINTER_BUTTON: {
     result->state = libinput_event_pointer_get_button_state(event) == LIBINPUT_BUTTON_STATE_PRESSED;
@@ -970,8 +1092,8 @@ static int pointer_event(struct lame_session *session, enum libinput_event_type 
           event, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL) * 256);
     return result->x || result->y;
   }
-  session->x = clamp_position(session->x, session->width);
-  session->y = clamp_position(session->y, session->height);
+  session->x = clamp_position(session->x, session->pointer_width);
+  session->y = clamp_position(session->y, session->pointer_height);
   result->kind = LAME_MOTION;
   result->x = (int32_t)(session->x * 256);
   result->y = (int32_t)(session->y * 256);
@@ -1110,76 +1232,82 @@ void lame_session_set_lock(struct lame_session *session, bool locked, uint64_t f
     session->idle_blank = false;
 }
 
-uint64_t lame_session_take_lock_frame(struct lame_session *session) {
-  // This session drives one CRTC. All connectors sharing it scan the same framebuffer.
-  if (!session->enabled || !session->connected || !session->power_requested ||
-      session->resume_pending || session->lost_access || !lame_output_powered(session->output))
+uint64_t lame_session_take_lock_frame_at(struct lame_session *session, unsigned index) {
+  struct session_output *port = &session->outputs[index];
+  if (!session->enabled || !port->attached || !port->connected || !port->power_requested ||
+      port->resume_pending || session->lost_access || !lame_output_powered(port->output))
     return 0;
-  uint64_t frame = lame_output_take_lock_frame(session->output, session->output_epoch);
+  uint64_t frame = lame_output_take_lock_frame(port->output, port->epoch);
   return frame == session->lock_frame ? frame : 0;
 }
 
-int lame_session_can_present(const struct lame_session *session) {
-  return session->connected && !session->idle_blank && !session->request && !session->lost_access &&
-    !session->resume_pending && lame_output_can_present(session->output);
+int lame_session_can_present_at(const struct lame_session *session, unsigned index) {
+  const struct session_output *port = &session->outputs[index];
+  return port->attached && port->connected && !session->idle_blank && !(index == 0 && session->request) &&
+    !session->lost_access && !port->resume_pending && lame_output_can_present(port->output);
 }
 
-int lame_session_capture_available(const struct lame_session *session) {
-  return session->enabled && session->drm_fd >= 0 && session->connected &&
-    session->power_requested && !session->idle_blank && !session->locked &&
-    !session->resume_pending && !session->lost_access && lame_output_powered(session->output) &&
-    lame_output_presentation_clock(session->output) == CLOCK_MONOTONIC;
+int lame_session_capture_available_at(const struct lame_session *session, unsigned index) {
+  const struct session_output *port = &session->outputs[index];
+  return session->enabled && port->attached && port->connected && port->power_requested && !session->idle_blank &&
+    !session->locked && !port->resume_pending && !session->lost_access &&
+    lame_output_powered(port->output) && lame_output_presentation_clock(port->output) == CLOCK_MONOTONIC;
 }
 
-int lame_session_read_capture(struct lame_session *session, bool drawing, uint32_t *pixels) {
-  if (!lame_session_capture_available(session)) {
+int lame_session_read_capture_at(struct lame_session *session, unsigned index, bool drawing, uint32_t *pixels) {
+  if (!lame_session_capture_available_at(session, index)) {
     errno = EBUSY;
     return -1;
   }
-  return lame_output_read_pixels(session->output, drawing, pixels);
+  return lame_output_read_pixels(session->outputs[index].output, drawing, pixels);
 }
 
 int lame_session_presentation_clock(const struct lame_session *session) {
-  return lame_output_presentation_clock(session->output);
+  return lame_output_presentation_clock(session->outputs[0].output);
 }
 
-int lame_session_presentation_pending(const struct lame_session *session) {
-  return session->drm_fd >= 0 && session->output && lame_output_pending(session->output);
+int lame_session_presentation_pending_at(const struct lame_session *session, unsigned index) {
+  const struct session_output *port = &session->outputs[index];
+  return port->attached && lame_output_pending(port->output);
 }
 
-int lame_session_take_presentation(struct lame_session *session, struct lame_presentation_sample *sample) {
-  if (!session->presentation_ready)
+int lame_session_take_presentation_at(struct lame_session *session, unsigned index,
+                                      struct lame_presentation_sample *sample) {
+  struct session_output *port = &session->outputs[index];
+  if (!port->presentation_ready)
     return 0;
-  *sample = session->presentation;
-  session->presentation_ready = false;
+  *sample = port->presentation;
+  port->presentation_ready = false;
   return 1;
 }
 
-static int presentation_error(struct lame_session *session) {
-  int error = errno;
-  uint64_t now;
-  if (monotonic_time(&now) < 0)
-    return fail(session, "read the KMS presentation clock");
-  errno = error;
-  return handle_display_error(session, now, "submit KMS page flip");
-}
-
-static int submitted_frame(struct lame_session *session, int status) {
-  if (status < 0)
-    return presentation_error(session);
-  lame_output_tag_lock_frame(session->output, session->lock_frame, session->output_epoch);
+static int submitted_frame(struct lame_session *session, struct session_output *port, int status) {
+  if (status < 0) {
+    int error = errno;
+    uint64_t now;
+    if (monotonic_time(&now) < 0)
+      return fail(session, "read the KMS presentation clock");
+    errno = error;
+    bool had_input = can_dispatch_input(session);
+    int result = handle_display_error(session, port, now, "submit KMS page flip");
+    if (had_input && !can_dispatch_input(session))
+      pause_input(session);
+    return result;
+  }
+  lame_output_tag_lock_frame(port->output, session->lock_frame, port->epoch);
   return 0;
 }
 
 int lame_session_present(struct lame_session *session, const uint32_t *pixels,
                          int cursor_x, int cursor_y) {
-  return lame_session_present_cursor(session, pixels, cursor_x, cursor_y, NULL);
+  return lame_session_present_cursor_at(session, 0, pixels, cursor_x, cursor_y, NULL);
 }
 
-int lame_session_present_cursor(struct lame_session *session, const uint32_t *pixels,
-                                int cursor_x, int cursor_y, const struct lame_cursor_overlay *cursor) {
-  return submitted_frame(session,
-    lame_output_present_cursor(session->output, pixels, cursor_x, cursor_y, cursor));
+int lame_session_present_cursor_at(struct lame_session *session, unsigned index, const uint32_t *pixels,
+                                   int cursor_x, int cursor_y, const struct lame_cursor_overlay *cursor) {
+  struct session_output *port = &session->outputs[index];
+  return submitted_frame(session, port,
+    lame_output_present_cursor(port->output, pixels, cursor_x, cursor_y, cursor));
 }
 
 #ifdef LAME_GPU
@@ -1187,14 +1315,65 @@ struct lame_renderer *lame_session_renderer(const struct lame_session *session) 
   return session->renderer;
 }
 
-int lame_session_begin_gpu(struct lame_session *session, struct lame_damage *damage,
-                           int cursor_x, int cursor_y) {
-  if (lame_output_begin_gpu(session->output, damage, cursor_x, cursor_y) < 0)
+int lame_session_begin_gpu_at(struct lame_session *session, unsigned index, struct lame_damage *damage,
+                              int cursor_x, int cursor_y) {
+  if (lame_output_begin_gpu(session->outputs[index].output, damage, cursor_x, cursor_y) < 0)
     return fail(session, "begin GPU rendering");
   return 0;
 }
 
+int lame_session_present_gpu_at(struct lame_session *session, unsigned index) {
+  struct session_output *port = &session->outputs[index];
+  return submitted_frame(session, port, lame_output_present_gpu(port->output));
+}
+#endif
+
+uint64_t lame_session_output_epoch(const struct lame_session *session) {
+  return lame_session_output_epoch_at(session, 0);
+}
+
+void lame_session_mode(const struct lame_session *session,
+                       uint32_t *width, uint32_t *height, uint32_t *refresh_mhz) {
+  lame_session_mode_at(session, 0, width, height, refresh_mhz);
+}
+
+uint64_t lame_session_take_lock_frame(struct lame_session *session) {
+  return lame_session_take_lock_frame_at(session, 0);
+}
+
+int lame_session_can_present(const struct lame_session *session) {
+  return lame_session_can_present_at(session, 0);
+}
+
+int lame_session_capture_available(const struct lame_session *session) {
+  return lame_session_capture_available_at(session, 0);
+}
+
+int lame_session_read_capture(struct lame_session *session, bool drawing, uint32_t *pixels) {
+  return lame_session_read_capture_at(session, 0, drawing, pixels);
+}
+
+int lame_session_presentation_pending(const struct lame_session *session) {
+  return lame_session_presentation_pending_at(session, 0);
+}
+
+int lame_session_take_presentation(struct lame_session *session,
+                                   struct lame_presentation_sample *sample) {
+  return lame_session_take_presentation_at(session, 0, sample);
+}
+
+int lame_session_present_cursor(struct lame_session *session, const uint32_t *pixels,
+                                int cursor_x, int cursor_y, const struct lame_cursor_overlay *cursor) {
+  return lame_session_present_cursor_at(session, 0, pixels, cursor_x, cursor_y, cursor);
+}
+
+#ifdef LAME_GPU
+int lame_session_begin_gpu(struct lame_session *session, struct lame_damage *damage,
+                           int cursor_x, int cursor_y) {
+  return lame_session_begin_gpu_at(session, 0, damage, cursor_x, cursor_y);
+}
+
 int lame_session_present_gpu(struct lame_session *session) {
-  return submitted_frame(session, lame_output_present_gpu(session->output));
+  return lame_session_present_gpu_at(session, 0);
 }
 #endif

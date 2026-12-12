@@ -229,6 +229,19 @@ suite "Wayland output lifecycle":
       check secondary.pixels[8] == 0xff00_00ff'u32
       check secondary.pixels[16] == 0
 
+      peer.request(9, 3, [17'u32])
+      peer.request(9, 6)
+      peer.exchange(host)
+      check host.hasPendingFrames(first)
+      check not host.hasPendingFrames(second)
+      host.repaint(second, 100)
+      check host.hasPendingFrames(first)
+      host.repaint(first, 200)
+      peer.exchange(host)
+      check peer.eventWord(17, 0) == 200
+      check peer.eventWord(1, 1) == 17
+      check not host.hasPendingFrames()
+
       peer.bindGlobal(second, "wl_output", 17, 3)
       peer.exchange(host)
       discard peer.event(17, 0)

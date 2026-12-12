@@ -199,7 +199,9 @@ drmModeConnectorPtr drmModeGetConnector(int fd, uint32_t id) {
   result->encoder_id = route[index] ? encoders[index] : 0;
   result->connector_id = id;
   const char *unplugged = getenv("LAME_MOCK_UNPLUGGED_PATH");
-  result->connection = getenv("LAME_MOCK_UNPLUGGED") || (unplugged && access(unplugged, F_OK) == 0)
+  const char *port = getenv("LAME_MOCK_UNPLUGGED_CONNECTOR");
+  bool selected = !port || !strcmp(port, index == 0 ? "DP-3" : "DP-4");
+  result->connection = getenv("LAME_MOCK_UNPLUGGED") || (selected && unplugged && access(unplugged, F_OK) == 0)
     ? DRM_MODE_DISCONNECTED : DRM_MODE_CONNECTED;
   return result;
 }
@@ -378,9 +380,13 @@ int drmModePageFlip(int fd, uint32_t id, uint32_t fb, uint32_t flags, void *data
 
 int drmHandleEvent(int fd, drmEventContextPtr ctx) {
   int index = -1;
-  for (int i = 0; i < output_count; i++)
+  const char *hold_second = getenv("LAME_MOCK_HOLD_SECOND_FLIP_PATH");
+  for (int i = 0; i < output_count; i++) {
+    if (i == 1 && hold_second && access(hold_second, F_OK) == 0)
+      continue;
     if (flips[i].data && (index < 0 || flips[i].order < flips[index].order))
       index = i;
+  }
   const char *hold = getenv("LAME_MOCK_HOLD_FLIP_PATH");
   if (index < 0 || getenv("LAME_MOCK_HOLD_FLIP") || (hold && access(hold, F_OK) == 0) ||
       (getenv("LAME_MOCK_DELAY_FLIP") && pending_polls++ < 10))
@@ -398,6 +404,13 @@ int drmHandleEvent(int fd, drmEventContextPtr ctx) {
     abort();
   unsigned seconds = (unsigned)time.tv_sec, microseconds = (unsigned)(time.tv_nsec / 1000);
   flipped++;
+  if (getenv("LAME_MOCK_TRACE_PIXELS")) {
+    uint32_t fb = front[index], pixel;
+    off_t offset = buffer_offset(fb) + 32 * pitches_by_handle[fb] + 63 * 4;
+    if (pread(fd, &pixel, sizeof(pixel), offset) != sizeof(pixel))
+      abort();
+    fprintf(stderr, "mock scanout %u %06x\n", crtcs[index], pixel & 0x00ffffff);
+  }
   ctx->page_flip_handler(fd, ++frame[index], seconds, microseconds, flips[index].data);
   if (getenv("LAME_MOCK_TRACE_FLIPS"))
     fprintf(stderr, "mock flip %d %u %u\n", flipped, seconds, microseconds * 1000);

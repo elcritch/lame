@@ -283,6 +283,16 @@ proc observe*(selector: var ScreenshotSelector, event: InputEvent) =
     return
   let display = selector.display
   let pointer = display.pointerState()
+  # Only the primary monitor shows the consent panel. Coordinates on another
+  # monitor must not be clamped onto the edge of a selection.
+  let lx = int32(pointer.x) shr 8
+  let ly = int32(pointer.y) shr 8
+  if lx < 0 or ly < 0 or lx >= selector.geometry.logicalWidth or
+      ly >= selector.geometry.logicalHeight:
+    if event.kind == pointerButton:
+      selector.pressed = false
+      selector.pressedControl = noControl
+    return
   let (px, py) = selector.geometry.physicalPointer(pointer.x, pointer.y)
   let x = int64(px) shr 8
   let y = int64(py) shr 8
