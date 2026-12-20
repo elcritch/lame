@@ -24,7 +24,7 @@ jobs:
             build-essential ca-certificates curl xz-utils pkg-config \
             libseat-dev libdrm-dev libinput-dev libxkbcommon-dev \
             libgbm-dev libegl-dev libgles-dev libxcursor-dev libglib2.0-dev libpng-dev \
-            libpipewire-0.3-dev libx11-dev libxext-dev libxrender-dev foot fonts-dejavu-core
+            libpipewire-0.3-dev libx11-dev libxext-dev libxrender-dev foot fonts-dejavu-core xterm
           if [ ! -d /tmp/.X11-unix ]; then sudo install -d -m 1777 /tmp/.X11-unix; fi
       - name: Install Nimony and Nim
         run: |
@@ -57,7 +57,7 @@ jobs:
         with:
           release: '15.1'
           copyback: false
-          prepare: pkg install -y curl git python3 pkgconf seatd libdrm libinput libxkbcommon mesa-libs libglvnd libXcursor glib png pipewire
+          prepare: pkg install -y curl git python3 pkgconf seatd libdrm libinput libxkbcommon mesa-libs libglvnd libXcursor glib png pipewire xterm
           run: |
             set -eu
             toolchain=$(mktemp -d /tmp/lame-toolchain.XXXXXX)

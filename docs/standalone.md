@@ -41,12 +41,25 @@ GPU finishes reading it. For the rendering and scanout tests, see the
 
 With Xorg stopped, run the launcher from your console as a user in the
 `video` group. It starts a private `seatd` instance and shuts it down with
-your session. Install `seatd` and the apps for the mode you want.
+your session. Install `seatd` and the apps for the mode you want. Build the
+launcher with Nim 2.2.12 or later from the repository root.
+
+```sh
+nim c -d:release -o:build/startlame tools/startlame.nim
+```
 
 | Command | What opens | How to return to the console |
 | --- | --- | --- |
-| `./tools/start-lame.sh wayland` | Foot | Exit the first Foot shell. |
-| `./tools/start-lame.sh x11` | Fluxbox and xterm | Exit Fluxbox from its desktop menu. |
+| `./build/startlame wayland` | Foot | Exit the first Foot shell. |
+| `./build/startlame x11` | Fluxbox and xterm | Exit Fluxbox from its desktop menu. |
+
+The launcher tracks the compositor, the window manager, and the first terminal.
+If the compositor exits, the launcher stops the other desktop processes it
+started and returns to the console. Desktop clients start in separate terminal
+sessions, so their child processes cannot continue reading from the console.
+Ctrl+C and console hangup request an orderly shutdown. The compositor releases
+its devices before `seatd-launch` stops the private seat daemon.
+The existing `tools/start-lame.sh` command delegates to the same executable.
 
 The default is `wayland`. For `x11`, add `-d:lameNativeX11` to the build
 above. Native Wayland apps can also run in the X11 session. See the

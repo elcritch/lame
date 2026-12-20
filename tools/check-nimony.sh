@@ -61,10 +61,22 @@ if [ -d deps/cborious/src ]; then wm_flag=-d:lameWindowManager; fi
   -o:"$build/mock-standalone" examples/standalone.nim
 "${PYTHON:-python3}" -B tests/kms/dual_output.py "$build/mock-standalone"
 "$nim" c --outdir:"$build" tests/kms/tstart_lame.nim
-"$build/tstart_lame" "$build/mock-standalone"
-"$build/tstart_lame" "$build/mock-standalone" x11
+"$nim" c -d:release -o:"$build/startlame" tools/startlame.nim
+"$build/tstart_lame" "$build/mock-standalone" "$build/startlame"
+"$build/tstart_lame" "$build/mock-standalone" "$build/startlame" x11
 if [ -n "$wm_flag" ]; then
-  "$build/tstart_lame" "$build/mock-standalone" external
+  "$build/tstart_lame" "$build/mock-standalone" "$build/startlame" external
+fi
+
+if command -v xterm >/dev/null 2>&1 && pkg-config --exists x11; then
+  printf '\nTesting xterm command input and scrolling on mock DRM\n'
+  x11_cflags=$(pkg-config --cflags x11)
+  x11_libs=$(pkg-config --libs x11)
+  # shellcheck disable=SC2086
+  "$cc" -std=c17 -Wall -Wextra -Werror $x11_cflags tests/x11/xterm.c \
+    $x11_libs -o "$build/xterm-client"
+  "$nim" c --outdir:"$build" tests/kms/txterm.nim
+  "$build/txterm" "$build/mock-standalone" "$build/xterm-client"
 fi
 
 if pkg-config --exists libpng; then

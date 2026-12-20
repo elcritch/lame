@@ -220,6 +220,62 @@ static void check_menu_drawing(Display *display) {
   assert(last_error == 0);
 }
 
+static void check_copy_exposures(Display *display, Display *observer) {
+  Window root = DefaultRootWindow(display);
+  Window window = XCreateSimpleWindow(display, root, 0, 0, 8, 8, 0, 0, 0x123456);
+  XMapWindow(display, window);
+  Pixmap source = XCreatePixmap(display, root, 4, 4, 24);
+  Pixmap bitmap = XCreatePixmap(display, root, 4, 4, 1);
+  GC gc = XCreateGC(display, window, 0, NULL);
+  GC quiet = XCreateGC(display, window, 0, NULL);
+  XEvent event;
+
+  XCopyArea(display, window, window, gc, 0, 1, 8, 7, 0, 0);
+  XSync(display, False);
+  assert(XCheckTypedEvent(display, NoExpose, &event));
+  assert(event.xnoexpose.drawable == window && event.xnoexpose.major_code == 62);
+
+  XSetForeground(display, gc, 0xabcdef);
+  XFillRectangle(display, window, gc, 0, 0, 8, 8);
+  XSelectInput(observer, window, ExposureMask);
+  XSync(observer, False);
+  XRectangle clip = {3, 1, 3, 4};
+  XSetClipRectangles(display, gc, 0, 0, &clip, 1, Unsorted);
+  XCopyArea(display, source, window, gc, 2, 0, 4, 4, 2, 1);
+  XSync(display, False);
+  assert(XCheckTypedEvent(display, GraphicsExpose, &event));
+  const XGraphicsExposeEvent *area = &event.xgraphicsexpose;
+  assert(area->drawable == window && area->major_code == 62 && area->minor_code == 0);
+  assert(area->x == 4 && area->y == 1 && area->width == 2 && area->height == 4);
+  assert(area->count == 0);
+  assert(pixel(display, window, 3, 1) == 0);
+  assert(pixel(display, window, 4, 1) == 0x123456);
+  assert(pixel(display, window, 2, 1) == 0xabcdef);
+  XSync(observer, False);
+  assert(!XCheckTypedEvent(observer, GraphicsExpose, &event));
+  assert(!XCheckTypedEvent(observer, NoExpose, &event));
+
+  XSetClipMask(display, gc, None);
+  XCopyPlane(display, bitmap, window, gc, 0, 0, 4, 4, 0, 0, 1);
+  XSync(display, False);
+  assert(XCheckTypedEvent(display, NoExpose, &event));
+  assert(event.xnoexpose.drawable == window && event.xnoexpose.major_code == 63);
+
+  XSetGraphicsExposures(display, gc, False);
+  XCopyGC(display, gc, GCGraphicsExposures, quiet);
+  XCopyArea(display, window, window, gc, 0, 1, 8, 7, 0, 0);
+  XCopyPlane(display, bitmap, window, quiet, 0, 0, 5, 5, 0, 0, 1);
+  XSync(display, False);
+  assert(!XCheckTypedEvent(display, NoExpose, &event));
+  assert(!XCheckTypedEvent(display, GraphicsExpose, &event));
+  assert(last_error == 0);
+  XFreeGC(display, gc);
+  XFreeGC(display, quiet);
+  XFreePixmap(display, source);
+  XFreePixmap(display, bitmap);
+  XDestroyWindow(display, window);
+}
+
 int main(void) {
   XSetErrorHandler(observe_error);
   Display *wm = XOpenDisplay(NULL), *app = XOpenDisplay(NULL);
@@ -234,6 +290,7 @@ int main(void) {
   check_temporary_pixmap(wm);
   check_window_backgrounds(wm);
   check_menu_drawing(wm);
+  check_copy_exposures(wm, app);
   for (int i = 0; i < 144; ++i)
     XDestroyWindow(wm, menus[i]);
   XSelectInput(wm, root, SubstructureRedirectMask | SubstructureNotifyMask);

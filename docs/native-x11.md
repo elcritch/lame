@@ -22,6 +22,11 @@ Exit Fluxbox to stop LAME and return to the console. Closing xterm alone
 leaves the desktop running. Native Wayland clients such as `foot` can still
 connect. Fluxbox manages only X11 windows.
 
+The launcher disconnects the window manager and its menu commands from console
+input and writes their output to `$XDG_RUNTIME_DIR/window-manager.log` for the
+life of the session. Use `xterm -e` for menu entries that run terminal programs,
+for example `[exec] (Easy Editor) {xterm -e ee}` in your Fluxbox menu.
+
 Set the `x11` key in [window-managers.json](standalone.md#choose-a-window-manager)
 to change the default manager. To try a different manager and display for
 one session, run
@@ -69,6 +74,7 @@ and request sizes. Fluxbox may warn about missing SHAPE, XINERAMA and RANDR
 extensions. GLX, XKB and XInput2 are also unavailable. Only pixmaps support
 temporary retention after a client disconnects. Core clipping supports
 rectangles and clearing the mask. Pixmap clip masks are unsupported.
+CopyArea and CopyPlane send the graphics exposure events used by xterm scrolling.
 The RENDER subset has no gradients, transforms, or subpixel glyph compositing.
 MIT-SHM has no shared pixmaps or file-descriptor requests.
 

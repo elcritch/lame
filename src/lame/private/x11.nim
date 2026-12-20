@@ -21,6 +21,7 @@ const
   maxPixmaps = 128
   maxGraphics = 128
   maxClipRectangles = 64
+  gcGraphicsExposures = 1'u32 shl 16
   gcClipX = 1'u32 shl 17
   gcClipY = 1'u32 shl 18
   gcClipMask = 1'u32 shl 19
@@ -62,6 +63,7 @@ type
     id, foreground, background, font, planeMask: uint32
     operation: uint8
     windingFill: bool
+    graphicsExposures: bool = true
 
   PolygonPoint = tuple[x, y: int]
   PolygonCrossing = tuple[x, direction: int]
@@ -760,6 +762,67 @@ func allows(clip: Clip, x, y: int): bool =
     if cx >= area.x and cy >= area.y and cx < area.x + area.width and cy < area.y + area.height:
       return true
   false
+
+proc finishCopy(s: X11Server, p: Peer, dest: Drawable, gc: GraphicsContext,
+                requested, copied: Rect, opcode: byte) =
+  # Window pixels are retained in LAME, so only source coordinates outside the
+  # drawable can require exposure. Split the uncopied area into four strips.
+  var exposed: seq[Rect] = @[]
+  template addExposed(area: Rect) =
+    let strip = area
+    if strip.width > 0 and strip.height > 0:
+      if gc.clip.region == nil:
+        exposed.add(strip)
+      else:
+        for i in 0 ..< gc.clip.region.rectangles.len:
+          var clip = gc.clip.region.rectangles[i]
+          clip.x += int64(gc.clip.x)
+          clip.y += int64(gc.clip.y)
+          let visible = intersect(strip, clip)
+          if visible.width > 0 and visible.height > 0:
+            exposed.add(visible)
+
+  if requested != copied:
+    if copied.width == 0 or copied.height == 0:
+      addExposed(requested)
+    else:
+      let right = copied.x + copied.width
+      let bottom = copied.y + copied.height
+      addExposed(Rect(x: requested.x, y: requested.y, width: requested.width,
+        height: copied.y - requested.y))
+      addExposed(Rect(x: requested.x, y: bottom, width: requested.width,
+        height: requested.y + requested.height - bottom))
+      addExposed(Rect(x: requested.x, y: copied.y, width: copied.x - requested.x,
+        height: copied.height))
+      addExposed(Rect(x: right, y: copied.y, width: requested.x + requested.width - right,
+        height: copied.height))
+
+  let w = s.window(dest.id)
+  if w != nil:
+    for i in 0 ..< exposed.len:
+      s.paintBackground(w, exposed[i])
+    if requested.width > 0 and requested.height > 0:
+      s.dirty(w)
+  if not gc.graphicsExposures:
+    return
+
+  var event = default(Packet)
+  event.put32(4, dest.id)
+  if exposed.len == 0:
+    event[0] = 14 # NoExposure
+    event[10] = opcode
+    p.event(event)
+  else:
+    event[0] = 13 # GraphicsExposure
+    event[20] = opcode
+    for i in 0 ..< exposed.len:
+      let area = exposed[i]
+      event.put16(8, int(area.x))
+      event.put16(10, int(area.y))
+      event.put16(12, int(area.width))
+      event.put16(14, int(area.height))
+      event.put16(18, exposed.len - i - 1)
+      p.event(event)
 
 proc putPixel(d: Drawable, gc: GraphicsContext, x, y: int, color: uint32) =
   if x < 0 or y < 0 or x >= d.frame.width or y >= d.frame.height:

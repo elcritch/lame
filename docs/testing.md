@@ -10,6 +10,11 @@ Install Nimony 0.6.4, Nim 2.2.12 or later, Python 3, and the
 test uses an isolated X11 display in the standard `/tmp/.X11-unix` directory.
 Ensure the directory exists before running the suite. Replay the Atlas lock
 first to include the external Wayland manager launch test.
+The pseudoterminal tests check that a menu command cannot read or write the
+console after a normal exit or a compositor crash. They also check that Ctrl+C
+and hangup let the seat wrapper collect the desktop's exit status. With xterm
+and the Xlib development files installed, the real-xterm test checks command
+execution and prompt redraw after scrolling on mock DRM.
 With GLib and libpng installed, the script builds the Screenshot fixtures.
 Add the PipeWire development files to build the ScreenCast fixtures too.
 

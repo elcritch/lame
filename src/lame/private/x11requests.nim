@@ -659,6 +659,9 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     let fillRule = data.value(base, mask, 1'u32 shl 9, uint32(gc.windingFill))
     require(fillRule <= 1, 2, fillRule)
     gc.windingFill = fillRule == 1
+    let exposures = data.value(base, mask, gcGraphicsExposures, uint32(gc.graphicsExposures))
+    require(exposures <= 1, 2, exposures)
+    gc.graphicsExposures = exposures == 1
     gc.font = data.value(base, mask, 1'u32 shl 14, gc.font)
     if (mask and gcClipX) != 0:
       gc.clip.x = cast[int16](uint16(data.value(base, mask, gcClipX, 0) and 65535)).int
@@ -683,6 +686,8 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     if (mask and 8) != 0: p.graphics[index].background = src.background
     if (mask and (1'u32 shl 9)) != 0: p.graphics[index].windingFill = src.windingFill
     if (mask and (1'u32 shl 14)) != 0: p.graphics[index].font = src.font
+    if (mask and gcGraphicsExposures) != 0:
+      p.graphics[index].graphicsExposures = src.graphicsExposures
     if (mask and gcClipX) != 0: p.graphics[index].clip.x = src.clip.x
     if (mask and gcClipY) != 0: p.graphics[index].clip.y = src.clip.y
     if (mask and gcClipMask) != 0: p.graphics[index].clip.region = src.clip.region
@@ -724,22 +729,31 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     let sy = data.s16(18)
     let dx = data.s16(20)
     let dy = data.s16(22)
-    let left = max(0, max(-sx, -dx))
-    let top = max(0, max(-sy, -dy))
-    let right = min(data.u16(24), min(source.frame.width - sx, dest.frame.width - dx))
-    let bottom = min(data.u16(26), min(source.frame.height - sy, dest.frame.height - dy))
-    if right > left and bottom > top:
-      var saved = newSeq[uint32]((right - left) * (bottom - top))
-      let plane = if data[0] == 63: data.u32(28) else: 0'u32
+    let plane = if data[0] == 63: data.u32(28) else: 0'u32
+    if data[0] == 63:
+      require(plane != 0 and (plane and (plane - 1)) == 0 and
+        (source.depth == 32 or (plane shr source.depth) == 0), 2, plane)
+    let requested = intersect(
+      Rect(x: int64(dx), y: int64(dy), width: int64(data.u16(24)), height: int64(data.u16(26))),
+      Rect(width: int64(dest.frame.width), height: int64(dest.frame.height)))
+    let copied = intersect(requested, Rect(x: int64(dx - sx), y: int64(dy - sy),
+      width: int64(source.frame.width), height: int64(source.frame.height)))
+    if copied.width > 0 and copied.height > 0:
+      let left = int(copied.x)
+      let top = int(copied.y)
+      let width = int(copied.width)
+      let right = left + width
+      let bottom = top + int(copied.height)
+      var saved = newSeq[uint32](width * int(copied.height))
       for y in top ..< bottom:
         for x in left ..< right:
-          let pixel = source.frame.pixels[(sy + y) * source.frame.width + sx + x]
-          saved[(y - top) * (right - left) + x - left] =
+          let pixel = source.frame.pixels[(y + sy - dy) * source.frame.width + x + sx - dx]
+          saved[(y - top) * width + x - left] =
             if plane == 0: pixel elif (pixel and plane) != 0: gc.foreground else: gc.background
       for y in top ..< bottom:
         for x in left ..< right:
-          dest.putPixel(gc, dx + x, dy + y, saved[(y - top) * (right - left) + x - left])
-      s.dirty(s.window(dest.id))
+          dest.putPixel(gc, x, y, saved[(y - top) * width + x - left])
+    s.finishCopy(p, dest, gc, requested, copied, data[0])
   of 64, 65, 66, 67, 70: # PolyPoint, PolyLine, PolySegment, PolyRectangle, PolyFillRectangle
     require(data.len >= 12, 16)
     let d = drawableAt(4)
