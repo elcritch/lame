@@ -6,9 +6,10 @@ when defined(nimony):
 else:
   import std/posix as systemPosix
   import ./errors
-import std/strutils
+import std/[algorithm, strutils]
 import ../[input, shm, transport, wire]
 import ./[displaysocket, oscompat, scene, x11font, x11keys, x11render, x11shm, x11socket, x11wire]
+from ./layershell import backgroundBand
 from ./xdgshell import Rect, intersect
 include ./errorpragmas
 
@@ -60,6 +61,10 @@ type
     clip: Clip
     id, foreground, background, font, planeMask: uint32
     operation: uint8
+    windingFill: bool
+
+  PolygonPoint = tuple[x, y: int]
+  PolygonCrossing = tuple[x, direction: int]
 
   Property = object
     atom, kind: uint32
@@ -73,6 +78,9 @@ type
     retained: int
     detached, temporary: bool
 
+  BackgroundKind = enum
+    noBackground, parentRelative, backgroundPixel, backgroundPixmap
+
   Window = ref object
     drawable: Drawable
     parent: uint32
@@ -80,6 +88,8 @@ type
     properties: seq[Property]
     x, y, width, height, border: int
     background, borderColor, doNotPropagate: uint32
+    backgroundKind: BackgroundKind
+    tile: Drawable
     selections: array[maxPeers, uint32]
     layer: Layer
     inputOnly, overrideRedirect, mapped, dirty: bool
@@ -163,17 +173,18 @@ func window(s: X11Server, id: uint32): Window =
       return w
   nil
 
+func pixmap(s: X11Server, id: uint32): Drawable =
+  for i in 0 ..< s.pixmaps.len:
+    let tile = s.pixmaps[i]
+    if tile.id == id:
+      return tile
+  nil
+
 func drawable(s: X11Server, id: uint32): Drawable =
   let w = s.window(id)
-  if w != nil:
-    if not w.inputOnly:
-      return w.drawable
-  else:
-    for pixmapIndex in 0 ..< s.pixmaps.len:
-      let pixmap = s.pixmaps[pixmapIndex]
-      if pixmap.id == id:
-        return pixmap
-  nil
+  if w == nil: s.pixmap(id)
+  elif w.inputOnly: nil
+  else: w.drawable
 
 func gcSlot(p: Peer, id: uint32): int =
   for i in 0 ..< p.graphics.len:
@@ -204,12 +215,14 @@ func picture(s: X11Server, id: uint32): Picture =
         return p.pictures[i]
   nil
 
-proc releasePicture(s: X11Server, p: Peer, slot: int) =
-  let d = p.pictures[slot].drawable
+proc releaseDrawable(s: X11Server, d: Drawable) =
   if d != nil:
     dec d.retained
     if d.retained == 0 and d.detached:
       s.pixels -= d.frame.pixels.len
+
+proc releasePicture(s: X11Server, p: Peer, slot: int) =
+  s.releaseDrawable(p.pictures[slot].drawable)
   p.pictures.delete(slot)
 
 proc releasePixmap(s: X11Server, d: Drawable) =
@@ -311,6 +324,51 @@ proc newImage(s: X11Server, d: Drawable, width, height: int, color: uint32): boo
       next.pixels[y * width + x] = d.frame.pixels[y * d.frame.width + x]
   d.frame = move(next)
   s.pixels += count - previous
+  true
+
+proc paintBackground(s: X11Server, w: Window, area: Rect) =
+  var source = w
+  var originX, originY = 0
+  # A ParentRelative child shares the parent's tile origin, including borders.
+  while source.backgroundKind == parentRelative:
+    originX += source.x + source.border
+    originY += source.y + source.border
+    source = s.window(source.parent)
+  if source.backgroundKind == noBackground:
+    return
+  let d = w.drawable
+  let tile = source.tile
+  for y in int(area.y) ..< int(area.y + area.height):
+    let row = y * d.frame.width
+    if tile == nil:
+      for x in int(area.x) ..< int(area.x + area.width):
+        d.frame.pixels[row + x] = source.background
+    else:
+      let tileWidth = tile.frame.width
+      let tileHeight = tile.frame.height
+      let tileRow = (((y + originY) mod tileHeight + tileHeight) mod tileHeight) * tileWidth
+      for x in int(area.x) ..< int(area.x + area.width):
+        let tileX = ((x + originX) mod tileWidth + tileWidth) mod tileWidth
+        d.frame.pixels[row + x] = tile.frame.pixels[tileRow + tileX]
+
+proc paintNewArea(s: X11Server, w: Window, oldWidth, oldHeight: int) =
+  let width = w.drawable.frame.width
+  let height = w.drawable.frame.height
+  if width > oldWidth:
+    s.paintBackground(w, Rect(x: int64(oldWidth), width: int64(width - oldWidth),
+      height: int64(min(height, oldHeight))))
+  if height > oldHeight:
+    s.paintBackground(w, Rect(y: int64(oldHeight), width: int64(width),
+      height: int64(height - oldHeight)))
+
+proc sizeRoot(s: X11Server, w: Window): bool =
+  let oldWidth = w.drawable.frame.width
+  let oldHeight = w.drawable.frame.height
+  if w.width == oldWidth and w.height == oldHeight:
+    return true
+  if not s.newImage(w.drawable, w.width, w.height, 0):
+    return false
+  s.paintNewArea(w, oldWidth, oldHeight)
   true
 
 proc setup(p: Peer, scene: Scene) {.lameRaises.} =
@@ -480,6 +538,7 @@ proc destroy(s: X11Server, scene: Scene, w: Window) =
         if p.saveSet[i] == w.xid:
           p.saveSet.delete(i)
   s.pixels -= w.drawable.frame.pixels.len
+  s.releaseDrawable(w.tile)
   for propertyIndex in 0 ..< w.properties.len:
     let property = w.properties[propertyIndex]
     s.propertyBytes -= property.bytes.len
@@ -557,6 +616,15 @@ proc renderTree(s: X11Server, w: Window, target: var ShmFrame, x, y: int, clip: 
 
 proc publish(s: X11Server, scene: Scene) =
   let rootWindow = s.window(root)
+  if rootWindow.dirty:
+    rootWindow.dirty = false
+    let frame = rootWindow.drawable.frame
+    if frame.pixels.len > 0 and scene.storeFrame(rootWindow.layer, frame):
+      if not rootWindow.layer.mapped:
+        scene.show(rootWindow.layer, nil, nil, band = backgroundBand)
+        rootWindow.layer.inputRegion = InputRegion()
+      rootWindow.layer.bounds = rootWindow.outer()
+      scene.markSurfaceChanged(rootWindow.layer, SurfaceDamage(full: true))
   for idIndex in 0 ..< rootWindow.children.len:
     let id = rootWindow.children[idIndex]
     let w = s.window(id)
@@ -609,11 +677,28 @@ proc deleteProperty(s: X11Server, w: Window, index: int) =
   s.propertyEvent(w, atom, true)
 
 proc setAttributes(w: Window, data: openArray[byte], offset: int, mask: uint32, slot: int) =
-  w.background = data.value(offset, mask, 2, w.background) or opaque
   w.borderColor = data.value(offset, mask, 8, w.borderColor) or opaque
   w.overrideRedirect = data.value(offset, mask, 512, uint32(w.overrideRedirect)) != 0
   w.selections[slot] = data.value(offset, mask, 2048, w.selections[slot])
   w.doNotPropagate = data.value(offset, mask, 4096, w.doNotPropagate)
+
+proc setBackground(s: X11Server, w: Window, mask, backgroundId, pixel: uint32,
+                   tile: Drawable) =
+  if (mask and 3) == 0:
+    return
+  s.releaseDrawable(w.tile)
+  w.tile = nil
+  if (mask and 2) != 0:
+    w.backgroundKind = backgroundPixel
+    w.background = pixel or opaque
+  elif backgroundId == 0 or (backgroundId == 1 and w.xid == root):
+    w.backgroundKind = noBackground
+  elif backgroundId == 1:
+    w.backgroundKind = parentRelative
+  else:
+    w.backgroundKind = backgroundPixmap
+    w.tile = tile
+    inc tile.retained
 
 func exclusiveConflict(w: Window, slot: int, mask: uint32): bool =
   for i in 0 ..< w.selections.len:
@@ -729,6 +814,48 @@ proc drawLine(d: Drawable, gc: GraphicsContext, x1, y1, x2, y2: int) =
     if doubled <= dx:
       err += dx
       y += stepY
+
+proc compareCrossings(a, b: PolygonCrossing): int =
+  cmp(a.x, b.x)
+
+proc fillPolygon(d: Drawable, gc: GraphicsContext, points: openArray[PolygonPoint]) =
+  if points.len < 3:
+    return
+  var top = points[0].y
+  var bottom = top
+  for i in 1 ..< points.len:
+    top = min(top, points[i].y)
+    bottom = max(bottom, points[i].y)
+  var crossings: seq[PolygonCrossing] = @[]
+  for y in max(0, top) ..< min(d.frame.height, bottom):
+    crossings.setLen(0)
+    var previous = points[^1]
+    for i in 0 ..< points.len:
+      let next = points[i]
+      var first = previous
+      var last = next
+      previous = next
+      let direction = if first.y <= last.y: 1 else: -1
+      if direction < 0:
+        swap(first, last)
+      if y < first.y or y >= last.y:
+        continue
+      # Round the crossing up to the next pixel. Half-open spans include the
+      # left and top edges so adjacent polygons do not fill a shared edge twice.
+      let height = int64(last.y - first.y)
+      let numerator = int64(y - first.y) * int64(last.x - first.x)
+      let offset = numerator div height + int64(numerator mod height > 0)
+      crossings.add((first.x + int(offset), direction))
+    crossings.sort(compareCrossings)
+    var winding = 0
+    for i in 0 ..< crossings.len - 1:
+      let crossing = crossings[i]
+      winding += crossing.direction
+      if (if gc.windingFill: winding != 0 else: (winding and 1) != 0):
+        let left = max(0, crossing.x)
+        let right = min(d.frame.width, crossings[i + 1].x)
+        for x in left ..< right:
+          d.putPixel(gc, x, y, gc.foreground)
 
 func fontName(name: string): string =
   let requested = name.toLowerAscii()
@@ -897,7 +1024,7 @@ proc service(s: X11Server, p: Peer, scene: Scene, readable: bool): bool {.lameRa
           return false
         p.setup(scene)
       p.received = 0
-      if p.input[0] in [1'u8, 53, 62, 63, 64, 65, 66, 67, 70, 72, 73, shmOpcode, renderOpcode]:
+      if p.input[0] in [1'u8, 53, 62, 63, 64, 65, 66, 67, 69, 70, 72, 73, shmOpcode, renderOpcode]:
         break
   p.transport.flush()
   not p.failed
@@ -933,7 +1060,6 @@ proc disconnect(s: X11Server, scene: Scene, slot: int) =
   for wIndex in 0 ..< s.windows.len:
     let w = s.windows[wIndex]
     w.selections[slot] = 0
-  let rootWindow = s.window(root)
   for idIndex in 0 ..< p.saveSet.len:
     let id = p.saveSet[idIndex]
     let w = s.window(id)
@@ -965,7 +1091,6 @@ proc disconnect(s: X11Server, scene: Scene, slot: int) =
   for i in countdown(s.selections.high, 0):
     if s.selections[i].slot == slot:
       s.selections.delete(i)
-  rootWindow.dirty = true
   for i in 0 ..< maxPeers:
     if s.peers[i] != nil:
       return
@@ -975,6 +1100,7 @@ proc close*(s: X11Server, scene: Scene) =
   if s != nil:
     for slot in 0 ..< maxPeers:
       s.disconnect(scene, slot)
+    scene.remove(s.window(root).layer)
     s.endpoint.close()
     s.lock.close()
 
@@ -995,6 +1121,13 @@ proc dispatchX11*(s: X11Server, scene: Scene, polls: openArray[TPollfd]): bool =
   let rootWindow = s.window(root)
   rootWindow.width = int(scene.width)
   rootWindow.height = int(scene.height)
+  if rootWindow.layer != nil and
+      (rootWindow.width != rootWindow.drawable.frame.width or
+       rootWindow.height != rootWindow.drawable.frame.height):
+    if s.sizeRoot(rootWindow):
+      rootWindow.dirty = true
+    else:
+      scene.remove(rootWindow.layer)
   for i in 0 ..< maxPeers:
     let p = s.peers[i]
     let events = polls[1 + i].revents

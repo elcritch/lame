@@ -14,11 +14,14 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
       let target = s.window(id)
       require(target != nil, 3, id)
       target
-  template drawableAt(offset: int): Drawable =
+  template drawableAt(offset: int, withPixels = true): Drawable =
     block:
       let resource = data.u32(offset)
       let target = s.drawable(resource)
       require(target != nil, 9, resource)
+      when withPixels:
+        if resource == root:
+          require(s.sizeRoot(s.window(root)), 11)
       target
   template gcAt(offset: int): GraphicsContext =
     block:
@@ -26,6 +29,17 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
       let index = p.gcSlot(resource)
       require(index >= 0, 13, resource)
       p.graphics[index]
+
+  template backgroundAt(w: Window, offset: int, mask: uint32): Drawable =
+    block:
+      require(not w.inputOnly or (mask and 3) == 0, 8)
+      let pixmapId = data.value(offset, mask, 1, 0)
+      var tile: Drawable = nil
+      if pixmapId > 1:
+        tile = s.pixmap(pixmapId)
+        require(tile != nil, 4, pixmapId)
+        require(tile.depth == w.drawable.depth, 8, pixmapId)
+      tile
 
   case data[0]
   of 1: # CreateWindow
@@ -50,8 +64,15 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     let w = Window(drawable: d, parent: parent.xid, x: data.s16(12), y: data.s16(14),
       width: width, height: height, border: border)
     w.inputOnly = inputOnly
+    let tile = backgroundAt(w, 32, mask)
     w.setAttributes(data, 32, mask, p.slot)
-    require(inputOnly or s.newImage(d, width, height, w.background), 11)
+    if not inputOnly:
+      s.setBackground(w, mask, data.value(32, mask, 1, 0), data.value(32, mask, 2, 0), tile)
+      if not s.newImage(d, width, height, opaque):
+        s.releaseDrawable(w.tile)
+        p.error(11)
+        return
+      s.paintNewArea(w, 0, 0)
     parent.children.add(id)
     s.windows.add(w)
     var message = default(Packet)
@@ -73,8 +94,11 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     require(validValues(mask, 0x7fff, data.len, 12), 16)
     let events = data.value(12, mask, 2048, w.selections[p.slot])
     require(not w.exclusiveConflict(p.slot, events), 10)
+    let tile = backgroundAt(w, 12, mask)
+    s.setBackground(w, mask, data.value(12, mask, 1, 0), data.value(12, mask, 2, 0), tile)
     w.setAttributes(data, 12, mask, p.slot)
-    s.dirty(w)
+    if id != root:
+      s.dirty(w)
   of 3: # GetWindowAttributes
     let w = windowRequest(8)
     var outp = p.packet(1)
@@ -178,12 +202,16 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
       manager.event(message)
     else:
       let resized = w.width != width or w.height != height
-      require(not resized or w.inputOnly or s.newImage(w.drawable, width, height, w.background), 11)
+      let oldWidth = w.width
+      let oldHeight = w.height
+      require(not resized or w.inputOnly or s.newImage(w.drawable, width, height, opaque), 11)
       w.x = x
       w.y = y
       w.width = width
       w.height = height
       w.border = border
+      if resized and not w.inputOnly:
+        s.paintNewArea(w, oldWidth, oldHeight)
       if (mask and 64) != 0:
         s.restack(scene, w, s.window(w.parent), sibling, stack in [1'u32, 3])
       s.dirty(w)
@@ -587,7 +615,7 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
   of 53: # CreatePixmap
     require(data.len == 16, 16)
     require(s.available(p, id), 14, id)
-    discard drawableAt(8)
+    discard drawableAt(8, false)
     let width = data.u16(12)
     let height = data.u16(14)
     require(width > 0 and height > 0, 2)
@@ -616,7 +644,7 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
                              planeMask: high(uint32), operation: 3)
     if create:
       require(s.available(p, id), 14, id)
-      discard drawableAt(8)
+      discard drawableAt(8, false)
       require(p.graphics.len < maxGraphics, 11)
     else:
       index = p.gcSlot(id)
@@ -628,6 +656,9 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     gc.planeMask = data.value(base, mask, 2, gc.planeMask)
     gc.foreground = data.value(base, mask, 4, gc.foreground) or opaque
     gc.background = data.value(base, mask, 8, gc.background) or opaque
+    let fillRule = data.value(base, mask, 1'u32 shl 9, uint32(gc.windingFill))
+    require(fillRule <= 1, 2, fillRule)
+    gc.windingFill = fillRule == 1
     gc.font = data.value(base, mask, 1'u32 shl 14, gc.font)
     if (mask and gcClipX) != 0:
       gc.clip.x = cast[int16](uint16(data.value(base, mask, gcClipX, 0) and 65535)).int
@@ -650,6 +681,7 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     if (mask and 2) != 0: p.graphics[index].planeMask = src.planeMask
     if (mask and 4) != 0: p.graphics[index].foreground = src.foreground
     if (mask and 8) != 0: p.graphics[index].background = src.background
+    if (mask and (1'u32 shl 9)) != 0: p.graphics[index].windingFill = src.windingFill
     if (mask and (1'u32 shl 14)) != 0: p.graphics[index].font = src.font
     if (mask and gcClipX) != 0: p.graphics[index].clip.x = src.clip.x
     if (mask and gcClipY) != 0: p.graphics[index].clip.y = src.clip.y
@@ -669,6 +701,8 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
   of 61: # ClearArea
     let w = windowRequest(16)
     require(not w.inputOnly, 8)
+    if id == root:
+      require(s.sizeRoot(w), 11)
     let x = data.s16(8)
     let y = data.s16(10)
     let width = if data.u16(12) == 0: max(0, w.width - x) else: data.u16(12)
@@ -676,9 +710,7 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     let d = w.drawable
     let area = intersect(Rect(width: int64(d.frame.width), height: int64(d.frame.height)),
                          Rect(x: int64(x), y: int64(y), width: int64(width), height: int64(height)))
-    for row in int(area.y) ..< int(area.y + area.height):
-      for col in int(area.x) ..< int(area.x + area.width):
-        d.frame.pixels[row * d.frame.width + col] = w.background
+    s.paintBackground(w, area)
     s.dirty(w)
     if data[1] != 0:
       s.expose(w)
@@ -757,19 +789,38 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
       previousX = x
       previousY = y
     s.dirty(s.window(id))
-  of 72: # PutImage (bitmap and the advertised ZPixmap formats)
+  of 69: # FillPoly
+    require(data.len >= 16 and (data.len - 16) mod 4 == 0, 16)
+    require(data[12] <= 2 and data[13] <= 1, 2)
+    let d = drawableAt(4)
+    let gc = gcAt(8)
+    let count = (data.len - 16) div 4
+    require(count <= 256, 11)
+    var points = newSeq[PolygonPoint](count)
+    var origin: PolygonPoint = (0, 0)
+    for i in 0 ..< count:
+      let offset = 16 + i * 4
+      points[i] = (origin.x + data.s16(offset), origin.y + data.s16(offset + 2))
+      if data[13] == 1:
+        origin = points[i]
+    d.fillPolygon(gc, points)
+    s.dirty(s.window(id))
+  of 72: # PutImage (bitmap and the advertised pixmap formats)
     require(data.len >= 24, 16)
     let d = drawableAt(4)
     let gc = gcAt(8)
     let bitmap = data[1] == 0
+    let planar = data[1] == 1
     let packed = data[1] == 2 and d.depth == 1
-    require(bitmap or (data[1] == 2 and data[21] == d.depth and data[20] == 0), 8)
-    require(not bitmap or (data[21] == 1 and data[20] < 32), 8)
+    require(data[1] <= 2, 2, uint32(data[1]))
+    require(data[21] == (if bitmap: 1'u8 else: d.depth), 8)
+    require(if bitmap or planar: data[20] < 32 else: data[20] == 0, 8)
     let width = data.u16(12)
     let height = data.u16(14)
     let leftPad = int(data[20])
-    let stride = if bitmap: strideForDepth(width + leftPad, 1) else: strideForDepth(width, d.depth)
-    require(int64(stride) * int64(height) == data.len - 24, 16)
+    let stride = if bitmap or planar: strideForDepth(width + leftPad, 1) else: strideForDepth(width, d.depth)
+    let planes = if planar: int(d.depth) else: 1
+    require(int64(stride) * height * planes == data.len - 24, 16)
     let dx = data.s16(16)
     let dy = data.s16(18)
     for y in max(0, -dy) ..< min(height, d.frame.height - dy):
@@ -777,7 +828,13 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
         let row = 24 + y * stride
         let bit = x + leftPad
         let pixel =
-          if bitmap or packed:
+          if planar:
+            var value = 0'u32
+            for plane in 0 ..< planes:
+              let packedByte = data[row + plane * height * stride + bit div 8]
+              value = (value shl 1) or uint32((packedByte shr (bit mod 8)) and 1)
+            value
+          elif bitmap or packed:
             let set = ((data[row + bit div 8] shr (bit mod 8)) and 1) != 0
             if packed: uint32(set) elif set: gc.foreground else: gc.background
           elif d.depth == 4:

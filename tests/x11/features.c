@@ -150,6 +150,76 @@ static void check_temporary_pixmap(Display *display) {
   last_error = 0;
 }
 
+static void check_window_backgrounds(Display *display) {
+  Window root = DefaultRootWindow(display);
+  Pixmap tile = XCreatePixmap(display, root, 2, 1, 24);
+  GC gc = XCreateGC(display, tile, 0, NULL);
+  XSetForeground(display, gc, 0x123456);
+  XDrawPoint(display, tile, gc, 0, 0);
+  XSetForeground(display, gc, 0xabcdef);
+  XDrawPoint(display, tile, gc, 1, 0);
+  XFreeGC(display, gc);
+
+  XSetWindowAttributes attributes = {.background_pixmap = tile};
+  Window menu = XCreateWindow(display, root, 1, 1, 4, 4, 0, CopyFromParent,
+                              InputOutput, CopyFromParent, CWBackPixmap, &attributes);
+  attributes.background_pixmap = ParentRelative;
+  Window item = XCreateWindow(display, menu, 1, 1, 2, 2, 0, CopyFromParent,
+                              InputOutput, CopyFromParent, CWBackPixmap, &attributes);
+  XSetWindowBackgroundPixmap(display, root, tile);
+  /* The windows keep their references after the client frees the pixmap ID. */
+  XFreePixmap(display, tile);
+  XClearWindow(display, root);
+  XMapWindow(display, menu);
+  XMapWindow(display, item);
+  assert(pixel(display, root, 3, 0) == 0xabcdef);
+  assert(pixel(display, menu, 2, 3) == 0x123456);
+  assert(pixel(display, item, 0, 0) == 0xabcdef);
+  assert(pixel(display, item, 1, 0) == 0x123456);
+
+  XMoveResizeWindow(display, item, 0, 1, 3, 2);
+  assert(pixel(display, item, 2, 0) == 0x123456);
+  XSetWindowBackgroundPixmap(display, item, None);
+  XClearWindow(display, item);
+  assert(pixel(display, item, 0, 0) == 0xabcdef);
+  XSetWindowBackground(display, menu, 0x660099);
+  XSetWindowBackgroundPixmap(display, item, ParentRelative);
+  XClearWindow(display, item);
+  assert(pixel(display, item, 1, 1) == 0x660099);
+  XDestroyWindow(display, menu);
+  XSetWindowBackground(display, root, 0);
+  XClearWindow(display, root);
+  assert(last_error == 0);
+}
+
+static void check_menu_drawing(Display *display) {
+  Window root = DefaultRootWindow(display);
+  Pixmap surface = XCreatePixmap(display, root, 8, 8, 24);
+  GC gc = XCreateGC(display, surface, 0, NULL);
+  XSetForeground(display, gc, 0xa06020);
+  XPoint arrow[] = {{1, 1}, {5, 3}, {-5, 3}};
+  XFillPolygon(display, surface, gc, arrow, 3, Convex, CoordModePrevious);
+  assert(pixel(display, surface, 2, 4) == 0xa06020);
+  assert(pixel(display, surface, 5, 1) == 0);
+  assert(pixel(display, surface, 2, 7) == 0);
+
+  XImage *image = XCreateImage(display, DefaultVisual(display, DefaultScreen(display)),
+                              24, XYPixmap, 0, NULL, 2, 2, 32, 0);
+  assert(image);
+  image->data = calloc(24 * 2, image->bytes_per_line);
+  assert(image->data);
+  XPutPixel(image, 0, 0, 0xabad1d);
+  XPutPixel(image, 1, 1, 0x127c35);
+  XPutImage(display, surface, gc, image, 0, 0, 3, 4, 2, 2);
+  assert(pixel(display, surface, 3, 4) == 0xabad1d);
+  assert(pixel(display, surface, 4, 5) == 0x127c35);
+  assert(pixel(display, surface, 3, 5) == 0);
+  XDestroyImage(image);
+  XFreeGC(display, gc);
+  XFreePixmap(display, surface);
+  assert(last_error == 0);
+}
+
 int main(void) {
   XSetErrorHandler(observe_error);
   Display *wm = XOpenDisplay(NULL), *app = XOpenDisplay(NULL);
@@ -162,6 +232,8 @@ int main(void) {
   XSync(wm, False);
   assert(last_error == 0);
   check_temporary_pixmap(wm);
+  check_window_backgrounds(wm);
+  check_menu_drawing(wm);
   for (int i = 0; i < 144; ++i)
     XDestroyWindow(wm, menus[i]);
   XSelectInput(wm, root, SubstructureRedirectMask | SubstructureNotifyMask);

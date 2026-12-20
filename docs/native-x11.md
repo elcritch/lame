@@ -60,7 +60,7 @@ of the `DisplayServer`.
 | Window management | Multiple clients and nested windows, event selection, map and configure redirection, reparenting, stacking, geometry, borders, and save sets. |
 | Input | Pointer and keyboard events, focus, asynchronous grabs, and a core US keyboard map. Cursor resources use LAME's compositor cursor. |
 | Inter-client communication | Atoms, window properties, X11 selections and conversion events, and synthetic core events. Selections stay within X11. |
-| Core drawing | Pixmaps, graphics contexts, rectangular clipping (up to 64 rectangles), image upload and readback, pixel and line drawing, rectangle fills, basic TrueColor allocation, and the fixed 6×13 bitmap font. |
+| Core drawing | Pixmaps, tiled and parent-relative window backgrounds, root window backgrounds, graphics contexts, rectangular clipping (up to 64 rectangles), image upload and readback, pixel and line drawing, polygon and rectangle fills, basic TrueColor allocation, and the fixed 6×13 bitmap font. |
 | RENDER | Direct picture formats, clipping, fill, composite, and alpha glyph sets. |
 | MIT-SHM 1.1 | Same-user System V segments for 24-bit ZPixmap uploads and readbacks, with completion events. |
 
