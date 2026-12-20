@@ -103,7 +103,7 @@ proc mapRawWindow(sock: Socket, window: uint32, events = 0'u32, popup = false) =
 proc checkInputBeforeNextStep(host: Process, path: string) =
   let (sock, window) = connectRaw(path)
   defer: sock.close()
-  sock.mapRawWindow(window, 64 or 4) # PointerMotion and ButtonPress
+  sock.mapRawWindow(window, 64 or 4 or 8 or 1 or 2) # Motion, buttons and keys
   sock.fence()
   host.send('m')
   check host.line() == "paused"
@@ -111,10 +111,18 @@ proc checkInputBeforeNextStep(host: Process, path: string) =
   # Rendering can run while the host is between display steps.
   var descriptor = TPollfd(fd: cint(sock.getFd()), events: POLLIN)
   require poll(addr descriptor, 1, 0) == 1
-  let motion = sock.readExact(32)
-  let button = sock.readExact(32)
-  check motion[0] == '\6' and word(motion, 4) == 123 and word(motion, 12) == window
-  check button[0 .. 1] == "\4\1" and word(button, 4) == 124 and word(button, 12) == window
+  for batch in 0 ..< 4:
+    let stamp = uint32(123 + batch * 18)
+    for i in 0 ..< 16:
+      let motion = sock.readExact(32)
+      check motion[0] == '\6' and word(motion, 4) == stamp + uint32(i)
+      check word(motion, 12) == window
+    let button = sock.readExact(32)
+    let key = sock.readExact(32)
+    check button[0] == char(4 + batch mod 2) and button[1] == '\1'
+    check word(button, 4) == stamp + 16 and word(button, 12) == window
+    check key[0] == char(2 + batch mod 2) and key[1] == char(38)
+    check word(key, 4) == stamp + 17 and word(key, 12) == window
 
 proc checkHoverFrame(host: Process, path: string, popup: bool) =
   let (sock, window) = connectRaw(path)

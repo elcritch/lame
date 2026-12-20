@@ -537,6 +537,17 @@ static void begin_draw(struct lame_renderer *renderer, GLuint fbo, int width, in
   renderer->clip = (struct lame_damage){.width = width, .height = height};
 }
 
+static void submit_commands(struct lame_renderer *renderer, void **fence) {
+  if (fence && renderer->fence_sync) {
+    *fence = eglCreateSync(renderer->display, EGL_SYNC_FENCE, NULL);
+    if (*fence) {
+      glFlush();
+      return;
+    }
+  }
+  glFinish();
+}
+
 struct lame_image *lame_renderer_snapshot_fenced(struct lame_renderer *renderer,
                                                  struct lame_image *image, int32_t width,
                                                  int32_t height, void **fence) {
@@ -560,12 +571,7 @@ struct lame_image *lame_renderer_snapshot_fenced(struct lame_renderer *renderer,
     errno = EIO;
     return NULL;
   }
-  if (fence && renderer->fence_sync)
-    *fence = eglCreateSync(renderer->display, EGL_SYNC_FENCE, NULL);
-  if (fence && *fence)
-    glFlush();
-  else
-    glFinish();
+  submit_commands(renderer, fence);
   return retain_image(renderer, copy);
 }
 
@@ -790,20 +796,36 @@ void lame_renderer_draw(struct lame_renderer *renderer, const struct lame_image 
                              UINT32_MAX, 0, 0, 0, 0);
 }
 
-int lame_gpu_target_end(struct lame_gpu_target *target, int cursor_x, int cursor_y) {
+int lame_gpu_target_end_fenced(struct lame_gpu_target *target, int cursor_x, int cursor_y,
+                               void **fence) {
   struct lame_renderer *renderer = target->renderer;
+  if (fence)
+    *fence = NULL;
   if (renderer->clip.width > 0 && renderer->clip.height > 0) {
     if (cursor_x >= 0 && cursor_y >= 0)
       lame_renderer_draw(renderer, renderer->cursor, cursor_x, cursor_y,
                          LAME_NATIVE_CURSOR_WIDTH, LAME_NATIVE_CURSOR_HEIGHT, 1, 0);
     glDisable(GL_SCISSOR_TEST);
-    // Complete writes before handing this BO to legacy KMS page flip.
-    glFinish();
+    submit_commands(renderer, fence);
   }
   if (glGetError() == GL_NO_ERROR)
     return 0;
+  if (fence && *fence) {
+    eglDestroySync(renderer->display, *fence);
+    *fence = NULL;
+  }
   errno = EIO;
   return -1;
+}
+
+int lame_gpu_target_end(struct lame_gpu_target *target, int cursor_x, int cursor_y) {
+  return lame_gpu_target_end_fenced(target, cursor_x, cursor_y, NULL);
+}
+
+void lame_renderer_discard_fence(struct lame_renderer *renderer, void *fence) {
+  // Scanout targets are owned by this GL context. No client buffer release
+  // depends on the fence when the host abandons a pending frame.
+  eglDestroySync(renderer->display, fence);
 }
 
 int lame_gpu_target_read(struct lame_gpu_target *target, uint32_t *pixels) {

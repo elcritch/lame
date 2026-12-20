@@ -68,7 +68,7 @@ type
 
   Transport* = ref object
     socket: OwnedFd
-    eof: bool
+    eof, writeBlocked: bool
     input: seq[byte]
     head: int
     descriptors: Deque[OwnedFd]
@@ -297,6 +297,16 @@ proc enqueue*(
   if bytes.len > MaxQueuedBytes - t.queuedBytes or fds.len > MaxSendFds or
       fds.len > MaxQueuedFds - t.queuedFds or t.output.len >= MaxOutgoingChunks:
     failWire("Wayland output queue is full")
+  # Keep adjacent small messages together (e.g. wl_pointer.motion and frame).
+  # Preserve send boundaries for descriptors and partially written chunks.
+  if fds.len == 0 and t.output.len > 0:
+    template last: untyped = t.output.peekLast()
+    let start = last.bytes.len
+    if last.offset == 0 and last.descriptors.len == 0 and start + bytes.len <= ChunkSize:
+      last.bytes.setLen(start + bytes.len)
+      copyMem(addr last.bytes[start], addr bytes[0], bytes.len)
+      t.queuedBytes += bytes.len
+      return
   var chunk = OutgoingChunk(bytes: newSeq[byte](bytes.len))
   copyMem(addr chunk.bytes[0], addr bytes[0], bytes.len)
   for fd in fds:
@@ -334,6 +344,7 @@ proc sendChunk(socket: SocketHandle, chunk: OutgoingChunk, budget: int): int =
 proc flush*(t: Transport) {.lameRaises.} =
   ## Sends a bounded batch. EAGAIN leaves bytes queued for the next writable
   ## notification. A successful short send transfers its descriptors once.
+  t.writeBlocked = false
   var sentBytes = 0
   for attempt in 0 ..< PumpCalls:
     if t.output.len == 0 or sentBytes == PumpBytes:
@@ -344,6 +355,7 @@ proc flush*(t: Transport) {.lameRaises.} =
       if error == OSErrorCode(EINTR):
         continue
       if error == OSErrorCode(EAGAIN) or error == OSErrorCode(EWOULDBLOCK):
+        t.writeBlocked = true
         break
       t.close()
       failOs(error)
@@ -357,3 +369,9 @@ proc flush*(t: Transport) {.lameRaises.} =
     if t.output[0].offset == t.output[0].bytes.len:
       t.queuedBytes -= t.output[0].bytes.len
       discard t.output.popFirst()
+
+proc flushInput*(t: Transport) {.lameRaises.} =
+  ## Avoid retrying a full socket on every pointer sample. The display loop
+  ## resumes normal flushing when the socket becomes writable.
+  if t.wantsWrite and not t.writeBlocked:
+    t.flush()

@@ -14,6 +14,8 @@ struct lame_renderer { int unused; };
 struct lame_gpu_target { int fd; uint32_t fb; };
 static bool fail_draw;
 static unsigned full_clears;
+static bool defer_draw, fence_active;
+static int fence_status;
 
 struct lame_gpu_target *lame_gpu_target_create(struct lame_renderer *renderer, int fd,
                                               uint32_t width, uint32_t height) {
@@ -65,6 +67,26 @@ int lame_gpu_target_end(struct lame_gpu_target *target, int cursor_x, int cursor
     return -1;
   }
   return 0;
+}
+
+int lame_gpu_target_end_fenced(struct lame_gpu_target *target, int cursor_x, int cursor_y,
+                               void **fence) {
+  assert(!fence_active);
+  if (lame_gpu_target_end(target, cursor_x, cursor_y) < 0)
+    return -1;
+  fence_active = defer_draw;
+  *fence = defer_draw ? &fence_status : NULL;
+  return 0;
+}
+
+int lame_renderer_fence_ready(struct lame_renderer *renderer, void *fence) {
+  assert(renderer && fence_active && fence == &fence_status);
+  return fence_status;
+}
+
+void lame_renderer_discard_fence(struct lame_renderer *renderer, void *fence) {
+  assert(renderer && fence_active && fence == &fence_status);
+  fence_active = false;
 }
 
 static void begin(struct lame_output *output, struct lame_damage delta, int cursor_x, int cursor_y,
@@ -143,7 +165,35 @@ int main(void) {
   begin(output, empty, -1, -1, (struct lame_damage){0, 0, 1280, 720});
   finish(card, output);
 
+  defer_draw = true;
+  begin(output, empty, -1, -1, (struct lame_damage){0, 0, 1280, 720});
+  assert(lame_output_present_gpu(output) == 0);
+  lame_output_tag_lock_frame(output, 91, 2);
+  assert(lame_output_pending(output) && lame_output_rendering(output));
+  assert(lame_output_card_dispatch(card) == 0);
+  assert(!lame_output_take_flip(output) && !lame_output_can_present(output));
+  assert(!lame_output_take_lock_frame(output, 2));
+  assert(lame_output_set_power(output, false, false) == -1 && errno == EBUSY);
+  assert(lame_output_change_mode(output, "640x480") == -1 && errno == EBUSY);
+  fence_status = 1;
+  assert(lame_output_card_dispatch(card) == 0);
+  assert(lame_output_take_flip(output) && !fence_active);
+  assert(lame_output_take_lock_frame(output, 2) == 91);
+
+  begin(output, first, -1, -1, first);
+  assert(lame_output_present_gpu(output) == 0);
+  fence_status = -1;
+  assert(lame_output_card_dispatch(card) == -1 && errno == EIO);
+  assert(!fence_active && !lame_output_pending(output));
+  const struct lame_damage resized = {0, 0, 1280, 720};
+  begin(output, empty, -1, -1, resized);
+  assert(lame_output_present_gpu(output) == 0);
+  lame_output_cancel_render(output);
+  assert(!fence_active && lame_output_can_present(output));
+  begin(output, empty, -1, -1, resized);
+  assert(lame_output_present_gpu(output) == 0);
   assert(lame_output_release(output, true, true, false) == 0);
+  assert(!fence_active);
   lame_output_destroy(output);
   assert(close(fd) == 0);
   lame_output_card_destroy(card);

@@ -15,6 +15,16 @@ Set `experimentalXdgShell = true` to accept xdg-shell windows and call
 moves and resizes. See the [headless](../examples/headless.nim) and
 [nested](../examples/nested.nim) hosts for working event loops.
 
+`sendInput` tries to deliver events immediately. A client with a full
+socket resumes delivery through `step` when the socket becomes writable.
+After a batch of pointer motions, a host ready to present can check
+`display.pointerOverPopup()` and call `display.step(1)` to give a Wayland
+popup a chance to commit its highlight. This runs the usual client
+callbacks and limits the wait for activity to one millisecond.
+After a surface commit takes the client's request processing time past
+2 ms, LAME leaves the remaining requests for the next step. A single
+commit and its callback always run to completion.
+
 Install a GPU backend with `setRenderer` before accepting clients. Install
 the cursor theme after the renderer. Replacing the backend releases any
 cursor theme uploaded to it. Keep the renderer context alive until

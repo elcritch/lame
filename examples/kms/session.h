@@ -52,6 +52,8 @@ int lame_session_close(struct lame_session *session);
 const char *lame_session_error(const struct lame_session *session);
 int lame_session_step(struct lame_session *session);
 int lame_session_input_fd(const struct lame_session *session);
+int lame_session_flip_fd(const struct lame_session *session);
+int lame_session_poll_timeout(const struct lame_session *session);
 unsigned lame_session_generation(const struct lame_session *session);
 uint64_t lame_session_output_epoch(const struct lame_session *session);
 void lame_session_mode(const struct lame_session *session, uint32_t *width, uint32_t *height,

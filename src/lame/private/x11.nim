@@ -1461,8 +1461,8 @@ proc routeX11Input*(s: X11Server, scene: Scene, event: InputEvent, keyboardLayer
   # remaining events queued for the normal writable notification.
   for i in 0 ..< s.peers.len:
     let p = s.peers[i]
-    if p != nil and not p.failed and p.transport.wantsWrite:
+    if p != nil and not p.failed:
       try:
-        p.transport.flush()
+        p.transport.flushInput()
       except LameError:
         p.failed = true

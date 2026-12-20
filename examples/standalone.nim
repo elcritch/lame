@@ -144,6 +144,8 @@ proc closeSession(session: ptr Session): cint {.importc: "lame_session_close".}
 proc sessionError(session: ptr Session): cstring {.importc: "lame_session_error".}
 proc stepSession(session: ptr Session): cint {.importc: "lame_session_step".}
 proc inputFd(session: ptr Session): cint {.importc: "lame_session_input_fd".}
+proc flipFd(session: ptr Session): cint {.importc: "lame_session_flip_fd".}
+proc pollTimeout(session: ptr Session): cint {.importc: "lame_session_poll_timeout".}
 proc generation(session: ptr Session): cuint {.importc: "lame_session_generation".}
 proc outputEpoch(
   session: ptr Session, slot: cuint
@@ -554,7 +556,11 @@ proc dispatchInput(
         selector[].observe(forwarded)
 
   result = false
-  for i in 0 ..< 64:
+  # Drain high-rate devices in bursts while keeping the display loop responsive.
+  let deadline = getMonoTime() + initDuration(milliseconds = 2)
+  for i in 0 ..< 256:
+    if i > 0 and i mod 16 == 0 and getMonoTime() >= deadline:
+      break
     var event = default(DeviceEvent)
     let received = session.nextEvent(event)
     received.check(session)
@@ -914,6 +920,18 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   var captureEpoch = session.outputEpoch(0)
   var captureOutput = layout.outputs[0].id
   var captured = CaptureSubmission()
+  template dispatchClients(timeout: cint) =
+    try:
+      when defined(lameLiveVnc):
+        let wakeFds = [session.inputFd(), session.flipFd(), mirror.eventFd()]
+      else:
+        let wakeFds = [session.inputFd(), session.flipFd()]
+      display.step(timeout, wakeFds)
+    finally:
+      session.setLock(display.sessionLocked(), display.sessionLockFrame())
+      when defined(lameLiveVnc):
+        mirror.setLock(display.sessionLocked())
+
   while volatileLoad(addr stopping) == Sig_atomic(0):
     if clipboardManager.reap():
       stderr.writeLine("Clipboard manager exited")
@@ -938,16 +956,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       session.reloadOutput(config.outputControl)
     # Wait before sampling input and completed flips. Waiting between input
     # dispatch and submission adds latency even when a frame is ready to draw.
-    try:
-      when defined(lameLiveVnc):
-        let wakeFds = [session.inputFd(), mirror.eventFd()]
-        display.step(8, wakeFds)
-      else:
-        display.step(8, wakeFd = session.inputFd())
-    finally:
-      session.setLock(display.sessionLocked(), display.sessionLockFrame())
-      when defined(lameLiveVnc):
-        mirror.setLock(display.sessionLocked())
+    dispatchClients(session.pollTimeout())
     if volatileLoad(addr stopping) != Sig_atomic(0):
       break
     session.stepSession().check(session)
@@ -1010,16 +1019,23 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           kind: pointerMotion, x: input.x, y: input.y, motionTime: uint32(time)
         )
       )
+    let oldX = input.physicalX
+    let oldY = input.physicalY
     let inputActivity =
       when hasPortalSelector:
         session.dispatchInput(display, layout, input, activeSelector)
       else:
         session.dispatchInput(display, layout, input)
-    when defined(lameNativeX11):
-      if inputActivity and config.x11Number >= 0:
-        let pointerOutput = layout.outputAt(input.physicalX, physical = true)
-        if pointerOutput >= 0 and session.canPresent(cuint(pointerOutput)) != 0:
-          display.dispatchX11PopupRedraw()
+    if inputActivity:
+      let pointerOutput = layout.outputAt(input.physicalX, physical = true)
+      if pointerOutput >= 0 and session.canPresent(cuint(pointerOutput)) != 0:
+        # Give a menu one chance to commit its highlight in the cursor frame.
+        if (oldX != input.physicalX or oldY != input.physicalY) and display.pointerOverPopup():
+          dispatchClients(min(1.cint, session.pollTimeout()))
+        else:
+          when defined(lameNativeX11):
+            if config.x11Number >= 0:
+              display.dispatchX11PopupRedraw()
     when defined(lameWindowManager):
       manager.step(display)
     for i in 0 ..< layout.outputs.len:

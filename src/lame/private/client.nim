@@ -2477,6 +2477,12 @@ func owns*(c: Client, target: Layer): bool =
   target != nil and target.identity != nil and target.identity.alive and
     target.identity.clientId == c.id and not c.closing
 
+func ownsPopup*(c: Client, layer: Layer): bool =
+  if not c.owns(layer):
+    return false
+  let core = c.objects.getOrDefault(layer.identity.surfaceId)
+  core != nil and core.kind == surface and core.layer == layer and core.role == popupRole
+
 func owns*(c: Client, grab: PopupGrab): bool =
   c.id == grab.clientId
 
@@ -5996,6 +6002,7 @@ proc dispatch(
 
 proc dispatchAvailable(c: Client, onCommit: CommitHandler) {.lameRaises.} =
   c.bufferedWork = false
+  let deadline = getMonoTime() + initDuration(milliseconds = 2)
   for i in 0 ..< requestsPerStep:
     let header = c.transport.peekHeader()
     if header.isNone:
@@ -6017,8 +6024,13 @@ proc dispatchAvailable(c: Client, onCommit: CommitHandler) {.lameRaises.} =
       fail(1, 1, err.msg)
     finally:
       packet.closeFds()
-    if i == requestsPerStep - 1:
+    # A commit can copy an entire frame. Return to input handling between
+    # expensive commits, even if the request count is still small.
+    if i == requestsPerStep - 1 or
+        (resource.kind == surface and info.get.name == "commit" and
+        getMonoTime() >= deadline):
       c.bufferedWork = true
+      break
   if c.eof and not c.bufferedWork:
     c.dropClient()
 

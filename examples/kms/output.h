@@ -45,6 +45,8 @@ void lame_output_mode(const struct lame_output *output, uint32_t *width, uint32_
 int lame_output_connected(const struct lame_output *output, bool probe);
 int lame_output_card_connected(const struct lame_output_card *card, const struct lame_output *previous);
 bool lame_output_pending(const struct lame_output *output);
+bool lame_output_rendering(const struct lame_output *output);
+void lame_output_cancel_render(struct lame_output *output);
 bool lame_output_powered(const struct lame_output *output);
 int lame_output_set_power(struct lame_output *output, bool power, bool locked);
 int lame_output_resume(struct lame_output *output, bool locked);

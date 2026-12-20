@@ -363,6 +363,31 @@ suite "Wayland display over a Unix socket":
     let frame = captureFixtureFrame()
     check frame.pixels.len == fixtureWidth * fixtureHeight
 
+  test "a slow commit yields before the next buffered request":
+    let dir = createTempDir("lame-", "")
+    defer: removeDir(dir)
+    let path = dir / "display"
+    let display = newDisplayServer(
+      path,
+      onCommit = proc(commit: SurfaceCommit) =
+        sleep(5),
+    )
+    defer: display.close()
+    let peer = connectClient(path)
+    defer: peer.close()
+    peer.attachFixture(display)
+    peer.request(5, 6) # commit
+    peer.request(1, 0, [8'u32]) # sync
+    peer.flush()
+    display.step(0)
+    require peer.readAvailable()
+    discard peer.event(7, 0) # release
+    check peer.peekHeader().isNone
+    display.step(0)
+    require peer.readAvailable()
+    discard peer.event(8, 0)
+    discard peer.event(1, 1)
+
   test "a half-closed pipeline drains across poll steps while a second client syncs":
     let dir = createTempDir("lame-", "")
     defer:

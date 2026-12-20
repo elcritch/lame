@@ -62,17 +62,22 @@ static struct lame_image *import_explicit_image(struct lame_renderer *renderer, 
   return imported;
 }
 
+static int wait_for_gpu(struct lame_renderer *renderer, void *fence) {
+  int ready = fence ? 0 : 1;
+  for (unsigned attempt = 0; !ready && attempt < 2000; attempt++) {
+    ready = lame_renderer_fence_ready(renderer, fence);
+    if (!ready)
+      usleep(1000);
+  }
+  return ready;
+}
+
 static int check_explicit_modifier(struct lame_renderer *renderer, int card) {
   struct lame_image *image = import_explicit_image(renderer, card, 64, 32);
   if (image) {
     void *fence = NULL;
     struct lame_image *copy = lame_renderer_snapshot_fenced(renderer, image, 64, 32, &fence);
-    int ready = fence ? 0 : 1;
-    for (unsigned attempt = 0; !ready && attempt < 2000; attempt++) {
-      ready = lame_renderer_fence_ready(renderer, fence);
-      if (!ready)
-        usleep(1000);
-    }
+    int ready = wait_for_gpu(renderer, fence);
     if (fence)
       lame_renderer_destroy_fence(renderer, fence);
     lame_renderer_delete(renderer, image);
@@ -308,8 +313,11 @@ int main(int argc, char **argv) {
                                0, 0, 0, 0);
     lame_renderer_draw_surface(renderer, overlay, 6, 10, 1, 1, 1, 0, 0x80000000,
                                0, 0, 1, 1);
-    if (lame_gpu_target_end(second, 20, 20) < 0) {
+    void *fence = NULL;
+    if (lame_gpu_target_end_fenced(second, 20, 20, &fence) < 0) {
       perror("finish target");
+    } else if (wait_for_gpu(renderer, fence) <= 0) {
+      fprintf(stderr, "waiting for scanout fence failed\n");
     } else {
       failed = sample(0, 0, 0xff00ff00) |
                sample(2, 1, 0xff0000ff) | sample(3, 1, 0xff7f8000) |
@@ -323,6 +331,8 @@ int main(int argc, char **argv) {
       failed |= check_partial_redraw(renderer, second, image);
       failed |= check_shm_update(renderer, second);
     }
+    if (fence)
+      lame_renderer_discard_fence(renderer, fence);
   }
 
   failed |= check_explicit_modifier(renderer, card);

@@ -69,6 +69,10 @@ int lame_gpu_target_begin(struct lame_gpu_target *target);
 /* A clipped output rectangle, or NULL for a complete redraw. */
 int lame_gpu_target_begin_damage(struct lame_gpu_target *target, const struct lame_damage *damage);
 int lame_gpu_target_end(struct lame_gpu_target *target, int cursor_x, int cursor_y);
+/* Wait for a returned fence before submitting this target to KMS. */
+int lame_gpu_target_end_fenced(struct lame_gpu_target *target, int cursor_x, int cursor_y,
+                               void **fence);
+void lame_renderer_discard_fence(struct lame_renderer *renderer, void *fence);
 /* Reads the color target into packed, opaque, host-order ARGB pixels. */
 int lame_gpu_target_read(struct lame_gpu_target *target, uint32_t *pixels);
 

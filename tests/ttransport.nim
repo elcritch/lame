@@ -46,6 +46,20 @@ proc sendByte(fd: cint, value: byte) =
   assert posix.write(fd, addr value, 1) == 1
 
 suite "nonblocking Wayland transport":
+  test "a burst of small events fits in one bounded flush":
+    let (sender, receiver) = peers()
+    defer:
+      sender.close()
+      receiver.close()
+    for id in 1'u32 .. 256'u32:
+      sender.enqueue(wireFrame(id, 20))
+    sender.flush()
+    require not sender.wantsWrite
+    require receiver.readAvailable()
+    for id in 1'u32 .. 256'u32:
+      check receiver.popMessage(0).get.bytes == wireFrame(id, 20)
+    check receiver.peekHeader().isNone
+
   test "consumes the socket on both success and constructor failure":
     let (sender, receiver) = peers()
     defer:

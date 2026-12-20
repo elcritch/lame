@@ -67,10 +67,19 @@ proc main() {.lameRaises.} =
       if read(0, addr cmd, 1) != 1 or cmd == 'q':
         break
       if cmd in {'p', 'm', 'h'}:
-        if cmd in {'m', 'h'}:
+        if cmd == 'h':
           display.sendInput(InputEvent(kind: pointerMotion, x: WireFixed(2 * 256), y: WireFixed(2 * 256), motionTime: 123))
         if cmd == 'm':
-          display.sendInput(InputEvent(kind: pointerButton, code: 0x110, state: 1, time: 124))
+          for batch in 0 ..< 4:
+            let stamp = uint32(123 + batch * 18)
+            for i in 0 ..< 16:
+              display.sendInput(InputEvent(
+                kind: pointerMotion, x: WireFixed((1 + i mod 3) * 256),
+                y: WireFixed(2 * 256), motionTime: stamp + uint32(i)
+              ))
+            let state = uint32(1 - batch mod 2)
+            display.sendInput(InputEvent(kind: pointerButton, code: 0x110, state: state, time: stamp + 16))
+            display.sendInput(InputEvent(kind: keyboardKey, code: 30, state: state, time: stamp + 17))
         echo "paused"
         stdout.flushFile()
         if read(0, addr cmd, 1) != 1:

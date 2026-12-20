@@ -988,6 +988,32 @@ int lame_session_input_fd(const struct lame_session *session) {
   return session->input && can_dispatch_input(session) ? libinput_get_fd(session->input) : -1;
 }
 
+int lame_session_flip_fd(const struct lame_session *session) {
+  if (!session->enabled || session->lost_access)
+    return -1;
+  for (unsigned i = 0; i < session->output_count; i++) {
+    const struct session_output *port = &session->outputs[i];
+    if (port->attached && lame_output_pending(port->output) && !lame_output_rendering(port->output))
+      return session->drm_fd;
+  }
+  return -1;
+}
+
+int lame_session_poll_timeout(const struct lame_session *session) {
+  // libinput can have buffered events even after its fd stops being readable.
+  if (session->input && can_dispatch_input(session) &&
+      libinput_next_event_type(session->input) != LIBINPUT_EVENT_NONE)
+    return 0;
+  if (session->enabled && !session->lost_access) {
+    for (unsigned i = 0; i < session->output_count; i++) {
+      const struct session_output *port = &session->outputs[i];
+      if (port->attached && lame_output_rendering(port->output))
+        return 1; // EGL fences have no portable poll descriptor.
+    }
+  }
+  return 8;
+}
+
 static uint32_t capabilities(const struct lame_session *session) {
   return (session->pointers ? pointer_capability : 0) |
          (session->keyboards ? keyboard_capability : 0);
@@ -1230,6 +1256,13 @@ void lame_session_set_idle_blank(struct lame_session *session, bool blank) {
 }
 
 void lame_session_set_lock(struct lame_session *session, bool locked, uint64_t frame) {
+  if (locked != session->locked) {
+    for (unsigned i = 0; i < session->output_count; i++) {
+      struct session_output *port = &session->outputs[i];
+      if (port->attached)
+        lame_output_cancel_render(port->output);
+    }
+  }
   session->locked = locked;
   session->lock_frame = locked ? frame : 0;
   if (!locked || frame)

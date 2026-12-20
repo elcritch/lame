@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <libinput.h>
 #include <libseat.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -11,6 +12,13 @@
 #include <time.h>
 #include <unistd.h>
 #include <xf86drmMode.h>
+
+static bool input_queued;
+
+enum libinput_event_type libinput_next_event_type(struct libinput *input) {
+  assert(input);
+  return input_queued ? LIBINPUT_EVENT_POINTER_MOTION : LIBINPUT_EVENT_NONE;
+}
 
 static void check_mode(struct lame_session *session, uint32_t width, uint32_t height) {
   uint32_t w, h, mhz;
@@ -31,6 +39,7 @@ static void wait_for_presentation(struct lame_session *session, bool expected) {
 static void test_live_session(void) {
   struct lame_session *session = lame_session_create("/dev/null", "DP-3", "");
   assert(session);
+  assert(lame_session_add_input(session, "/dev/null/missing") == 0);
   volatile sig_atomic_t stopping = 0;
   uint32_t width, height;
   assert(lame_session_start(session, &width, &height, &stopping) == 0);
@@ -38,6 +47,13 @@ static void test_live_session(void) {
   check_mode(session, 640, 480);
   assert(lame_session_presentation_clock(session) == CLOCK_MONOTONIC);
   assert(lame_session_capture_available(session));
+  assert(lame_session_step(session) >= 0);
+  assert(lame_session_input_fd(session) >= 0);
+  assert(lame_session_poll_timeout(session) > 0);
+  input_queued = true;
+  assert(lame_session_poll_timeout(session) == 0);
+  input_queued = false;
+  assert(lame_session_flip_fd(session) == -1);
 
   assert(lame_session_request_output(session, "1280x720@75") == 0);
   assert(lame_session_step(session) >= 0);
@@ -57,6 +73,7 @@ static void test_live_session(void) {
   assert(lame_session_present(session, pixels, -1, -1) == 0);
   struct lame_presentation_sample sample;
   assert(lame_session_presentation_pending(session));
+  assert(lame_session_flip_fd(session) >= 0);
   assert(!lame_session_take_presentation(session, &sample));
   assert(lame_session_request_output(session, "off") == 0);
   assert(lame_session_request_output(session, "1280x720@60") == 0);
@@ -66,6 +83,7 @@ static void test_live_session(void) {
   wait_for_presentation(session, true);
   check_mode(session, 1280, 720);
   assert(!lame_session_presentation_pending(session));
+  assert(lame_session_flip_fd(session) == -1);
   assert(lame_session_take_presentation(session, &sample));
   assert(!lame_session_take_presentation(session, &sample));
   struct timespec now;

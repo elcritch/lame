@@ -37,8 +37,18 @@ renderer supports it. A copy fence keeps the client's buffer alive until the
 GPU finishes reading it. For the rendering and scanout tests, see the
 [DRM/KMS test guide](testing.md#drmkms).
 
-Mouse input wakes the compositor as soon as libinput has events ready.
-The cursor is drawn into the KMS frame and becomes visible on a page flip.
+Mouse input and completed DRM page flips wake the compositor. LAME drains
+libinput in batches of up to 256 events, checking a 2 ms budget every 16
+events. If libinput still has events queued, the next iteration skips the
+wait. When the pointer moves over a menu and the output is ready to draw,
+LAME gives the client a chance to update the highlight in the cursor frame.
+
+The cursor becomes visible on a page flip. Each output has at most one
+frame awaiting GPU completion or a page flip. With EGL fence support, LAME
+continues to handle input and client requests while the GPU renders. It
+checks the fence at each iteration and limits the poll timeout to 1 ms
+until the frame is ready for KMS. If no fence is available, LAME waits
+for the GPU before submitting the flip.
 
 ### Start a session from a FreeBSD text console
 

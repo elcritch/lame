@@ -450,6 +450,28 @@ proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
       {pointerMotion, pointerRelativeMotion, pointerButton, pointerAxis, keyboardKey} or
       gestureActivity:
     server.updateIdleNotifications(true)
+  # Let clients process input while the host submits its next frame.
+  for i in countdown(server.clients.high, 0):
+    let client = server.clients[i]
+    try:
+      client.transport.flushInput()
+    except LameError:
+      client.closing = true
+    if client.closing and not client.transport.wantsWrite:
+      client.close()
+      server.clients.delete(i)
+
+func pointerOverPopup*(server: DisplayServer): bool =
+  ## True for an xdg_popup or one of its subsurfaces receiving pointer events.
+  let seat = server.seat
+  if seat == nil or seat.hostGrab or server.scene.sessionLocked:
+    return false
+  let layer = seat.pointerFocus.keyboardLayer()
+  if layer != nil:
+    for i in 0 ..< server.clients.len:
+      if server.clients[i].ownsPopup(layer):
+        return true
+  false
 
 proc grabHostInput*(server: DisplayServer): bool =
   ## Reserve input for a host modal interface outside the Wayland scene.

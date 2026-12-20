@@ -60,6 +60,7 @@ struct lame_output {
   int saved_count;
   struct scanout buffers[2];
   struct lame_renderer *renderer;
+  void *render_fence;
 #ifdef LAME_GPU
   int cursor_x, cursor_y;
 #endif
@@ -75,6 +76,7 @@ struct lame_output {
 
 static int64_t clock_ns(clockid_t clock);
 static int dispatch_events(struct lame_output_card *card, int timeout_ms);
+static int flip(struct lame_output *output, const struct scanout *buffer);
 
 struct lame_output_card *lame_output_card_create_for_connectors(int fd, const char *const *names,
                                                                unsigned count) {
@@ -654,6 +656,7 @@ static void drain_output_flip(struct lame_output *output) {
 int lame_output_release(struct lame_output *output, bool restore, bool drain_flip, bool locked) {
   if (!output || !output->card)
     return 0;
+  lame_output_cancel_render(output);
   int error = 0;
   if ((restore || locked) && output->modeset && output->pending && drain_flip)
     drain_output_flip(output);
@@ -781,7 +784,11 @@ int lame_output_card_connected(const struct lame_output_card *card, const struct
 }
 
 bool lame_output_pending(const struct lame_output *output) {
-  return output->pending;
+  return output->pending || output->render_fence;
+}
+
+bool lame_output_rendering(const struct lame_output *output) {
+  return output->render_fence != NULL;
 }
 
 bool lame_output_powered(const struct lame_output *output) {
@@ -801,10 +808,23 @@ static void invalidate_scanout(struct lame_output *output) {
 #endif
 }
 
+void lame_output_cancel_render(struct lame_output *output) {
+#ifdef LAME_GPU
+  if (output->render_fence) {
+    lame_renderer_discard_fence(output->renderer, output->render_fence);
+    output->render_fence = NULL;
+    output->pending_lock = (struct lock_frame){0};
+    invalidate_scanout(output);
+  }
+#else
+  (void)output;
+#endif
+}
+
 int lame_output_set_power(struct lame_output *output, bool power, bool locked) {
   if (output->powered == power)
     return 0;
-  if (output->pending) {
+  if (lame_output_pending(output)) {
     errno = EBUSY;
     return -1;
   }
@@ -819,7 +839,7 @@ int lame_output_set_power(struct lame_output *output, bool power, bool locked) {
 }
 
 int lame_output_resume(struct lame_output *output, bool locked) {
-  if (output->pending) {
+  if (lame_output_pending(output)) {
     errno = EBUSY;
     return -1;
   }
@@ -849,7 +869,7 @@ int lame_output_resume(struct lame_output *output, bool locked) {
 }
 
 int lame_output_change_mode(struct lame_output *output, const char *request) {
-  if (output->pending) {
+  if (lame_output_pending(output)) {
     errno = EBUSY;
     return -1;
   }
@@ -957,6 +977,7 @@ static void page_flip(int fd, unsigned frame, unsigned sec, unsigned usec, void 
   output->front ^= 1;
   output->pending = false;
   output->completed_lock = output->pending_lock;
+  output->pending_lock = (struct lock_frame){0};
   output->presented = true;
   if (output->flips == 0) {
     output->sequence = frame;
@@ -1010,6 +1031,27 @@ static int dispatch_events(struct lame_output_card *card, int timeout_ms) {
 }
 
 int lame_output_card_dispatch(struct lame_output_card *card) {
+#ifdef LAME_GPU
+  for (struct lame_output *output = card->outputs; output; output = output->next) {
+    if (!output->render_fence)
+      continue;
+    int ready = lame_renderer_fence_ready(output->renderer, output->render_fence);
+    if (ready == 0)
+      continue;
+    if (ready < 0) {
+      lame_output_cancel_render(output);
+      errno = EIO;
+      return -1;
+    }
+    lame_renderer_discard_fence(output->renderer, output->render_fence);
+    output->render_fence = NULL;
+    if (flip(output, &output->buffers[output->front ^ 1]) < 0) {
+      output->pending_lock = (struct lock_frame){0};
+      invalidate_scanout(output);
+      return -1;
+    }
+  }
+#endif
   return dispatch_events(card, 0);
 }
 
@@ -1020,7 +1062,7 @@ bool lame_output_take_flip(struct lame_output *output) {
 }
 
 int lame_output_can_present(const struct lame_output *output) {
-  return lame_output_powered(output) && !output->pending;
+  return lame_output_powered(output) && !lame_output_pending(output);
 }
 
 static void paint_cursor(const struct lame_output *output, struct scanout *buffer,
@@ -1074,7 +1116,6 @@ static int flip(struct lame_output *output, const struct scanout *buffer) {
     read_presentation_clock(output->timestamp_clock, &output->submitted_offset);
   if (drmModePageFlip(output->card->fd, output->crtc, buffer->fb, DRM_MODE_PAGE_FLIP_EVENT, output->flip) < 0)
     return -1;
-  output->pending_lock = (struct lock_frame){0};
   output->pending = true;
   return 0;
 }
@@ -1136,8 +1177,10 @@ int lame_output_present_gpu(struct lame_output *output) {
     return -1;
   }
   struct scanout *buffer = &output->buffers[output->front ^ 1];
-  if (lame_gpu_target_end(buffer->gpu, output->cursor_x, output->cursor_y) < 0 ||
-      flip(output, buffer) < 0)
+  if (lame_gpu_target_end_fenced(buffer->gpu, output->cursor_x, output->cursor_y,
+                                 &output->render_fence) < 0)
+    return -1;
+  if (!output->render_fence && flip(output, buffer) < 0)
     return -1;
   buffer->damage = (struct lame_damage){0};
   return 0;
@@ -1179,7 +1222,7 @@ int lame_output_present(struct lame_output *output, const uint32_t *pixels,
 }
 
 int lame_output_read_pixels(struct lame_output *output, bool drawing, uint32_t *pixels) {
-  if (!lame_output_powered(output) || (drawing && (output->pending || !output->renderer))) {
+  if (!lame_output_powered(output) || (drawing && (lame_output_pending(output) || !output->renderer))) {
     errno = EBUSY;
     return -1;
   }

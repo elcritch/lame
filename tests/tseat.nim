@@ -256,6 +256,49 @@ proc installKeymap(display: DisplayServer) {.lameRaises.} =
   )
 
 suite "virtual Wayland seat":
+  test "deliver pointer bursts, clicks and keys in order before another display step":
+    withSeat(display, path):
+      let caps = SeatPointer or SeatKeyboard
+      display.sendInput(InputEvent(kind: seatCapabilities, capabilities: caps))
+      let peer = connectClient(path)
+      defer: peer.close()
+      peer.mapWindow(display, 6, caps, seatVersion = 5)
+      display.installKeymap()
+      peer.request(seatId, 1, [keyboardId])
+      peer.exchange(display)
+      peer.readKeymap()
+      discard peer.event(keyboardId, 5)
+      display.sendInput(location(pointerEnter, 1))
+      display.sendInput(InputEvent(kind: keyboardEnter))
+      peer.receive(display)
+      peer.expectEnter(1)
+      discard peer.event(pointerId, 5)
+      discard peer.event(keyboardId, 1)
+      discard peer.event(keyboardId, 4)
+
+      for batch in 0 ..< 16:
+        for i in 0 ..< 16:
+          var motion = location(pointerMotion, int32(i mod 6))
+          motion.motionTime = uint32(batch * 16 + i)
+          display.sendInput(motion)
+        let state = uint32(1 - batch mod 2)
+        display.sendInput(InputEvent(kind: pointerButton, code: 272, state: state))
+        display.sendInput(InputEvent(kind: keyboardKey, code: 30, state: state))
+        require peer.readAvailable()
+        require peer.peekHeader().isSome
+        for i in 0 ..< 16:
+          let motion = peer.event(pointerId, 2)
+          var pos = HeaderSize
+          check motion.readUint(pos) == uint32(batch * 16 + i)
+          check motion.readUint(pos) == uint32(i mod 6) * 256
+          discard peer.event(pointerId, 5)
+        var pos = HeaderSize + 12
+        check peer.event(pointerId, 3).readUint(pos) == state
+        discard peer.event(pointerId, 5)
+        pos = HeaderSize + 12
+        check peer.event(keyboardId, 3).readUint(pos) == state
+        check peer.peekHeader().isNone
+
   test "send button release to the grabbed surface and then transfer pointer focus":
     withSeat(display, path):
       display.sendInput(InputEvent(kind: seatCapabilities, capabilities: SeatPointer))
@@ -780,7 +823,22 @@ suite "nested window management":
       check upper.event(keyboardId, 1).readUint(pos) == popupCore
       discard upper.event(keyboardId, 4)
 
+      check not display.pointerOverPopup()
+      display.sendInput(point(pointerMotion, 60, 45))
+      require upper.readAvailable()
+      check upper.seatEvents().pointerEnter == popupCore
+      check display.pointerOverPopup()
+      let revision = display.sceneRevision()
+      upper.request(popupCore, 1, [buffer, 0, 0])
+      upper.request(popupCore, 6)
+      upper.flush()
+      display.step(1)
+      check display.sceneRevision() > revision
+      require upper.readAvailable()
+      discard upper.event(buffer, 0)
+
       display.sendInput(point(pointerMotion, 20, 20))
+      check not display.pointerOverPopup()
       upper.receive(display)
       discard upper.event(pointerId, 1)
       lower.receive(display)
