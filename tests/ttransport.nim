@@ -46,6 +46,34 @@ proc sendByte(fd: cint, value: byte) =
   assert posix.write(fd, addr value, 1) == 1
 
 suite "nonblocking Wayland transport":
+  test "packet reads retain descriptors sent ahead of the next packet":
+    let (sender, receiver) = peers()
+    defer:
+      sender.close()
+      receiver.close()
+    let first = newPipe()
+    let second = newPipe()
+    defer:
+      discard posix.close(first[0])
+      discard posix.close(second[0])
+    let a = wireFrame(7)
+    let b = wireFrame(8)
+    sender.enqueue(a & b, [first[1], second[1]])
+    check posix.close(first[1]) == 0
+    check posix.close(second[1]) == 0
+    sender.flush()
+    var got = newSeq[byte](8)
+    for (bytes, readEnd) in [(a, first[0]), (b, second[0])]:
+      require receiver.receivePacketBytes(addr got[0], got.len) == got.len
+      check got == bytes
+      let packet = receiver.receiveDescriptors(1)
+      sendByte(packet.fds[0], 38)
+      packet.closeFds()
+      check readByte(readEnd) == 38
+      check readByte(readEnd) == -1
+    expect WireError:
+      discard receiver.receiveDescriptors(1)
+
   test "a burst of small events fits in one bounded flush":
     let (sender, receiver) = peers()
     defer:

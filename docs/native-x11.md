@@ -68,10 +68,20 @@ of the `DisplayServer`.
 | Core drawing | Pixmaps, tiled and parent-relative window backgrounds, root window backgrounds, graphics contexts, rectangular clipping (up to 64 rectangles), image upload and readback, pixel and line drawing, polygon and rectangle fills, basic TrueColor allocation, and the fixed 6×13 bitmap font. |
 | RENDER | Direct picture formats, clipping, fill, composite, and alpha glyph sets. |
 | MIT-SHM 1.1 | Same-user System V segments for 24-bit ZPixmap uploads and readbacks, with completion events. |
+| Accelerated EGL and GLX | DRI3 render-node access and DMA-BUF pixmaps, copy-mode Present, shared-memory SYNC fences, and XFIXES damage regions. Direct GLX supports double-buffered TrueColor windows. |
+
+With the standalone GPU renderer and `libxshmfence` installed, Mesa EGL
+clients can render on the GPU and pass their buffers to the native X11
+server. LAME copies their presented pixels into its X11 window backing
+store. This path uses a GPU readback and a virtual 60 Hz Present clock.
+Imported pixmaps are intended for Present and DMA-BUF exchange. Core X11
+drawing still uses ordinary pixmaps. The direct GLX path supports apps such
+as `glxgears` with a 24-bit TrueColor visual. From the X11 session's
+terminal, run `glxgears -info` to see which driver Mesa selected.
 
 The server accepts little-endian connections. It bounds clients, resources,
 and request sizes. Fluxbox may warn about missing SHAPE, XINERAMA and RANDR
-extensions. GLX, XKB and XInput2 are also unavailable. Only pixmaps support
+extensions. Indirect GLX, XKB and XInput2 are also unavailable. Only pixmaps support
 temporary retention after a client disconnects. Core clipping supports
 rectangles and clearing the mask. Pixmap clip masks are unsupported.
 CopyArea and CopyPlane send the graphics exposure events used by xterm scrolling.
@@ -98,5 +108,11 @@ and display cleanup.
 ```sh
 NIMONY=/path/to/nimony sh tools/check-x11.sh
 ```
+
+Run `sh tools/check-client-gpu.sh /dev/dri/card0` on a machine with a
+hardware EGL driver to verify X11 and Wayland client rendering. This test
+uses an offscreen display and leaves the current video mode alone.
+With `glxgears` and `stdbuf` installed, it also checks that the gears
+animate and report a hardware renderer.
 
 Protocol layouts follow the [X Window System Protocol](https://xorg.freedesktop.org/releases/current/doc/xproto/x11protocol.html).

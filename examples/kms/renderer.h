@@ -23,6 +23,7 @@ struct lame_dmabuf_format {
 
 struct lame_renderer *lame_renderer_create(int card);
 void lame_renderer_destroy(struct lame_renderer *renderer);
+int lame_renderer_open_node(const struct lame_renderer *renderer);
 
 int lame_renderer_dmabuf_format(const struct lame_renderer *renderer, int index,
                                 struct lame_dmabuf_format *format);

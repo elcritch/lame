@@ -212,7 +212,7 @@ when defined(lameNativeX11):
     ## Start the experimental local X11 listener. Configure the renderer first.
     if server.endpoint.fd < 0 or server.stepping or server.nativeX11 != nil:
       failWire("enable X11 once on an idle, open display")
-    server.nativeX11 = openX11(displayNumber)
+    server.nativeX11 = openX11(displayNumber, server.scene.renderer)
 
 proc close*(server: DisplayServer) =
   ## Disconnects clients, removes the listening socket and releases renderer
@@ -529,6 +529,9 @@ proc step*(server: DisplayServer, timeoutMs: int32, wakeFds: openArray[cint]) {.
     if server.nativeX11 != nil:
       server.nativeX11.pollInterests(polls)
   var timeout = timeoutMs
+  when defined(lameNativeX11):
+    if server.nativeX11 != nil:
+      timeout = server.nativeX11.presentTimeout(timeout)
   let now = getMonoTime()
   let retryIn = server.retryAcceptAt - now
   if retryIn.inNanoseconds > 0:

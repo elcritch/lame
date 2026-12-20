@@ -20,6 +20,7 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
       let target = s.drawable(resource)
       require(target != nil, 9, resource)
       when withPixels:
+        require(target.gpu == nil, 8, resource)
         if resource == root:
           require(s.sizeRoot(s.window(root)), 11)
       target
@@ -38,8 +39,17 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
       if pixmapId > 1:
         tile = s.pixmap(pixmapId)
         require(tile != nil, 4, pixmapId)
-        require(tile.depth == w.drawable.depth, 8, pixmapId)
+        require(tile.gpu == nil and tile.depth == w.drawable.depth, 8, pixmapId)
       tile
+
+  template windowColormap(inputOnly: bool, requested, inherited: uint32): uint32 =
+    block:
+      let resource = requested
+      require(not inputOnly or resource == 0, 8)
+      require(resource == 0 or s.colormapExists(resource), 12, resource)
+      if inputOnly: 0'u32
+      elif resource == 0: inherited
+      else: resource
 
   case data[0]
   of 1: # CreateWindow
@@ -60,9 +70,10 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     require(roomForWindow(width, height, border), 11)
     let mask = data.u32(28)
     require(validValues(mask, 0x7fff, data.len, 32), 16)
+    let mapId = windowColormap(inputOnly, data.value(32, mask, 8192, 0), parent.colorMapId)
     let d = Drawable(id: id, depth: if inputOnly: 0 else: 24)
     let w = Window(drawable: d, parent: parent.xid, x: data.s16(12), y: data.s16(14),
-      width: width, height: height, border: border)
+      width: width, height: height, border: border, colorMapId: mapId)
     w.inputOnly = inputOnly
     let tile = backgroundAt(w, 32, mask)
     w.setAttributes(data, 32, mask, p.slot)
@@ -94,9 +105,15 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     require(validValues(mask, 0x7fff, data.len, 12), 16)
     let events = data.value(12, mask, 2048, w.selections[p.slot])
     require(not w.exclusiveConflict(p.slot, events), 10)
+    var mapId = w.colorMapId
+    if (mask and 8192) != 0:
+      let parent = s.window(w.parent)
+      mapId = windowColormap(w.inputOnly, data.value(12, mask, 8192, 0),
+        if parent == nil: colormap else: parent.colorMapId)
     let tile = backgroundAt(w, 12, mask)
     s.setBackground(w, mask, data.value(12, mask, 1, 0), data.value(12, mask, 2, 0), tile)
     w.setAttributes(data, 12, mask, p.slot)
+    w.colorMapId = mapId
     if id != root:
       s.dirty(w)
   of 3: # GetWindowAttributes
@@ -108,7 +125,7 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     outp[25] = 1
     outp[26] = if not w.mapped: 0'u8 elif s.viewable(w): 2'u8 else: 1'u8
     outp[27] = byte(w.overrideRedirect)
-    outp.put32(28, colormap)
+    outp.put32(28, w.colorMapId)
     var mask = 0'u32
     for selectedIndex in 0 ..< w.selections.len:
       let selected = w.selections[selectedIndex]
@@ -218,6 +235,7 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
       message[0] = 22
       message[26] = byte(w.overrideRedirect)
       s.notifyStructure(w, message)
+      s.configurePresent(w)
       if resized:
         s.expose(w)
   of 14: # GetGeometry
@@ -233,7 +251,7 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
       outp.put16(18, w.height)
       outp.put16(20, w.border)
     else:
-      let d = drawableAt(4)
+      let d = drawableAt(4, withPixels = false)
       outp[1] = d.depth
       outp.put16(16, d.frame.width)
       outp.put16(18, d.frame.height)
@@ -925,9 +943,27 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
           inc offset
           drawText(count)
     s.dirty(s.window(id))
-  of 84: # AllocColor on TrueColor's default colormap
+  of 78: # CreateColormap for the root's TrueColor visual
     require(data.len == 16, 16)
-    require(id == colormap, 12, id)
+    require(s.available(p, id), 14, id)
+    require(s.window(data.u32(8)) != nil, 3, data.u32(8))
+    require(data.u32(12) == visual, 8, data.u32(12))
+    require(data[1] == 0, 8) # AllocNone for TrueColor
+    require(p.colorMaps.len < maxGraphics, 11)
+    p.colorMaps.add(id)
+  of 79: # FreeColormap
+    require(data.len == 8, 16)
+    require(s.colormapExists(id), 12, id)
+    if id != colormap:
+      let peer = s.peers[owner(id)]
+      for i in 0 ..< peer.colorMaps.len:
+        if peer.colorMaps[i] == id:
+          peer.colorMaps.delete(i)
+          s.dropColormap(id)
+          break
+  of 84: # AllocColor on TrueColor
+    require(data.len == 16, 16)
+    require(s.colormapExists(id), 12, id)
     var outp = p.packet(1)
     let red = data.u16(8) shr 8
     let green = data.u16(10) shr 8
@@ -939,7 +975,7 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     p.transport.enqueue(outp)
   of 85, 92: # AllocNamedColor, LookupColor
     require(data.len >= 12 and data.len == 12 + padded(data.u16(8)), 16)
-    require(id == colormap, 12, id)
+    require(s.colormapExists(id), 12, id)
     let color = namedColor(data.fieldString(12, data.u16(8)))
     require(color >= 0, 15)
     var outp = p.packet(1)
@@ -952,9 +988,9 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
       outp.put16(start + 6 + i * 2, value)
     p.transport.enqueue(outp)
   of 88: # FreeColors on TrueColor is a no-op.
-    require(data.len >= 12 and id == colormap, 12, id)
+    require(data.len >= 12 and s.colormapExists(id), 12, id)
   of 91: # QueryColors
-    require(data.len >= 8 and id == colormap, 12, id)
+    require(data.len >= 8 and s.colormapExists(id), 12, id)
     let count = (data.len - 8) div 4
     var outp = p.packet(1)
     outp.put16(8, count)
@@ -995,22 +1031,50 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
   of 98: # QueryExtension
     require(data.len >= 8 and data.len == 8 + padded(data.u16(4)), 16)
     var outp = p.packet(1)
-    if data.fieldString(8, data.u16(4)) == "MIT-SHM":
+    let name = data.fieldString(8, data.u16(4))
+    if name == "MIT-SHM":
       outp[8] = 1
       outp[9] = shmOpcode
       outp[10] = shmCompletion
       outp[11] = badShmSeg
-    elif data.fieldString(8, data.u16(4)) == "RENDER":
+    elif name == "RENDER":
       outp[8] = 1
       outp[9] = renderOpcode
       outp[11] = badPictFormat
+    elif s.drm:
+      case name
+      of "DRI3": outp[9] = dri3Opcode
+      of "Present": outp[9] = presentOpcode
+      of "SYNC":
+        outp[9] = syncOpcode
+        outp[11] = badFence - 2
+      of "XFIXES":
+        outp[9] = fixesOpcode
+        outp[11] = badRegion
+      of "GLX":
+        outp[9] = glxOpcode
+        outp[11] = glxErrorBase
+      else: discard
+      outp[8] = byte(outp[9] != 0)
     p.transport.enqueue(outp)
   of 99: # ListExtensions
     require(data.len == 4, 16)
     var outp = p.packet(1)
-    outp[1] = 2
-    p.reply(outp, [7'u8, byte('M'), byte('I'), byte('T'), byte('-'), byte('S'), byte('H'), byte('M'),
-                   6'u8, byte('R'), byte('E'), byte('N'), byte('D'), byte('E'), byte('R')])
+    let names = if s.drm: @["MIT-SHM", "RENDER", "DRI3", "Present", "SYNC", "XFIXES", "GLX"]
+                else: @["MIT-SHM", "RENDER"]
+    var tail: seq[byte] = @[]
+    for name in names:
+      tail.add(byte(name.len))
+      for ch in name:
+        tail.add(byte(ch))
+    outp[1] = byte(names.len)
+    p.reply(outp, tail)
+  of dri3Opcode, presentOpcode, syncOpcode, fixesOpcode:
+    require(s.drm, 1)
+    s.dispatchGpu(p, scene, data)
+  of glxOpcode:
+    require(s.drm, 1)
+    s.dispatchGlx(p, data)
   of 101: # GetKeyboardMapping
     require(data.len == 8, 16)
     let first = int(data[4])

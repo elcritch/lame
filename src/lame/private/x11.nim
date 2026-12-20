@@ -8,7 +8,7 @@ else:
   import ./errors
 import std/[algorithm, monotimes, strutils, times]
 import ../[input, shm, transport, wire]
-import ./[displaysocket, oscompat, scene, x11font, x11keys, x11render, x11shm, x11socket, x11wire]
+import ./[displaysocket, dmabuf, oscompat, rendering, scene, x11font, x11keys, x11render, x11shm, x11socket, x11wire]
 from ./layershell import backgroundBand
 from ./xdgshell import Rect, intersect
 include ./errorpragmas
@@ -81,6 +81,34 @@ type
     frame: ShmFrame
     retained: int
     detached, temporary: bool
+    gpu: RenderImage
+    gpuStorage: IncomingMessage
+    planes: seq[DmaBufPlane]
+    modifier: uint64
+
+  FenceMap = proc(fd: cint): pointer {.cdecl, raises: [].}
+  FenceUnmap = proc(mapping: pointer) {.cdecl, raises: [].}
+  FenceOp = proc(mapping: pointer): cint {.cdecl, raises: [].}
+  FenceReset = proc(mapping: pointer) {.cdecl, raises: [].}
+  FenceState = object
+    mapping: pointer
+    unmap: FenceUnmap
+  SharedFence = ref FenceState
+
+  PresentSelection = object
+    id, window, mask: uint32
+
+  PresentRequest = object
+    window, serial, pixmapId, idleId: uint32
+    pixmap: Drawable
+    wait, idle: SharedFence
+    target: uint64
+    x, y: int
+    update: ClipRegion
+
+  GpuRegion = object
+    id: uint32
+    region: ClipRegion
 
   BackgroundKind = enum
     noBackground, parentRelative, backgroundPixel, backgroundPixmap
@@ -92,6 +120,7 @@ type
     properties: seq[Property]
     x, y, width, height, border: int
     background, borderColor, doNotPropagate: uint32
+    colorMapId: uint32
     backgroundKind: BackgroundKind
     tile: Drawable
     selections: array[maxPeers, uint32]
@@ -132,10 +161,16 @@ type
     serial: uint16
     graphics: seq[GraphicsContext]
     saveSet: seq[uint32]
-    fonts, cursors: seq[uint32]
+    fonts, cursors, colorMaps: seq[uint32]
     segments: seq[X11Segment]
     pictures: seq[Picture]
     glyphSets: seq[GlyphSet]
+    fences: seq[tuple[id: uint32, fence: SharedFence]]
+    presentSelections: seq[PresentSelection]
+    presents: seq[PresentRequest]
+    regions: seq[GpuRegion]
+    glxContexts: seq[uint32]
+    glxWindows: seq[tuple[id, window: uint32]]
 
   InputGrab = object
     window: uint32
@@ -165,6 +200,22 @@ type
     keys: array[32, byte]
     pointerGrab, keyboardGrab: InputGrab
     passiveGrabs: seq[InputGrab]
+    fenceLib: pointer
+    mapFence: FenceMap
+    unmapFence: FenceUnmap
+    queryFence, triggerFence: FenceOp
+    resetFence: FenceReset
+    drm: bool
+
+proc `=destroy`(fence: FenceState) =
+  if fence.mapping != nil:
+    fence.unmap(fence.mapping)
+
+proc `=wasMoved`(fence: var FenceState) =
+  fence.mapping = nil
+
+proc `=copy`(dest: var FenceState, source: FenceState) {.error.}
+proc `=dup`(source: FenceState): FenceState {.error.}
 
 func xid(w: Window): uint32 = w.drawable.id
 func baseId(p: Peer): uint32 = uint32(p.slot + 1) * idSpan
@@ -235,6 +286,8 @@ proc releasePixmap(s: X11Server, d: Drawable) =
   else:
     d.detached = true
 
+proc cancelPresents(s: X11Server, p: Peer, window: uint32)
+
 proc freeTemporaryPixmaps(s: X11Server) =
   for i in countdown(s.pixmaps.high, 0):
     if s.pixmaps[i].temporary:
@@ -254,6 +307,26 @@ func glyphSetSlot(p: Peer, id: uint32): int =
   for i in 0 ..< p.glyphSets.len:
     if p.glyphSets[i].id == id:
       return i
+  -1
+
+func fenceSlot(p: Peer, id: uint32): int =
+  for i in 0 ..< p.fences.len:
+    if p.fences[i].id == id: return i
+  -1
+
+func regionSlot(p: Peer, id: uint32): int =
+  for i in 0 ..< p.regions.len:
+    if p.regions[i].id == id: return i
+  -1
+
+func presentSlot(p: Peer, id: uint32): int =
+  for i in 0 ..< p.presentSelections.len:
+    if p.presentSelections[i].id == id: return i
+  -1
+
+func glxWindowSlot(p: Peer, id: uint32): int =
+  for i in 0 ..< p.glxWindows.len:
+    if p.glxWindows[i].id == id: return i
   -1
 
 func glyphSet(s: X11Server, id: uint32): GlyphStore =
@@ -281,7 +354,21 @@ proc releaseGlyphSet(s: X11Server, p: Peer, slot: int) =
 
 func available(s: X11Server, p: Peer, id: uint32): bool =
   (id and not idMask) == p.baseId() and s.window(id) == nil and s.drawable(id) == nil and
-    p.gcSlot(id) < 0 and p.segmentSlot(id) < 0 and p.pictureSlot(id) < 0 and p.glyphSetSlot(id) < 0 and id notin p.fonts and id notin p.cursors
+    p.gcSlot(id) < 0 and p.segmentSlot(id) < 0 and p.pictureSlot(id) < 0 and
+    p.glyphSetSlot(id) < 0 and p.fenceSlot(id) < 0 and p.regionSlot(id) < 0 and
+    p.presentSlot(id) < 0 and p.glxWindowSlot(id) < 0 and id notin p.glxContexts and
+    id notin p.fonts and id notin p.cursors and id notin p.colorMaps
+
+func colormapExists(s: X11Server, id: uint32): bool =
+  if id == colormap:
+    return true
+  let slot = owner(id)
+  slot in 0 ..< maxPeers and s.peers[slot] != nil and id in s.peers[slot].colorMaps
+
+proc dropColormap(s: X11Server, id: uint32) =
+  for i in 0 ..< s.windows.len:
+    if s.windows[i].colorMapId == id:
+      s.windows[i].colorMapId = 0
 
 func atomExists(s: X11Server, id: uint32): bool = id > 0 and id <= uint32(s.atoms.len)
 
@@ -520,6 +607,14 @@ proc unlinkWindow(parent: Window, id: uint32) =
       return
 
 proc destroy(s: X11Server, scene: Scene, w: Window) =
+  if s.drm:
+    for slot in 0 ..< s.peers.len:
+      let p = s.peers[slot]
+      if p != nil:
+        s.cancelPresents(p, w.xid)
+        for i in 0 ..< p.glxWindows.len:
+          if p.glxWindows[i].window == w.xid:
+            p.glxWindows[i].window = 0
   if w.mapped:
     s.setMapped(w, false)
   while w.children.len > 0:
@@ -1046,6 +1141,8 @@ proc blendPixel(picture: Picture, x, y: int, source: uint32, op: byte) =
     of 24: mixed or opaque
     else: mixed
 
+include ./x11gpu
+include ./x11glx
 include ./x11requests
 
 proc recv(fd: cint, data: pointer, size: csize_t, flags: cint): int {.
@@ -1060,8 +1157,13 @@ proc service(s: X11Server, p: Peer, scene: Scene, readable: bool,
       let header = if p.ready: 4 else: 12
       template receiveTo(target: int) =
         if p.received < target:
-          let count = recv(p.transport.socketFd, addr p.input[p.received],
-                           csize_t(target - p.received), 0)
+          let count =
+            if s.drm:
+              p.transport.receivePacketBytes(addr p.input[p.received],
+                                             target - p.received)
+            else:
+              recv(p.transport.socketFd, addr p.input[p.received],
+                   csize_t(target - p.received), 0)
           if count < 0:
             if lastErrno() == EINTR:
               continue
@@ -1108,17 +1210,23 @@ proc service(s: X11Server, p: Peer, scene: Scene, readable: bool,
         break
   not p.failed
 
-proc openX11*(number: int): X11Server {.lameRaises.} =
+proc openX11*(number: int, renderer: Renderer): X11Server {.lameRaises.} =
   let lock = reserveDisplay(number)
   let endpoint = listenOnDisplay(number)
-  let rootWindow = Window(drawable: Drawable(id: root, depth: 24), mapped: true)
-  X11Server(lock: lock, endpoint: endpoint, windows: @[rootWindow], atoms: @coreAtoms,
-            focus: 1, pointerWindow: root, serverGrab: -1)
+  let rootWindow = Window(drawable: Drawable(id: root, depth: 24), mapped: true,
+                          colorMapId: colormap)
+  result = X11Server(lock: lock, endpoint: endpoint, windows: @[rootWindow], atoms: @coreAtoms,
+                     focus: 1, pointerWindow: root, serverGrab: -1)
+  result.enableDri3(renderer)
 
 proc disconnect(s: X11Server, scene: Scene, slot: int) =
   let p = s.peers[slot]
   if p == nil:
     return
+  s.cancelPresents(p, 0)
+  p.fences.setLen(0)
+  for i in 0 ..< p.colorMaps.len:
+    s.dropColormap(p.colorMaps[i])
   p.transport.close()
   while p.pictures.len > 0:
     s.releasePicture(p, p.pictures.high)
@@ -1182,6 +1290,9 @@ proc close*(s: X11Server, scene: Scene) =
     scene.remove(s.window(root).layer)
     s.endpoint.close()
     s.lock.close()
+    if s.fenceLib != nil:
+      discard dlclose(s.fenceLib)
+      s.fenceLib = nil
 
 proc pollInterests*(s: X11Server, polls: var seq[TPollfd]) =
   polls.add(TPollfd(fd: s.endpoint.fd, events: POLLIN))
@@ -1222,6 +1333,7 @@ proc dispatchX11*(s: X11Server, scene: Scene, polls: openArray[TPollfd]): bool =
         s.disconnect(scene, i)
     except LameError:
       s.disconnect(scene, i)
+  s.servicePresents(scene)
   s.publish(scene)
   if (polls[0].revents and POLLIN) != 0:
     let fd = cint(accept(SocketHandle(s.endpoint.fd), nil, nil))

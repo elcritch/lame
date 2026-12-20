@@ -304,15 +304,22 @@ static void query_formats(struct lame_renderer *renderer) {
       continue;
 
     int previous = renderer->format_count;
+    bool implicit = false;
     for (int j = 0; j < modifiers_count && j < max_formats; j++) {
-      if (!external_only[j] && modifiers[j] != DRM_FORMAT_MOD_INVALID) {
+      if (external_only[j])
+        continue;
+      if (modifiers[j] == DRM_FORMAT_MOD_INVALID) {
+        implicit = true;
+      } else {
         int planes = gbm_device_get_format_modifier_plane_count(renderer->gbm, format, modifiers[j]);
         if (modifiers[j] == DRM_FORMAT_MOD_LINEAR && planes < 1)
           planes = 1;
         add_format(renderer, format, modifiers[j], planes);
       }
     }
-    if (renderer->format_count > previous)
+    // Keep implicit import available when the driver reports no explicit
+    // layouts. VirGL can report DRM_FORMAT_MOD_INVALID as its only modifier.
+    if (implicit || modifiers_count == 0 || renderer->format_count > previous)
       add_format(renderer, format, DRM_FORMAT_MOD_INVALID, 1);
   }
   if (renderer->format_count > 0) {
@@ -344,6 +351,15 @@ int lame_renderer_dmabuf_device(const struct lame_renderer *renderer, uint8_t *b
 int lame_renderer_dmabuf_table(const struct lame_renderer *renderer, uint32_t *size) {
   *size = renderer->format_count * sizeof(struct feedback_entry);
   return renderer->format_table;
+}
+
+int lame_renderer_open_node(const struct lame_renderer *renderer) {
+  char *path = drmGetRenderDeviceNameFromFd(renderer->fd);
+  if (!path)
+    return -1;
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  free(path);
+  return fd;
 }
 
 struct lame_renderer *lame_renderer_create(int card) {
@@ -859,10 +875,11 @@ int lame_renderer_read(struct lame_renderer *renderer, struct lame_image *image,
     errno = EIO;
     return -1;
   }
-  if (image->channels == 0) {
+  if (image->channels == 0 || image->channels == 3) {
     for (size_t i = 0; i < (size_t)width * height; i++) {
       const uint8_t *rgba = (const uint8_t *)&pixels[i];
-      pixels[i] = (uint32_t)rgba[3] << 24 | (uint32_t)rgba[0] << 16 |
+      uint32_t alpha = image->channels == 3 ? 255 : rgba[3];
+      pixels[i] = alpha << 24 | (uint32_t)rgba[0] << 16 |
                   (uint32_t)rgba[1] << 8 | (uint32_t)rgba[2];
     }
   }

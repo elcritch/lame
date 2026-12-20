@@ -192,6 +192,28 @@ proc collectDescriptors(message: var Tmsghdr): seq[OwnedFd] {.lameRaises.} =
     for fd in result:
       closeOnExec(fd.number)
 
+proc receivePacketBytes*(t: Transport, dest: pointer, size: int): int {.lameRaises.} =
+  ## Read no farther than the current protocol packet. Descriptors may arrive
+  ## ahead of the request that consumes them, so save them in stream order.
+  var control = default(ControlBuffer)
+  var iov = IOVec(iov_base: dest, iov_len: csize_t(size))
+  var message = Tmsghdr(msg_iov: addr iov, msg_iovlen: 1, msg_control: addr control[0])
+  message.msg_controllen = typeof(message.msg_controllen)(sizeof(control))
+  result = recvmsg(SocketHandle(t.socketFd), addr message, recvFlags)
+  if result >= 0:
+    var delivered = collectDescriptors(message)
+    if delivered.len > MaxQueuedFds - t.descriptors.len:
+      failWire("too many queued socket descriptors")
+    for fd in delivered.mitems:
+      t.descriptors.addLast(move(fd))
+
+proc receiveDescriptors*(t: Transport, count: int): IncomingMessage {.lameRaises.} =
+  if count < 0 or count > t.descriptors.len:
+    failWire("missing socket descriptors")
+  result = IncomingMessage()
+  for i in 0 ..< count:
+    result.descriptors.add(t.descriptors.popFirst())
+
 proc appendInput(t: Transport, bytes: openArray[byte]) {.lameRaises.} =
   let pending = t.input.len - t.head
   if bytes.len > MaxQueuedBytes - pending:

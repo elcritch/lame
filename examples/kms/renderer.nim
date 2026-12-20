@@ -193,7 +193,13 @@ proc destroyFence(context, fence: pointer) =
   nativeDestroyFence(cast[ptr NativeRenderer](context), fence)
 
 proc dmaBufBackend(renderer: ptr NativeRenderer): DmaBufRenderer =
+  proc openNode(context: pointer): cint =
+    proc openRenderNode(renderer: ptr NativeRenderer): cint {.
+      importc: "lame_renderer_open_node", header: "kms/renderer.h".}
+    openRenderNode(cast[ptr NativeRenderer](context))
+
   result = DmaBufRenderer(
+    openRenderNode: openNode,
     importPlanes: importImage,
     snapshot: snapshotImage,
     snapshotFenced: snapshotFencedImage,

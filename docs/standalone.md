@@ -34,7 +34,10 @@ check that the output is updating.
 LAME uses GLES and GBM for GPU rendering and falls back to CPU rendering
 if GPU initialization fails. It advertises Linux DMA-BUF import when the
 renderer supports it. A copy fence keeps the client's buffer alive until the
-GPU finishes reading it. For the rendering and scanout tests, see the
+GPU finishes reading it. Mesa EGL clients use the advertised formats and
+DRM device to render on the GPU. Native X11 EGL clients can use
+[DRI3 and Present](native-x11.md#protocol-coverage) when `libxshmfence`
+is installed. For the rendering and scanout tests, see the
 [DRM/KMS test guide](testing.md#drmkms).
 
 Mouse input and completed DRM page flips wake the compositor. LAME drains

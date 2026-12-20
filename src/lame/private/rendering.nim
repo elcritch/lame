@@ -65,6 +65,7 @@ type
   .}
 
   DmaBufRenderer* = object
+    openRenderNode*: proc(context: pointer): cint {.nimcall, raises: [].}
     formats*: seq[DmaBufFormat]
     device*: seq[byte]
     tableFd*: cint = -1
