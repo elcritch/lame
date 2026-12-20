@@ -14,7 +14,10 @@ include ./errorpragmas
 
 const
   maxPeers = 16
-  maxWindows = 128
+  # Fluxbox creates more than 128 windows for menus and decorations alone.
+  # All windows and pixmaps still share the same pixel budget.
+  maxWindows = 512
+  maxPixmaps = 128
   maxGraphics = 128
   maxClipRectangles = 64
   gcClipX = 1'u32 shl 17
@@ -68,7 +71,7 @@ type
     depth: byte
     frame: ShmFrame
     retained: int
-    detached: bool
+    detached, temporary: bool
 
   Window = ref object
     drawable: Drawable
@@ -111,7 +114,7 @@ type
     slot: int
     input: array[maxRequest, byte]
     received: int
-    ready, failed: bool
+    ready, failed, retainPixmaps: bool
     serial: uint16
     graphics: seq[GraphicsContext]
     saveSet: seq[uint32]
@@ -214,6 +217,21 @@ proc releasePixmap(s: X11Server, d: Drawable) =
     s.pixels -= d.frame.pixels.len
   else:
     d.detached = true
+
+proc freeTemporaryPixmaps(s: X11Server) =
+  for i in countdown(s.pixmaps.high, 0):
+    if s.pixmaps[i].temporary:
+      s.releasePixmap(s.pixmaps[i])
+      s.pixmaps.delete(i)
+
+func freeClientSlot(s: X11Server, slot: int): bool =
+  if s.peers[slot] != nil:
+    return false
+  # A background helper can leave its pixmap XIDs live after disconnecting.
+  for i in 0 ..< s.pixmaps.len:
+    if owner(s.pixmaps[i].id) == slot:
+      return false
+  true
 
 func glyphSetSlot(p: Peer, id: uint32): int =
   for i in 0 ..< p.glyphSets.len:
@@ -939,12 +957,19 @@ proc disconnect(s: X11Server, scene: Scene, slot: int) =
       s.destroy(scene, w)
   for i in countdown(s.pixmaps.high, 0):
     if owner(s.pixmaps[i].id) == slot:
-      s.releasePixmap(s.pixmaps[i])
-      s.pixmaps.delete(i)
+      if p.retainPixmaps:
+        s.pixmaps[i].temporary = true
+      else:
+        s.releasePixmap(s.pixmaps[i])
+        s.pixmaps.delete(i)
   for i in countdown(s.selections.high, 0):
     if s.selections[i].slot == slot:
       s.selections.delete(i)
   rootWindow.dirty = true
+  for i in 0 ..< maxPeers:
+    if s.peers[i] != nil:
+      return
+  s.freeTemporaryPixmaps()
 
 proc close*(s: X11Server, scene: Scene) =
   if s != nil:
@@ -991,7 +1016,7 @@ proc dispatchX11*(s: X11Server, scene: Scene, polls: openArray[TPollfd]): bool =
       return lastErrno() != EMFILE and lastErrno() != ENFILE
     if sameUser(fd):
       for i in 0 ..< maxPeers:
-        if s.peers[i] == nil:
+        if s.freeClientSlot(i):
           try:
             s.peers[i] = Peer(slot: i, transport: newTransport(fd))
           except LameError:

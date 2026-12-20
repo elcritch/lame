@@ -592,7 +592,7 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     let height = data.u16(14)
     require(width > 0 and height > 0, 2)
     require(data[1] in pictureDepths, 2, uint32(data[1]))
-    require(s.pixmaps.len < maxWindows, 11)
+    require(s.pixmaps.len < maxPixmaps, 11)
     let pixmap = Drawable(id: id, depth: data[1])
     require(s.newImage(pixmap, width, height, (if pixmap.depth == 24: opaque else: 0'u32)), 11)
     s.pixmaps.add(pixmap)
@@ -970,9 +970,14 @@ proc dispatch(s: X11Server, p: Peer, scene: Scene, data: openArray[byte]) {.lame
     outp.put16(10, 1)
     outp.put16(12, 4)
     p.transport.enqueue(outp)
-  of 112: # SetCloseDownMode, DestroyAll mode only.
+  of 112: # SetCloseDownMode, RetainTemporary for background pixmaps.
     require(data.len == 4, 16)
-    require(data[1] == 0, 2, uint32(data[1]))
+    require(data[1] == 0 or data[1] == 2, 2, uint32(data[1]))
+    p.retainPixmaps = data[1] == 2
+  of 113: # KillClient(AllTemporary), used by Fluxbox background helpers.
+    require(data.len == 8, 16)
+    require(id == 0, 2, id)
+    s.freeTemporaryPixmaps()
   of 117: # GetPointerMapping
     require(data.len == 4, 16)
     var outp = p.packet(1)

@@ -5,7 +5,10 @@ for the Nim unit tests and the local macOS display test.
 
 ## Linux and FreeBSD CI
 
-Install Nimony 0.6.4, Python 3, and the [DRM/KMS development files](standalone.md#build-and-start).
+Install Nimony 0.6.4, Nim 2.2.12 or later, Python 3, and the
+[DRM/KMS development files](standalone.md#build-and-start). The launcher
+test uses an isolated X11 display in the standard `/tmp/.X11-unix` directory.
+Ensure the directory exists before running the suite.
 With GLib and libpng installed, the script builds the Screenshot fixtures.
 Add the PipeWire development files to build the ScreenCast fixtures too.
 

@@ -2,7 +2,7 @@
 
 LAME's experimental X11 server runs local X11 clients alongside Wayland
 surfaces. It supports concurrent Xlib connections and an X11 window manager.
-`twm` can manage `xterm` and other clients that use the supported requests.
+Fluxbox and `twm` can manage `xterm` and other clients that use the supported requests.
 
 ## Start from a FreeBSD console
 
@@ -11,22 +11,28 @@ Build `build/lame-standalone` with `-d:lameNativeX11` using the
 display number. The standard socket directory `/tmp/.X11-unix` must already
 exist and normally belongs to root with mode `1777`.
 
-```sh
-./tools/start-lame.sh --x11-display 91
-```
-
-In Foot, start the window manager and a terminal. The launcher sets `DISPLAY`
-for the shell and its children. The compositor prints the assigned `DISPLAY`
-for clients you start from elsewhere.
+Install `seatd`, `fluxbox`, and `xterm`. From the text console, run
 
 ```sh
-twm &
-xterm &
+./tools/start-lame.sh x11
 ```
 
-For a different DRM or input configuration, put `--x11-display 91` first and
-then supply your regular [standalone arguments](standalone.md#start-a-session-from-a-freebsd-text-console).
-Close the first Foot terminal to stop LAME and disconnect its X11 clients.
+The launcher starts LAME on display `:91`, opens an xterm, and runs Fluxbox.
+Exit Fluxbox to stop LAME and return to the console. Closing xterm alone
+leaves the desktop running. Native Wayland clients such as `foot` can still
+connect. Fluxbox manages only X11 windows.
+
+To choose another display or window manager, use
+
+```sh
+LAME_X11_WM=twm ./tools/start-lame.sh x11 --x11-display 92
+```
+
+To start in Foot with X11 available and no external window manager, run
+`./tools/start-lame.sh wayland --x11-display 91`. Exit that first Foot shell
+to shut down. For either mode, put additional
+[standalone arguments](standalone.md#start-a-session-from-a-freebsd-text-console)
+after the mode and any display number.
 
 ## Headless and embedded hosts
 
@@ -57,10 +63,12 @@ of the `DisplayServer`.
 | MIT-SHM 1.1 | Same-user System V segments for 24-bit ZPixmap uploads and readbacks, with completion events. |
 
 The server accepts little-endian connections. It bounds clients, resources,
-and request sizes. Extensions such as GLX, RANDR, XKB, and XInput2 are currently
-unavailable. Core clipping supports rectangles and clearing the mask. Pixmap
-clip masks are unsupported. The RENDER subset has no gradients, transforms, or subpixel glyph
-compositing. MIT-SHM has no shared pixmaps or file-descriptor requests.
+and request sizes. Fluxbox may warn about missing SHAPE, XINERAMA and RANDR
+extensions. GLX, XKB and XInput2 are also unavailable. Only pixmaps support
+temporary retention after a client disconnects. Core clipping supports
+rectangles and clearing the mask. Pixmap clip masks are unsupported.
+The RENDER subset has no gradients, transforms, or subpixel glyph compositing.
+MIT-SHM has no shared pixmaps or file-descriptor requests.
 
 X11 clients connect over a Unix socket and must have the compositor's effective
 user ID. The listener claims the regular display lock and rejects occupied
@@ -68,7 +76,7 @@ socket names. It releases both on normal shutdown.
 
 ## Tests
 
-Install a C compiler, Python 3, pkg-config, and the Xlib, Xext, and Xrender
+Install a C compiler, Nim 2.2.12 or later, pkg-config, and the Xlib, Xext, and Xrender
 development files. The integration test checks composed X11 and Wayland pixels,
 a reparenting window manager, input and selections, the two image extensions,
 and display cleanup.

@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XShm.h>
@@ -16,7 +17,7 @@ static int last_error;
 static int observe_error(Display *display, XErrorEvent *event) {
   (void)display;
   last_error = event->error_code;
-  if (last_error != BadAccess)
+  if (last_error != BadAccess && last_error != BadDrawable)
     fprintf(stderr, "X error %u in request %u.%u\n", event->error_code,
             event->request_code, event->minor_code);
   return 0;
@@ -127,11 +128,42 @@ static void check_shm(Display *display, Window window, GC gc) {
   XDestroyImage(image);
 }
 
+static void check_temporary_pixmap(Display *display) {
+  Display *helper = XOpenDisplay(NULL);
+  assert(helper);
+  Window root = DefaultRootWindow(helper);
+  Pixmap background = XCreatePixmap(helper, root, 1, 1, 24);
+  XSetCloseDownMode(helper, RetainTemporary);
+  XSetSelectionOwner(helper, XA_PRIMARY, root, CurrentTime);
+  XSync(helper, False);
+  assert(XGetSelectionOwner(display, XA_PRIMARY) == root);
+  XCloseDisplay(helper);
+  /* Wait for the server to process the helper disconnect. */
+  for (int i = 0; i < 32 && XGetSelectionOwner(display, XA_PRIMARY) != None; ++i) {}
+  assert(XGetSelectionOwner(display, XA_PRIMARY) == None);
+  int x, y;
+  unsigned width, height, border, depth;
+  assert(XGetGeometry(display, background, &root, &x, &y, &width, &height, &border, &depth));
+  XKillClient(display, AllTemporary);
+  assert(!XGetGeometry(display, background, &root, &x, &y, &width, &height, &border, &depth));
+  assert(last_error == BadDrawable);
+  last_error = 0;
+}
+
 int main(void) {
   XSetErrorHandler(observe_error);
   Display *wm = XOpenDisplay(NULL), *app = XOpenDisplay(NULL);
   assert(wm && app);
   Window root = DefaultRootWindow(wm);
+  /* Fluxbox builds menu and toolbar windows before framing the first client. */
+  Window menus[144];
+  for (int i = 0; i < 144; ++i)
+    menus[i] = XCreateSimpleWindow(wm, root, 0, 0, 1, 1, 0, 0, 0);
+  XSync(wm, False);
+  assert(last_error == 0);
+  check_temporary_pixmap(wm);
+  for (int i = 0; i < 144; ++i)
+    XDestroyWindow(wm, menus[i]);
   XSelectInput(wm, root, SubstructureRedirectMask | SubstructureNotifyMask);
   XSync(wm, False);
   XSelectInput(app, root, SubstructureRedirectMask);

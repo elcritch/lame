@@ -1,0 +1,179 @@
+## Drive an independent Xlib client and compare every output pixel.
+import std/[os, osproc, strutils, strtabs, tempfiles, times, unittest,
+            posix, net, nativesockets]
+
+disableParamFiltering()
+
+proc line(p: Process): string =
+  var descriptor = TPollfd(fd: cint(p.outputHandle), events: POLLIN)
+  if poll(addr descriptor, 1, 5000) <= 0:
+    raise newException(IOError, "child did not respond")
+  while true:
+    var c: char
+    if posix.read(cint(p.outputHandle), addr c, 1) != 1:
+      raise newException(IOError, "child disconnected")
+    if c == '\n': break
+    result.add c
+  result = result.strip()
+
+proc send(p: Process, c: char) =
+  var data = c
+  if posix.write(cint(p.inputHandle), addr data, 1) != 1:
+    raise newException(IOError, "child input closed")
+
+proc stop(p: Process) =
+  if p.running: p.kill()
+  discard p.waitForExit(5000)
+  p.close()
+
+proc child(exe: string, args: seq[string] = @[], env: StringTableRef = nil): Process =
+  startProcess(exe, args = args, env = env, options = {poStdErrToStdOut})
+
+proc expected(phase: string): seq[uint32] =
+  result = newSeq[uint32](12 * 12)
+  for pixel in result.mitems: pixel = 0xff0000ff'u32
+  if phase in ["unmapped", "destroyed"]: return
+  for y in 0 ..< 4:
+    for x in 0 ..< 6:
+      var pixel = 0xff112233'u32
+      if phase != "mapped" and x < 3 and y >= 1: pixel = 0xff33aa22'u32
+      if phase in ["uploaded", "remapped"] and x >= 4 and y in 1 .. 2:
+        pixel = 0xffe01100'u32 + uint32((y - 1) * 16 + x - 4)
+      result[(y + 5) * 12 + x + 3] = pixel
+
+proc frame(host: Process): seq[uint32] =
+  host.send('f')
+  for value in host.line().splitWhitespace(): result.add uint32(parseBiggestUInt(value))
+
+proc add16(s: var string, n: int) =
+  s.add char(n and 255)
+  s.add char((n shr 8) and 255)
+proc add32(s: var string, n: uint32) =
+  for i in 0 .. 3: s.add char((n shr (i * 8)) and 255)
+proc readExact(sock: Socket, n: int): string =
+  while result.len < n:
+    let part = sock.recv(n - result.len, timeout = 4000)
+    if part.len == 0: raise newException(IOError, "unexpected disconnect")
+    result.add part
+proc word(s: string, i: int): uint32 =
+  for j in 0 .. 3: result = result or (uint32(ord(s[i+j])) shl (8*j))
+
+proc checkErrorReply(path: string) =
+  let sock = newSocket(Domain.AF_UNIX, SockType.SOCK_STREAM, Protocol.IPPROTO_IP)
+  defer: sock.close()
+  sock.connectUnix(path)
+  var setup = "l\0"
+  for n in [11, 0, 0, 0, 0]: setup.add16(n)
+  sock.send(setup)
+  let prefix = sock.readExact(8)
+  doAssert prefix[0] == '\1'
+  let data = sock.readExact(4 * (ord(prefix[6]) + 256 * ord(prefix[7])))
+  let base = word(data, 4)
+  var req = "\1\0"
+  req.add16(8); req.add32(base); req.add32(0x100)
+  for n in [0, 0, 2, 2, 0, 1]: req.add16(n)
+  req.add32(0); req.add32(0)
+  req.add "F\0"; req.add16(5); req.add32(base); req.add32(0)
+  for n in [0, 0, 1, 1]: req.add16(n)
+  sock.send(req)
+  let reply = sock.readExact(32)
+  doAssert reply[0 .. 3] == "\0\13\2\0" and ord(reply[10]) == 70
+
+when defined(linux):
+  proc occupyAbstract(path: string): SocketHandle =
+    result = posix.socket(posix.AF_UNIX, posix.SOCK_STREAM, 0)
+    if result == osInvalidSocket: raiseOSError(osLastError())
+    var a: Sockaddr_un
+    a.sun_family = TSa_Family(posix.AF_UNIX)
+    for i, c in path: a.sun_path[i + 1] = c
+    if posix.bindSocket(result, cast[ptr SockAddr](addr a), SockLen(2 + 1 + path.len)) != 0:
+      let error = osLastError()
+      discard posix.close(result)
+      raiseOSError(error)
+
+proc main() =
+  let hostExe = absolutePath(paramStr(1))
+  let clientExe = absolutePath(paramStr(2))
+  let featuresExe = absolutePath(paramStr(3))
+  let directory = createTempDir("lame-x11-", "", "/tmp")
+  defer: removeDir(directory)
+  var number = 30000 + getCurrentProcessId() mod 30000
+  while fileExists("/tmp/.X" & $number & "-lock") or fileExists("/tmp/.X11-unix/X" & $number): inc number
+  let path = "/tmp/.X11-unix/X" & $number
+  let lock = "/tmp/.X" & $number & "-lock"
+  let args = @[directory / "wl", $number]
+  let env = newStringTable(modeCaseSensitive)
+  for k, v in envPairs(): env[k] = v
+  env["DISPLAY"] = ":" & $number
+  env["XAUTHORITY"] = directory / "xauth"
+  suite "native X11":
+    test "rendering, input, resource errors and display ownership":
+      let host = child(hostExe, args)
+      defer: host.stop()
+      check host.line() == "ready"
+      check parseInt(readFile(lock).strip()) == host.processID
+      check getFilePermissions(path) == {fpUserRead, fpUserWrite}
+      when defined(linux):
+        var unavailable = false
+        try:
+          let probe = occupyAbstract(path)
+          discard posix.close(probe)
+        except OSError:
+          unavailable = true
+        check unavailable
+      block:
+        let collision = child(hostExe, @[directory / "other", $number])
+        defer: collision.stop()
+        check collision.waitForExit(5000) > 0
+        check parseInt(readFile(lock).strip()) == host.processID
+      checkErrorReply(path)
+      block:
+        let client = child(clientExe, env = env)
+        defer: client.stop()
+        for phase in ["mapped", "drawn", "uploaded", "unmapped", "remapped", "destroyed"]:
+          check client.line() == phase
+          check host.frame() == expected(phase)
+          client.send('n')
+        check client.waitForExit(5000) == 0
+      block:
+        let client = child(clientExe, env = env)
+        defer: client.stop()
+        check client.line() == "mapped"
+        check host.frame() == expected("mapped")
+        client.kill()
+        discard client.waitForExit(5000)
+        let deadline = epochTime() + 5
+        var pixels = host.frame()
+        while pixels != expected("destroyed") and epochTime() < deadline:
+          pixels = host.frame()
+        check pixels == expected("destroyed")
+      block:
+        let features = child(featuresExe, env = env)
+        defer: features.stop()
+        check features.line() == "input"
+        host.send('i')
+        check features.waitForExit(5000) == 0
+      host.send('q')
+      check host.waitForExit(5000) == 0
+      check not fileExists(path) and not fileExists(lock)
+      when defined(linux):
+        let occupant = occupyAbstract(path)
+        defer: discard posix.close(occupant)
+        let collision = child(hostExe, args)
+        defer: collision.stop()
+        check collision.waitForExit(5000) > 0
+        check not fileExists(path) and not fileExists(lock)
+    test "an existing filesystem entry is preserved":
+      let fd = posix.open(path.cstring, O_WRONLY or O_CREAT or O_EXCL, Mode(0o600))
+      require fd >= 0
+      defer: removeFile(path)
+      var reserved = "reserved"
+      require posix.write(fd, addr reserved[0], reserved.len) == reserved.len
+      discard posix.close(fd)
+      let collision = child(hostExe, args)
+      defer: collision.stop()
+      check collision.waitForExit(5000) > 0
+      check readFile(path) == "reserved"
+      check not fileExists(lock)
+
+main()

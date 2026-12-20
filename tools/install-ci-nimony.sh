@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install the pinned CI compiler into the specified directory.
+# Install the pinned CI compilers for LAME and its integration tests.
 set -eu
 
 mkdir -p "${1:?usage: install-ci-nimony.sh directory}"
@@ -9,6 +9,12 @@ nimony_revision=0c75778f9ce800817247844eecde1a576c0ef6e9
 
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64)
+    archive=nim-2.4.2-linux_x64.tar.xz
+    curl -fsSL --retry 3 -o "$archive" "https://nim-lang.org/download/$archive"
+    printf '%s  %s\n' 0ee5b16e81852a956d4fddb4aa44b5958c645c992132fa43be45f489573ee325 \
+      "$archive" | sha256sum -c -
+    tar -xf "$archive"
+
     release="$nimony_version-$(printf '%.9s' "$nimony_revision")"
     archive="nimony-$release-linux_amd64.tar.xz"
     curl -fsSL --retry 3 -o "$archive" \

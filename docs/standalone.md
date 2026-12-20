@@ -39,26 +39,38 @@ GPU finishes reading it. For the rendering and scanout tests, see the
 
 ### Start a session from a FreeBSD text console
 
-Install `seatd` and `foot`. With Xorg stopped, run the launcher from your
-console as a user in the `video` group.
+With Xorg stopped, run the launcher from your console as a user in the
+`video` group. It starts a private `seatd` instance and shuts it down with
+your session. Install `seatd` and the apps for the mode you want.
+
+| Command | What opens | How to return to the console |
+| --- | --- | --- |
+| `./tools/start-lame.sh wayland` | Foot | Exit the first Foot shell. |
+| `./tools/start-lame.sh x11` | Fluxbox and xterm | Exit Fluxbox from its desktop menu. |
+
+The default is `wayland`. For `x11`, add `-d:lameNativeX11` to the build
+above. Native Wayland apps can also run in the X11 session. See the
+[native X11 setup](native-x11.md#start-from-a-freebsd-console) for display
+selection and alternative window managers.
+
+To use the shorter commands `startlame x11` and `startlame wayland`, place
+this wrapper on your PATH. Run the following from the repository root.
 
 ```sh
-./tools/start-lame.sh
+mkdir -p "$HOME/bin"
+printf '#!/bin/sh\nexec "%s/tools/start-lame.sh" "$@"\n' "$PWD" > "$HOME/bin/startlame"
+chmod +x "$HOME/bin/startlame"
 ```
 
-The launcher starts a per-session `seatd` instance and opens Foot once LAME
-is ready. Close that first terminal to end the session and return to the console.
 The default devices match a QEMU VirtIO guest with connector `Virtual-1` and
 input devices `event3`, `event4`, and `event5`. Pass your own standalone
-arguments to replace those defaults. The launcher supplies the Wayland socket.
+arguments after the mode to replace those defaults. The launcher supplies
+the Wayland socket.
 
 ```sh
-./tools/start-lame.sh --drm /dev/dri/card0 \
+./tools/start-lame.sh wayland --drm /dev/dri/card0 \
   --input /dev/input/eventN --input /dev/input/eventM
 ```
-
-Build with `-d:lameNativeX11` and pass `--x11-display NUMBER` to start the
-experimental native X11 listener. See the [native X11 setup](native-x11.md#start-from-a-freebsd-console).
 
 ## Set the mode and scale
 

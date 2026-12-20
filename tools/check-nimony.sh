@@ -5,6 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 export LC_ALL=C
 nimony=${NIMONY:-nimony}
+nim=${NIM:-nim}
 cc=${CC:-cc}
 build=build/nimony-ci
 mkdir -p "$build"
@@ -52,11 +53,13 @@ printf '\nTesting standalone on two mock DRM outputs\n'
 # shellcheck disable=SC2086
 "$cc" -std=gnu17 -Wall -Wextra -Werror -DLAME_MOCK_PRIVATE_TEST $kms_cflags \
   -c tests/kms/mock_drm.c -o "$build/mock-drm.o"
-"$nimony" c -d:release --path:src --nimcache:"$build/cache" \
+"$nimony" c -d:release -d:lameNativeX11 --path:src --nimcache:"$build/cache" \
   --passC:"$kms_cflags" --passL:"$PWD/$build/mock-drm.o -Wl,--wrap=connect $kms_libs" \
   -o:"$build/mock-standalone" examples/standalone.nim
-python3 -B tests/kms/dual_output.py "$build/mock-standalone"
-python3 -B tests/tstart_lame.py "$build/mock-standalone"
+"${PYTHON:-python3}" -B tests/kms/dual_output.py "$build/mock-standalone"
+"$nim" c --outdir:"$build" tests/kms/tstart_lame.nim
+"$build/tstart_lame" "$build/mock-standalone"
+"$build/tstart_lame" "$build/mock-standalone" x11
 
 if pkg-config --exists $portal_packages; then
   printf '\nBuilding standalone with Screenshot portal support\n'

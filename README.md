@@ -76,6 +76,10 @@ monitors side by side, pass `--connector` once for each. See the
 [standalone guide](docs/standalone.md) for the build command, input devices,
 scaling, and changing the mode while LAME is running.
 
+From a [FreeBSD text console](docs/standalone.md#start-a-session-from-a-freebsd-text-console),
+run `./tools/start-lame.sh wayland` for Foot or `./tools/start-lame.sh x11`
+for Fluxbox and xterm. The X11 mode requires a build with `-d:lameNativeX11`.
+
 - [Screenshots and screen sharing](docs/portals.md) covers the XDG Screenshot
   and ScreenCast portals, the FigDraw consent panel, and PipeWire setup.
 - [Take a screenshot with grim](docs/standalone.md#take-a-screenshot-with-grim)
