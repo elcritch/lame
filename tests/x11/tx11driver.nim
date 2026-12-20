@@ -91,17 +91,38 @@ proc revision(host: Process): uint64 =
   host.send('r')
   parseBiggestUInt(host.line())
 
+proc mapRawWindow(sock: Socket, window: uint32, events = 0'u32) =
+  var setup = "\1\0"
+  setup.add16(10); setup.add32(window); setup.add32(0x100)
+  for field in [1, 1, 3, 3, 0, 1]: setup.add16(field)
+  setup.add32(0); setup.add32(0x802); setup.add32(0xffffff); setup.add32(events)
+  setup.add "\x08\0\2\0"; setup.add32(window) # MapWindow
+  sock.send(setup)
+
+proc checkInputBeforeNextStep(host: Process, path: string) =
+  let (sock, window) = connectRaw(path)
+  defer: sock.close()
+  sock.mapRawWindow(window, 64 or 4) # PointerMotion and ButtonPress
+  sock.fence()
+  host.send('m')
+  check host.line() == "paused"
+  defer: host.send('p')
+  # Rendering can run while the host is between display steps.
+  var descriptor = TPollfd(fd: cint(sock.getFd()), events: POLLIN)
+  require poll(addr descriptor, 1, 0) == 1
+  let motion = sock.readExact(32)
+  let button = sock.readExact(32)
+  check motion[0] == '\6' and word(motion, 4) == 123 and word(motion, 12) == window
+  check button[0 .. 1] == "\4\1" and word(button, 4) == 124 and word(button, 12) == window
+
 proc checkDrawingBurst(host: Process, path: string) =
   let (sock, base) = connectRaw(path)
   defer: sock.close()
   let window = base
   let gc = base + 1
-  var setup = "\1\0"
-  setup.add16(9); setup.add32(window); setup.add32(0x100)
-  for field in [1, 1, 3, 3, 0, 1]: setup.add16(field)
-  setup.add32(0); setup.add32(2); setup.add32(0xffffff)
-  setup.add "\x08\0\2\0"; setup.add32(window) # MapWindow
-  setup.add "\x37\0\4\0"; setup.add32(gc); setup.add32(window); setup.add32(0)
+  sock.mapRawWindow(window)
+  var setup = "\x37\0\4\0"
+  setup.add32(gc); setup.add32(window); setup.add32(0)
   sock.send(setup)
   sock.fence()
   let before = host.revision()
@@ -210,6 +231,13 @@ proc main() =
       defer: host.stop()
       require host.line() == "ready"
       checkDrawingBurst(host, path)
+      host.send('q')
+      check host.waitForExit(5000) == 0
+    test "pointer input reaches the client before the next display step":
+      let host = child(hostExe, args)
+      defer: host.stop()
+      require host.line() == "ready"
+      checkInputBeforeNextStep(host, path)
       host.send('q')
       check host.waitForExit(5000) == 0
     test "an existing filesystem entry is preserved":

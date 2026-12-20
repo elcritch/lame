@@ -1426,4 +1426,13 @@ proc routeX11Input*(s: X11Server, scene: Scene, event: InputEvent, keyboardLayer
     s.xFocused = false
     s.keys = default(array[32, byte])
   else:
-    discard
+    return
+  # Let clients react while the host renders. A blocked socket keeps its
+  # remaining events queued for the normal writable notification.
+  for i in 0 ..< s.peers.len:
+    let p = s.peers[i]
+    if p != nil and not p.failed and p.transport.wantsWrite:
+      try:
+        p.transport.flush()
+      except LameError:
+        p.failed = true

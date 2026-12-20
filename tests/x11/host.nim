@@ -66,7 +66,10 @@ proc main() {.lameRaises.} =
       proc read(fd: cint, dest: pointer, n: int): int {.importc, header: "<unistd.h>".}
       if read(0, addr cmd, 1) != 1 or cmd == 'q':
         break
-      if cmd == 'p':
+      if cmd in {'p', 'm'}:
+        if cmd == 'm':
+          display.sendInput(InputEvent(kind: pointerMotion, x: WireFixed(2 * 256), y: WireFixed(2 * 256), motionTime: 123))
+          display.sendInput(InputEvent(kind: pointerButton, code: 0x110, state: 1, time: 124))
         echo "paused"
         stdout.flushFile()
         if read(0, addr cmd, 1) != 1 or cmd != 'p':
