@@ -149,6 +149,17 @@ when defined(linux):
     importc: "offsetof(struct sockaddr_un, sun_path)", header: "<sys/un.h>"
   .}: csize_t
 
+proc openPrivateSocket*(path: string): DisplaySocket {.lameRaises.} =
+  ## Bind a mode-0600 filesystem socket without replacing an occupied address.
+  let endpoint = newEndpoint(path)
+  var opened = false
+  defer:
+    if not opened:
+      endpoint.close()
+  endpoint.bindEndpoint(path, ownerOnly = true)
+  opened = true
+  result = endpoint
+
 proc openX11Socket*(path: string): DisplaySocket {.lameRaises.} =
   ## The caller owns the traditional PID lock. Refuse occupied socket names.
   let endpoint = newEndpoint(path)

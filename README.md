@@ -79,11 +79,15 @@ scaling, and changing the mode while LAME is running.
 From a [FreeBSD text console](docs/standalone.md#start-a-session-from-a-freebsd-text-console),
 run `./tools/start-lame.sh wayland` for Foot or `./tools/start-lame.sh x11`
 for Fluxbox and xterm. The X11 mode requires a build with `-d:lameNativeX11`.
+[Choose the window manager](docs/standalone.md#choose-a-window-manager)
+for each mode in `~/.config/lame/window-managers.json`.
 
 - [Screenshots and screen sharing](docs/portals.md) covers the XDG Screenshot
   and ScreenCast portals, the FigDraw consent panel, and PipeWire setup.
 - [Take a screenshot with grim](docs/standalone.md#take-a-screenshot-with-grim)
   runs a capture helper directly from the compositor.
+- [MCP screenshots](docs/standalone.md#take-a-screenshot-over-mcp) lets local
+  tools capture the primary display in an opted-in X11 or Wayland session.
 - [VNC desktops](examples/vnc/README.md) covers the local KMS mirror and a
   separate headless desktop that stays up between viewer connections.
 

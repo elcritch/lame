@@ -8,7 +8,8 @@ for the Nim unit tests and the local macOS display test.
 Install Nimony 0.6.4, Nim 2.2.12 or later, Python 3, and the
 [DRM/KMS development files](standalone.md#build-and-start). The launcher
 test uses an isolated X11 display in the standard `/tmp/.X11-unix` directory.
-Ensure the directory exists before running the suite.
+Ensure the directory exists before running the suite. Replay the Atlas lock
+first to include the external Wayland manager launch test.
 With GLib and libpng installed, the script builds the Screenshot fixtures.
 Add the PipeWire development files to build the ScreenCast fixtures too.
 
@@ -119,6 +120,11 @@ build/nimony-ci/test-gpu-renderer /dev/dri/card0 --benchmark-4k
 ```
 
 ### Capture on mock KMS
+
+With libpng installed, `sh tools/check-nimony.sh` runs `tests/kms/tmcp.nim`
+against the stdio adapter and a mock display. It checks the default-off
+socket, MCP handshake, PNG dimensions, changing Wayland content, lock and
+unlock behavior, and socket cleanup.
 
 Use a grim build with `ext-image-copy-capture-v1` to check the private
 screenshot path through completed mock page flips. A run checks capture

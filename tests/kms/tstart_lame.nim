@@ -9,7 +9,7 @@ proc main() =
   disableParamFiltering()
 
   let mock = absolutePath(paramStr(1))
-  let x11Mode = paramCount() > 1 and paramStr(2) == "x11"
+  let mode = if paramCount() > 1: paramStr(2) else: "wayland"
   let root = createTempDir("lame launcher ", "")
   defer: removeDir(root)
   for name in ["tools", "build", "bin"]: createDir(root / name)
@@ -17,6 +17,7 @@ proc main() =
   setFilePermissions(root / "tools/start-lame.sh", {fpUserRead, fpUserWrite, fpUserExec})
   createSymlink(mock, root / "build/lame-standalone")
   command(root / "bin/seatd-launch", """
+  touch "$LAME_TEST_SEAT_REPORT"
   test "$LIBSEAT_BACKEND" = seatd
   test "$1" = --
   shift
@@ -48,12 +49,18 @@ proc main() =
   done
   """)
   putEnv("PATH", root / "bin" & ":" & getEnv("PATH"))
+  let configDir = root / "config"
+  let config = configDir / "lame/window-managers.json"
+  createDir(config.parentDir)
+  putEnv("XDG_CONFIG_HOME", configDir)
+  putEnv("LAME_TEST_SEAT_REPORT", root / "seat-report")
   putEnv("WAYLAND_SOCKET", "9")
   putEnv("DISPLAY", ":should-be-unset")
   putEnv("LAME_TEST_FOOT_REPORT", root / "foot-report")
   putEnv("LAME_TEST_XTERM_REPORT", root / "xterm-report")
   putEnv("LAME_TEST_WM_REPORT", root / "wm-report")
   delEnv("LAME_X11_WM")
+  delEnv("LAME_WAYLAND_WM")
   let launcher = root / "tools/start-lame.sh"
 
   proc launch(args: seq[string]): tuple[output: string, exitCode: int] =
@@ -69,7 +76,7 @@ proc main() =
       result.output = p.outputStream.readAll()
 
   suite "console launcher":
-    if x11Mode:
+    if mode == "x11":
       test "X11 defaults to display 91":
         # A stub inspects the arguments without opening display 91.
         removeFile(root / "build/lame-standalone")
@@ -124,7 +131,59 @@ proc main() =
         check not fileExists(root / "wm-report")
         check not fileExists(root / "xterm-report")
         check not fileExists(root / "foot-report")
+      test "X11 selects a JSON executable and respects a one-session override":
+        let number = getEnv("LAME_TEST_DISPLAY")
+        let args = @["x11", "--x11-display", number, "--drm", "/dev/null", "--connector", "DP-3"]
+        command(root / "bin/test wm", """
+  test "$DISPLAY" = ":$LAME_TEST_DISPLAY"
+  printf chosen > "$LAME_TEST_WM_REPORT"
+  """)
+        writeFile(config, """{"x11":"test wm","wayland":"builtin"}""")
+        let chosen = launch(args)
+        check chosen.exitCode == 0
+        check readFile(root / "wm-report") == "chosen"
+        removeFile(root / "wm-report")
+        putEnv("LAME_X11_WM", "fluxbox")
+        let overridden = launch(args)
+        check overridden.exitCode == 0
+        check readFile(root / "wm-report") != "chosen"
+    elif mode == "external":
+      test "a configured tiler receives the private manager socket and stops with Foot":
+        let alternate = root / "other config.json"
+        writeFile(config, """{"wayland":"builtin"}""")
+        writeFile(alternate, """{"wayland":"lame-tiler"}""")
+        command(root / "build/lame-tiler", """
+  test "$1" = "$XDG_RUNTIME_DIR/wm"
+  test -S "$1"
+  test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+  trap 'echo stopped > "$LAME_TEST_WM_REPORT"; exit 0' TERM
+  echo running > "$LAME_TEST_WM_REPORT"
+  while [ -S "$1" ]; do sleep 0.05; done
+  """)
+        command(root / "bin/foot", """
+  i=0
+  until [ -f "$LAME_TEST_WM_REPORT" ]; do
+    i=$((i + 1)); [ "$i" -lt 100 ] || exit 1
+    sleep 0.05
+  done
+  printf '%s\n' "$XDG_RUNTIME_DIR" > "$LAME_TEST_FOOT_REPORT"
+  """)
+        let res = launch(@["wayland", "--config", alternate, "--drm", "/dev/null", "--connector", "DP-3"])
+        check res.exitCode == 0
+        if res.exitCode != 0: echo res.output
+        check readFile(root / "wm-report").strip() == "stopped"
+        check not dirExists(readFile(root / "foot-report").strip())
     else:
+      test "invalid or unavailable managers fail before opening the seat":
+        for data in ["{", "[]", """{"wayland": false}""", """{"wayland": ""}""",
+                     """{"wayland":"builtin","wayland":"other"}""",
+                     """{"wayland":"missing-lame-test-manager"}""", """{"wayland":"/tmp"}""",
+                     """{"wayland":"builtin"} trailing""", """{"unknown":"test"}"""]:
+          writeFile(config, data)
+          let res = launch(@["wayland"])
+          check res.exitCode != 0
+          check not fileExists(root / "seat-report")
+        removeFile(config)
       test "Wayland starts Foot and removes its runtime directory":
         let res = launch(@["wayland", "--drm", "/dev/null", "--connector", "DP-3"])
         check res.exitCode == 0

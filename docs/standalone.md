@@ -72,6 +72,49 @@ the Wayland socket.
   --input /dev/input/eventN --input /dev/input/eventM
 ```
 
+### Choose a window manager
+
+The launcher reads `~/.config/lame/window-managers.json` each time you
+start a session. If you set `XDG_CONFIG_HOME`, it looks in
+`$XDG_CONFIG_HOME/lame/` instead. A missing file or key uses the
+[defaults](../examples/window-managers.json).
+
+```json
+{
+  "x11": "fluxbox",
+  "wayland": "builtin"
+}
+```
+
+- **X11** accepts a window manager executable such as `fluxbox` or `twm`.
+  It runs alongside xterm and owns the session lifetime.
+- **Wayland** uses LAME's floating window management with `builtin`.
+  Choose `lame-tiler` for the bundled tiler in `build/lame-tiler`, or specify
+  a program that speaks [LAME's private manager protocol](embedding.md#private-window-manager-protocol-v1).
+  The launcher passes it a private socket path as its only argument.
+  Standalone Wayland compositors such as Sway cannot fill this role.
+  Closing the first Foot terminal ends the session and stops the manager.
+
+Use an executable name on `PATH` or an absolute path. Values are single
+executable names, so use a wrapper script if you need extra arguments.
+The launcher validates the config before starting seatd. For a one-time
+change, supply another file with `--config` or override the selected entry
+with `LAME_X11_WM` or `LAME_WAYLAND_WM`.
+
+```sh
+startlame x11 --config ~/other-managers.json
+LAME_WAYLAND_WM=lame-tiler startlame wayland
+```
+
+For external Wayland managers, replay the Atlas lock and add
+`-d:lameWindowManager` to the [standalone build](#build-and-start).
+You can combine it with `-d:lameNativeX11`. Build the bundled tiler with
+
+```sh
+atlas --project:. rep atlas.lock
+nimony c -d:release -o:build/lame-tiler examples/tiler.nim
+```
+
 ## Set the mode and scale
 
 Pass `--connector DP-3` to choose a connected output. LAME normally uses its
@@ -139,6 +182,45 @@ LAME blanks a confirmed lock after five minutes without input, unless a
 visible lock surface inhibits idle blanking. Input wakes the display to the
 lock screen. If you explicitly powered off the output using the control file,
 write `on` to restore it.
+
+## Take a screenshot over MCP
+
+Add `-d:lameDevControl` to the [standalone build](#build-and-start). For
+Fluxbox include `-d:lameNativeX11` too. Build the separate stdio adapter
+with Nim 2, pkg-config and libpng. From the repository root, run
+
+```sh
+nim c -d:release --passC:"$(pkg-config --cflags libpng)" \
+  --passL:"$(pkg-config --libs libpng)" -o:build/lame-mcp tools/lame_mcp.nim
+codex mcp add lame -- "$PWD/build/lame-mcp"
+```
+
+The second command registers the adapter once for Codex. Other MCP clients
+can launch the same executable over stdio. Start a new desktop with one of
+these commands from the console.
+
+```sh
+LAME_DEV_CONTROL=1 startlame x11
+LAME_DEV_CONTROL=1 startlame wayland
+```
+
+Call `lame_screenshot` for an inline PNG and the PID and pixel dimensions.
+With multiple sessions, use `lame_sessions` to list PIDs and pass
+`{"pid":1234}` to select one. The adapter also accepts `--pid PID` and
+`--timeout MS` (default 15000). Each capture waits for a new page flip on
+the primary display and includes the visible cursor. Capture requires a
+monotonic KMS presentation clock and stops during a lock, VT switch, output
+loss or portal selection.
+
+**Enable this only in a trusted session.** Any process running as your user
+can request the full screen without a prompt while the endpoint is active.
+The compositor listens on `/tmp/lame-dev-<uid>/<pid>.sock` with mode 0600 in
+a private directory. The adapter sends the image directly to the MCP client.
+Start LAME without `LAME_DEV_CONTROL=1` to disable the socket. Builds without
+`-d:lameDevControl` omit the listener entirely.
+
+The stdio adapter is adapted from Merenda's development control under the
+[BSD 3-Clause license](../tools/mcp/LICENSE).
 
 ## Take a screenshot with grim
 

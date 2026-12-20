@@ -53,13 +53,27 @@ printf '\nTesting standalone on two mock DRM outputs\n'
 # shellcheck disable=SC2086
 "$cc" -std=gnu17 -Wall -Wextra -Werror -DLAME_MOCK_PRIVATE_TEST $kms_cflags \
   -c tests/kms/mock_drm.c -o "$build/mock-drm.o"
-"$nimony" c -d:release -d:lameNativeX11 --path:src --nimcache:"$build/cache" \
+# The optional management protocol uses the Atlas-pinned CBOR codec.
+wm_flag=
+if [ -d deps/cborious/src ]; then wm_flag=-d:lameWindowManager; fi
+"$nimony" c -d:release -d:lameNativeX11 -d:lameDevControl ${wm_flag:+"$wm_flag"} --path:src --nimcache:"$build/cache" \
   --passC:"$kms_cflags" --passL:"$PWD/$build/mock-drm.o -Wl,--wrap=connect $kms_libs" \
   -o:"$build/mock-standalone" examples/standalone.nim
 "${PYTHON:-python3}" -B tests/kms/dual_output.py "$build/mock-standalone"
 "$nim" c --outdir:"$build" tests/kms/tstart_lame.nim
 "$build/tstart_lame" "$build/mock-standalone"
 "$build/tstart_lame" "$build/mock-standalone" x11
+if [ -n "$wm_flag" ]; then
+  "$build/tstart_lame" "$build/mock-standalone" external
+fi
+
+if pkg-config --exists libpng; then
+  printf '\nTesting MCP screenshots against mock DRM\n'
+  "$nim" c -d:release --passC:"$(pkg-config --cflags libpng)" \
+    --passL:"$(pkg-config --libs libpng)" -o:"$build/lame-mcp" tools/lame_mcp.nim
+  "$nim" c --outdir:"$build" tests/kms/tmcp.nim
+  "$build/tmcp" "$build/mock-standalone" "$build/lame-mcp" "$build/simple_shm"
+fi
 
 if pkg-config --exists $portal_packages; then
   printf '\nBuilding standalone with Screenshot portal support\n'

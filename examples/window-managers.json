@@ -1,0 +1,4 @@
+{
+  "x11": "fluxbox",
+  "wayland": "builtin"
+}

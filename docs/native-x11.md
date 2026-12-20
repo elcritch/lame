@@ -22,7 +22,9 @@ Exit Fluxbox to stop LAME and return to the console. Closing xterm alone
 leaves the desktop running. Native Wayland clients such as `foot` can still
 connect. Fluxbox manages only X11 windows.
 
-To choose another display or window manager, use
+Set the `x11` key in [window-managers.json](standalone.md#choose-a-window-manager)
+to change the default manager. To try a different manager and display for
+one session, run
 
 ```sh
 LAME_X11_WM=twm ./tools/start-lame.sh x11 --x11-display 92

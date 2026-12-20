@@ -9,38 +9,65 @@ if [ ! -x "$lame" ]; then
   exit 1
 fi
 
-wm=
+mode=wayland
 case ${1:-} in
-  x11) wm=${LAME_X11_WM:-fluxbox}; shift ;;
-  wayland) shift ;;
+  x11|wayland) mode=$1; shift ;;
   -*|"") ;;
-  *) printf 'Usage: %s [x11|wayland] [--x11-display NUMBER] [standalone options]\n' "$0" >&2
+  *) printf 'Usage: %s [x11|wayland] [--config FILE] [--x11-display NUMBER] [standalone options]\n' "$0" >&2
      exit 2 ;;
 esac
 
+config=${XDG_CONFIG_HOME:-$HOME/.config}/lame/window-managers.json
+explicit_config=no
 x11_display=
-if [ "${1:-}" = --x11-display ]; then
-  if [ -z "${2:-}" ]; then
-    printf '%s\n' 'Specify a display number after --x11-display.' >&2
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    --config|--x11-display)
+      if [ -z "${2:-}" ]; then
+        printf 'Missing value after %s.\n' "$1" >&2
+        exit 2
+      fi
+      if [ "$1" = --config ]; then
+        config=$2
+        explicit_config=yes
+      else
+        x11_display=$2
+      fi
+      shift 2 ;;
+    *) break ;;
+  esac
+done
+
+wm=
+if [ "$explicit_config" = yes ] || [ -e "$config" ]; then
+  if [ ! -f "$config" ] || [ ! -r "$config" ]; then
+    printf 'Cannot read window manager configuration %s.\n' "$config" >&2
     exit 1
   fi
-  x11_display=$2
-  shift 2
+  wm=$("$lame" --print-window-manager "$mode" "$config")
 fi
 
 require_command() {
-  if ! command -v "$1" >/dev/null; then
-    printf 'Cannot find %s. Install it before starting LAME.\n' "$1" >&2
+  if ! program=$(command -v "$1") || [ ! -f "$program" ] || [ ! -x "$program" ]; then
+    printf 'Cannot find executable %s. Check your configuration and PATH.\n' "$1" >&2
     exit 1
   fi
 }
 require_command seatd-launch
-if [ -n "$wm" ]; then
-  require_command "$wm"
+if [ "$mode" = x11 ]; then
+  wm=${LAME_X11_WM:-${wm:-fluxbox}}
   require_command xterm
   x11_display=${x11_display:-91}
 else
+  wm=${LAME_WAYLAND_WM:-${wm:-builtin}}
+  case "$wm" in
+    builtin) wm= ;;
+    lame-tiler) wm=$repo_dir/build/lame-tiler ;;
+  esac
   require_command foot
+fi
+if [ -n "$wm" ]; then
+  require_command "$wm"
 fi
 
 if [ "$#" -eq 0 ]; then
@@ -61,20 +88,27 @@ fi
 
 export LIBSEAT_BACKEND=seatd
 exec seatd-launch -- sh -eu -c '
-  wm=$1
-  number=$2
-  shift 2
+  mode=$1
+  wm=$2
+  number=$3
+  shift 3
   runtime_dir=$(mktemp -d /tmp/lame.XXXXXX)
   export XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY=lame-standalone
   unset WAYLAND_SOCKET
   socket=$runtime_dir/$WAYLAND_DISPLAY
 
+  manager_socket=
+  if [ "$mode" = wayland ] && [ -n "$wm" ]; then
+    manager_socket=$runtime_dir/wm
+    set -- "$@" --window-manager-socket "$manager_socket"
+  fi
   "$@" --socket "$socket" &
   lame_pid=$!
+  client_pid=
   cleanup() {
-    # Give the first xterm a chance to close while the display is still live.
+    # Stop the first xterm or external manager while the display is still live.
     for job in $(jobs -p); do
-      if [ "$job" = "${term_pid:-}" ]; then
+      if [ "$job" = "$client_pid" ]; then
         kill -TERM "$job" 2>/dev/null || :
         wait "$job" || :
       fi
@@ -90,6 +124,7 @@ exec seatd-launch -- sh -eu -c '
 
   ready() {
     [ -S "$socket" ] || return 1
+    [ -z "$manager_socket" ] || [ -S "$manager_socket" ] || return 1
     [ -n "$number" ] || return 0
     # The Wayland socket opens first. Do not start clients on another X server.
     [ -S "/tmp/.X11-unix/X$number" ] &&
@@ -106,14 +141,18 @@ exec seatd-launch -- sh -eu -c '
     sleep 0.1
   done
 
-  if [ -n "$wm" ]; then
+  if [ "$mode" = x11 ]; then
     # Prefer X11 for the desktop, but keep native Wayland clients available.
     export XDG_SESSION_TYPE=x11
     xterm -geometry 80x24+40+40 &
-    term_pid=$!
+    client_pid=$!
     "$wm"
   else
     export XDG_SESSION_TYPE=wayland
+    if [ -n "$manager_socket" ]; then
+      "$wm" "$manager_socket" &
+      client_pid=$!
+    fi
     foot
   fi
-' start-lame "$wm" "$x11_display" "$lame" "$@"
+' start-lame "$mode" "$wm" "$x11_display" "$lame" "$@"

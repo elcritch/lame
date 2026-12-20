@@ -20,8 +20,10 @@ import lame/[server, shm, wire]
 import lame/private/[oscompat, posixcompat]
 from lame/private/rendering import Renderer
 from lame/private/scene import addDamage
-import ./kms/[cursortheme, renderer]
+import ./kms/[cursortheme, managerconfig, renderer]
 import ./waylandhelper
+when defined(lameDevControl):
+  import ./kms/devcontrol
 when defined(lameLiveVnc):
   import ./vnc/livemirror
 when defined(lameScreenshotPortal):
@@ -85,7 +87,7 @@ type
   CaptureSubmission = object
     request: OutputCaptureRequest
     withoutCursor: ShmFrame
-    epoch, screen, stream: uint64
+    epoch, screen, stream, devRequest: uint64
     mirror: bool
 
   Scanout = object
@@ -237,7 +239,8 @@ proc statDevice(
 ): cint {.importc: "stat", header: "<sys/stat.h>".}
 
 const usage =
-  "Usage: lame-standalone --drm /dev/dri/card0 [--connector NAME ...] " &
+  "Usage: lame-standalone --print-window-manager x11|wayland FILE\n" &
+  "       lame-standalone --drm /dev/dri/card0 [--connector NAME ...] " &
   "[--mode 1920x1080[@60]] [--scale 1.5] [--output-control path] [--lock-idle-seconds N] " &
   "[--input /dev/input/eventN] [--socket path] [--x11-display NUMBER] " &
   "[--clipboard-manager absolute-path] [--clipboard-arg argument] " &
@@ -840,7 +843,16 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   let captureConfigured =
     config.captureHelper.len > 0 or config.portalNative or config.portalGrim.len > 0 or
     config.screenCast
-  let captureActive = captureConfigured or config.vncSocket.len > 0
+  when defined(lameDevControl):
+    let devEnabled = getEnv("LAME_DEV_CONTROL") == "1"
+    var control = DevControl()
+    defer:
+      control.close()
+    if devEnabled:
+      control.start()
+  else:
+    const devEnabled = false
+  let captureActive = captureConfigured or config.vncSocket.len > 0 or devEnabled
   var captureHelper = WaylandHelper()
   defer:
     captureHelper.terminate()
@@ -1030,6 +1042,11 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           submittedSelectorPrompt = 0
       let available =
         primary >= 0 and session.canCapture(primarySlot, outputWidth, outputHeight)
+      when defined(lameDevControl):
+        var allowDev = available and not display.sessionLocked()
+        when hasPortalSelector:
+          allowDev = allowDev and not activeSelector[].active()
+        control.step(allowDev, changed)
       if captureConfigured and primaryId != 0:
         display.setOutputCaptureAvailable(primaryId, available)
       when defined(lameLiveVnc):
@@ -1052,7 +1069,10 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           when defined(lameLiveVnc):
             mirrorFrame = captured.mirror and mirror.hasViewers()
           var withCursor = ShmFrame()
-          if screenshot or mirrorFrame:
+          var devFrame = false
+          when defined(lameDevControl):
+            devFrame = captured.devRequest != 0 and captured.devRequest == control.pending()
+          if screenshot or mirrorFrame or devFrame:
             withCursor = session.captureFrame(
               primarySlot, outputWidth, outputHeight, drawing = false
             )
@@ -1069,6 +1089,9 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           when defined(lameLiveVnc):
             if mirrorFrame:
               mirror.publish(withCursor)
+          when defined(lameDevControl):
+            if devFrame:
+              control.complete(move(withCursor))
       when defined(lameScreenshotPortal):
         portal.step(
           display, available and not changed, completedScreen, captured.withoutCursor
@@ -1155,7 +1178,11 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         if isPrimary and not selecting:
           stream = castPortal.captureRequest()
       let retainWithoutCursor = capture.captures() or screen != 0 or stream != 0
-      var capturePending = retainWithoutCursor or capture.captures(true)
+      var devRequest = 0'u64
+      when defined(lameDevControl):
+        if isPrimary and not selecting:
+          devRequest = control.pending()
+      var capturePending = retainWithoutCursor or capture.captures(true) or devRequest != 0
       if revision != output.revision or cursorRevision != output.cursorRevision or
           epoch != output.drawnEpoch or x != output.cursorX or y != output.cursorY or
           selectorChanged or display.hasPendingPresentation(output.id) or capturePending or
@@ -1233,7 +1260,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
             capture = OutputCaptureRequest()
             screen = 0
             stream = 0
-            capturePending = false
+            capturePending = devRequest != 0
           if capturePending or (isPrimary and mirrorViewers and not selecting):
             captured = CaptureSubmission(
               request: capture,
@@ -1241,6 +1268,7 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
               epoch: epoch,
               screen: screen,
               stream: stream,
+              devRequest: devRequest,
               mirror: mirrorViewers and not selecting,
             )
         output.revision = revision
@@ -1262,6 +1290,9 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
           display.repaint(output.id, uint32(time))
 
 proc run() {.lameRaises.} =
+  if paramCount() == 3 and paramStr(1) == "--print-window-manager":
+    echo configuredManager(paramStr(2), paramStr(3))
+    return
   var config = configuration()
   checkDevice(config.card)
   for path in config.devices:
