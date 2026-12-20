@@ -37,7 +37,9 @@ proc mapBackdrop(peer: Transport, display: DisplayServer) {.lameRaises.} =
   peer.exchange(display)
 
 proc main() {.lameRaises.} =
-  let display = newDisplayServer(paramStr(1), 12, 12, experimentalXdgShell = true)
+  let display = newDisplayServer(
+    paramStr(1), 12, 12, experimentalXdgShell = true, enableInput = true
+  )
   defer:
     display.close()
   var number = 0
@@ -64,6 +66,13 @@ proc main() {.lameRaises.} =
       proc read(fd: cint, dest: pointer, n: int): int {.importc, header: "<unistd.h>".}
       if read(0, addr cmd, 1) != 1 or cmd == 'q':
         break
+      if cmd == 'i':
+        display.sendInput(InputEvent(kind: pointerEnter, x: WireFixed(3 * 256), y: WireFixed(3 * 256)))
+        display.sendInput(InputEvent(kind: pointerButton, code: 0x110, state: 1))
+        display.sendInput(InputEvent(kind: pointerButton, code: 0x110, state: 0))
+        display.sendInput(InputEvent(kind: keyboardKey, code: 30, state: 1))
+        display.sendInput(InputEvent(kind: keyboardKey, code: 30, state: 0))
+        continue
       let frame = display.compose()
       var pixels = ""
       for pixel in frame.pixels:

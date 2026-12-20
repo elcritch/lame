@@ -57,6 +57,9 @@ arguments to replace those defaults. The launcher supplies the Wayland socket.
   --input /dev/input/eventN --input /dev/input/eventM
 ```
 
+Build with `-d:lameNativeX11` and pass `--x11-display NUMBER` to start the
+experimental native X11 listener. See the [native X11 setup](native-x11.md#start-from-a-freebsd-console).
+
 ## Set the mode and scale
 
 Pass `--connector DP-3` to choose a connected output. LAME normally uses its

@@ -78,7 +78,7 @@ def check_error_reply(path):
         assert reply[:4] == bytes((0, 13, 2, 0)) and reply[10] == 70
 
 
-def run(host_exe, client_exe, directory):
+def run(host_exe, client_exe, features_exe, directory):
     xdir = Path("/tmp/.X11-unix")
     for n in range(1000):
         number = 30000 + (os.getpid() + n) % 30000
@@ -119,6 +119,10 @@ def run(host_exe, client_exe, directory):
             deadline = time.monotonic() + 5
             while frame(host) != expected("destroyed"):
                 assert time.monotonic() < deadline, "disconnected window remained visible"
+        with process([features_exe], env=env) as features:
+            assert line(features) == b"input"
+            host.stdin.write(b"i")
+            assert features.wait(timeout=5) == 0
         host.stdin.write(b"q")
         assert host.wait(timeout=5) == 0
     assert not path.exists() and not lock.exists()
@@ -144,4 +148,4 @@ def run(host_exe, client_exe, directory):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="lame-x11-") as directory:
         run(*sys.argv[1:], Path(directory))
-    print("Native X11: checked six 12x12 X11/Wayland composed frames, reconnect, GC errors and display ownership")
+    print("Native X11: mixed rendering, window management, input, selections, RENDER, MIT-SHM, and display ownership passed")

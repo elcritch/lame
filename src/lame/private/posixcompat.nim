@@ -1,6 +1,10 @@
 ## POSIX declarations used by the C backend that Nimony 0.6.4 lacks.
 ## C headers supply the layouts and ancillary-data macros for the target ABI.
 
+when defined(freebsd):
+  # The arm64 CMSG macros expand to machine/_align.h's u_long cast.
+  {.passC: "-include sys/types.h".}
+
 from std/posix/posix import
   SocketHandle, SockLen, TSa_Family, Dev, Ino, Mode, Off, Sighandler, AF_UNIX, O_RDWR,
   O_CREAT, O_NONBLOCK, F_GETFL, F_SETFL, close, unlink, S_ISREG, S_ISSOCK, EBADF,

@@ -24,7 +24,7 @@ jobs:
             build-essential ca-certificates curl xz-utils pkg-config \
             libseat-dev libdrm-dev libinput-dev libxkbcommon-dev \
             libgbm-dev libegl-dev libgles-dev libxcursor-dev libglib2.0-dev libpng-dev \
-            libpipewire-0.3-dev libx11-dev foot fonts-dejavu-core
+            libpipewire-0.3-dev libx11-dev libxext-dev libxrender-dev foot fonts-dejavu-core
       - name: Install Nimony
         run: sh tools/install-ci-nimony.sh "$RUNNER_TEMP/nimony-toolchain"
       - name: Build and test

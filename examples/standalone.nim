@@ -79,6 +79,8 @@ type
     lockOnStart, portalNative, screenCast: bool
     scale: uint32
     lockIdleSeconds: int
+    when defined(lameNativeX11):
+      x11Number: int
 
   CaptureSubmission = object
     request: OutputCaptureRequest
@@ -237,7 +239,7 @@ proc statDevice(
 const usage =
   "Usage: lame-standalone --drm /dev/dri/card0 [--connector NAME ...] " &
   "[--mode 1920x1080[@60]] [--scale 1.5] [--output-control path] [--lock-idle-seconds N] " &
-  "[--input /dev/input/eventN] [--socket path] " &
+  "[--input /dev/input/eventN] [--socket path] [--x11-display NUMBER] " &
   "[--clipboard-manager absolute-path] [--clipboard-arg argument] " &
   "[--input-method absolute-path] [--input-method-arg argument] " &
   "[--session-locker absolute-path] [--locker-arg argument] [--lock-on-start] " &
@@ -263,6 +265,8 @@ proc requestLock(sig: cint) {.noconv.} =
 
 proc configuration(): Configuration {.lameRaises.} =
   result = Configuration()
+  when defined(lameNativeX11):
+    result.x11Number = -1
   var i = 1
   while i <= paramCount():
     let option = paramStr(i)
@@ -393,6 +397,20 @@ proc configuration(): Configuration {.lameRaises.} =
         failWire(
           "Build with -d:lameWindowManager to enable the external window manager."
         )
+    of "--x11-display":
+      when defined(lameNativeX11):
+        if result.x11Number >= 0 or value.len == 0 or value.len > 5:
+          failWire("Specify one X11 display number between 0 and 65535.")
+        var number = 0
+        for digit in value:
+          if digit < '0' or digit > '9':
+            failWire("Expected a numeric X11 display number.")
+          number = number * 10 + ord(digit) - ord('0')
+        if number > 65535:
+          failWire("The X11 display number exceeds 65535.")
+        result.x11Number = number
+      else:
+        failWire("Build with -d:lameNativeX11 to enable native X11.")
     of "--input":
       for existing in result.devices:
         if existing == value:
@@ -794,6 +812,10 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
   var layout =
     OutputLayout(outputs: newSeq[Scanout](max(1, config.connectors.len)), primary: -1)
   discard layout.syncOutputs(session, display, config)
+  when defined(lameNativeX11):
+    if config.x11Number >= 0:
+      display.listenX11(config.x11Number)
+      echo "DISPLAY=:", config.x11Number
   var clipboardManager = WaylandHelper()
   defer:
     clipboardManager.terminate()

@@ -10,8 +10,10 @@ for target in examples/headless tests/x11/host; do
   "$nimony" c -d:lameNativeX11 --path:src --nimcache:"$build/cache" \
     -o:"$build/${target##*/}" "$target.nim"
 done
-cflags=$(pkg-config --cflags x11)
-libs=$(pkg-config --libs x11)
+cflags=$(pkg-config --cflags x11 xext xrender)
+libs=$(pkg-config --libs x11 xext xrender)
 # shellcheck disable=SC2086
 "$cc" -std=c17 -Wall -Wextra -Werror $cflags tests/x11/client.c $libs -o "$build/client"
-"${PYTHON:-python3}" -B tests/x11/run.py "$build/host" "$build/client"
+# shellcheck disable=SC2086
+"$cc" -std=c17 -Wall -Wextra -Werror $cflags tests/x11/features.c $libs -o "$build/features"
+"${PYTHON:-python3}" -B tests/x11/run.py "$build/host" "$build/client" "$build/features"

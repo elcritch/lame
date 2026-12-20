@@ -13,9 +13,23 @@ if ! command -v seatd-launch >/dev/null || ! command -v foot >/dev/null; then
   exit 1
 fi
 
+x11_display=
+if [ "${1:-}" = --x11-display ]; then
+  if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+    printf '%s\n' 'Specify a display number after --x11-display.' >&2
+    exit 1
+  fi
+  x11_display=$2
+  shift 2
+fi
+
 if [ "$#" -eq 0 ]; then
   set -- --drm /dev/dri/card0 --connector Virtual-1 \
     --input /dev/input/event3 --input /dev/input/event4 --input /dev/input/event5
+fi
+if [ -n "$x11_display" ]; then
+  export DISPLAY=":$x11_display"
+  set -- --x11-display "$x11_display" "$@"
 fi
 
 export LIBSEAT_BACKEND=seatd

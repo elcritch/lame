@@ -1,5 +1,4 @@
-## Experimental local X11 core protocol frontend. All state belongs to the
-## display event loop. Each connection owns one root-child window and its GCs.
+## Same-user X11 core protocol server sharing LAME's scene and event loop.
 
 when defined(nimony):
   {.feature: "lenientnils".}
@@ -7,112 +6,349 @@ when defined(nimony):
 else:
   import std/posix as systemPosix
   import ./errors
-import ../[shm, transport]
-import ./[displaysocket, oscompat, scene, x11socket]
+import std/strutils
+import ../[input, shm, transport, wire]
+import ./[displaysocket, oscompat, scene, x11font, x11keys, x11render, x11shm, x11socket, x11wire]
 from ./xdgshell import Rect, intersect
 include ./errorpragmas
 
 const
-  root = 0x100'u32
-  visual = 0x101'u32
-  colormap = 0x102'u32
-  idBase = 0x200000'u32
-  idMask = 0x1fffff'u32
-  maxRequest = 16384 # Including the request header, in bytes.
-  maxWindowSize = 1024
-  maxDrawPixels = maxWindowSize * maxWindowSize
-  exposureMask = 1'u32 shl 15
+  maxPeers = 16
+  maxWindows = 128
+  maxGraphics = 128
+  maxClipRectangles = 64
+  gcClipX = 1'u32 shl 17
+  gcClipY = 1'u32 shl 18
+  gcClipMask = 1'u32 shl 19
+  maxWindowSize = 4096
+  maxDrawPixels = 4 * 1024 * 1024
+  maxPixels = 16 * 1024 * 1024
+  maxProperties = 128
+  maxAtoms = 1024
+  maxPropertyBytes = 256 * 1024
+  opaque = 0xff000000'u32
+  coreAtoms = [
+    "PRIMARY", "SECONDARY", "ARC", "ATOM", "BITMAP", "CARDINAL", "COLORMAP",
+    "CURSOR", "CUT_BUFFER0", "CUT_BUFFER1", "CUT_BUFFER2", "CUT_BUFFER3",
+    "CUT_BUFFER4", "CUT_BUFFER5", "CUT_BUFFER6", "CUT_BUFFER7", "DRAWABLE", "FONT",
+    "INTEGER", "PIXMAP", "POINT", "RECTANGLE", "RESOURCE_MANAGER", "RGB_COLOR_MAP",
+    "RGB_BEST_MAP", "RGB_BLUE_MAP", "RGB_DEFAULT_MAP", "RGB_GRAY_MAP", "RGB_GREEN_MAP",
+    "RGB_RED_MAP", "STRING", "VISUALID", "WINDOW", "WM_COMMAND", "WM_HINTS",
+    "WM_CLIENT_MACHINE", "WM_ICON_NAME", "WM_ICON_SIZE", "WM_NAME", "WM_NORMAL_HINTS",
+    "WM_SIZE_HINTS", "WM_ZOOM_HINTS", "MIN_SPACE", "NORM_SPACE", "MAX_SPACE", "END_SPACE",
+    "SUPERSCRIPT_X", "SUPERSCRIPT_Y", "SUBSCRIPT_X", "SUBSCRIPT_Y", "UNDERLINE_POSITION",
+    "UNDERLINE_THICKNESS", "STRIKEOUT_ASCENT", "STRIKEOUT_DESCENT", "ITALIC_ANGLE", "X_HEIGHT",
+    "QUAD_WIDTH", "WEIGHT", "POINT_SIZE", "RESOLUTION", "COPYRIGHT", "NOTICE", "FONT_NAME",
+    "FAMILY_NAME", "FULL_NAME", "CAP_HEIGHT", "WM_CLASS", "WM_TRANSIENT_FOR",
+  ]
 
 type
+  Packet = array[32, byte]
+
+  ClipRegion = ref object
+    rectangles: seq[Rect]
+
+  Clip = object
+    x, y: int
+    # A missing mask allows all pixels. An empty region allows none.
+    region: ClipRegion
+
   GraphicsContext = object
-    id, foreground: uint32
+    clip: Clip
+    id, foreground, background, font, planeMask: uint32
+    operation: uint8
+
+  Property = object
+    atom, kind: uint32
+    format: byte
+    bytes: seq[byte]
+
+  Drawable = ref object
+    id: uint32
+    depth: byte
+    frame: ShmFrame
+    retained: int
+    detached: bool
+
+  Window = ref object
+    drawable: Drawable
+    parent: uint32
+    children: seq[uint32]
+    properties: seq[Property]
+    x, y, width, height, border: int
+    background, borderColor, doNotPropagate: uint32
+    selections: array[maxPeers, uint32]
+    layer: Layer
+    inputOnly, overrideRedirect, mapped, dirty: bool
+
+  Glyph = ref object
+    id: uint32
+    width, height, x, y, advanceX, advanceY: int
+    alpha: seq[byte]
+
+  GlyphStore = ref object
+    depth: byte
+    refs, bytes: int
+    glyphs: seq[Glyph]
+
+  GlyphSet = object
+    id: uint32
+    store: GlyphStore
+
+  GlyphPlacement = object
+    glyph: Glyph
+    x, y: int
+
+  Picture = ref object
+    id: uint32
+    drawable: Drawable
+    color: uint32
+    repeat: byte
+    clip: Clip
 
   Peer = ref object
     transport: Transport
+    slot: int
     input: array[maxRequest, byte]
     received: int
-    ready: bool
+    ready, failed: bool
     serial: uint16
-    gcs: array[8, GraphicsContext]
-    window, events: uint32
-    x, y: int
-    frame: ShmFrame
-    layer: Layer
-    mapped, dirty: bool
+    graphics: seq[GraphicsContext]
+    saveSet: seq[uint32]
+    fonts, cursors: seq[uint32]
+    segments: seq[X11Segment]
+    pictures: seq[Picture]
+    glyphSets: seq[GlyphSet]
+
+  InputGrab = object
+    window: uint32
+    mask, modifiers: uint16
+    slot: int
+    detail: byte
+    keyboard, ownerEvents: bool
+
+  Selection = object
+    atom, window, time: uint32
+    slot: int
 
   X11Server* = ref object
     lock: DisplayLock
     endpoint: DisplaySocket
-    peer: Peer
+    peers: array[maxPeers, Peer]
+    windows: seq[Window]
+    pixmaps: seq[Drawable]
+    atoms: seq[string]
+    selections: seq[Selection]
+    pixels, propertyBytes, glyphBytes: int
+    serverGrab: int
+    clock, focus, pointerWindow: uint32
+    pointerX, pointerY: int
+    pointerInside, xFocused: bool
+    inputState: uint16
+    keys: array[32, byte]
+    pointerGrab, keyboardGrab: InputGrab
+    passiveGrabs: seq[InputGrab]
 
-func u16(data: openArray[byte], i: int): int =
-  int(data[i]) or (int(data[i + 1]) shl 8)
+func xid(w: Window): uint32 = w.drawable.id
+func baseId(p: Peer): uint32 = uint32(p.slot + 1) * idSpan
+func owner(id: uint32): int = int(id div idSpan) - 1
 
-func s16(data: openArray[byte], i: int): int =
-  let n = u16(data, i)
-  if n < 32768:
-    n
+func window(s: X11Server, id: uint32): Window =
+  for wIndex in 0 ..< s.windows.len:
+    let w = s.windows[wIndex]
+    if w.xid == id:
+      return w
+  nil
+
+func drawable(s: X11Server, id: uint32): Drawable =
+  let w = s.window(id)
+  if w != nil:
+    if not w.inputOnly:
+      return w.drawable
   else:
-    n - 65536
+    for pixmapIndex in 0 ..< s.pixmaps.len:
+      let pixmap = s.pixmaps[pixmapIndex]
+      if pixmap.id == id:
+        return pixmap
+  nil
 
-func u32(data: openArray[byte], i: int): uint32 =
-  uint32(u16(data, i)) or (uint32(u16(data, i + 2)) shl 16)
+func gcSlot(p: Peer, id: uint32): int =
+  for i in 0 ..< p.graphics.len:
+    let gc = p.graphics[i]
+    if gc.id == id:
+      return i
+  -1
 
-proc put16(data: var openArray[byte], i: int, n: int) =
-  data[i] = byte(n and 255)
-  data[i + 1] = byte((n shr 8) and 255)
+func segmentSlot(p: Peer, id: uint32): int =
+  for i in 0 ..< p.segments.len:
+    if p.segments[i].id == id:
+      return i
+  -1
 
-proc put32(data: var openArray[byte], i: int, n: uint32) =
-  put16(data, i, int(n and 65535))
-  put16(data, i + 2, int(n shr 16))
+func pictureSlot(p: Peer, id: uint32): int =
+  for i in 0 ..< p.pictures.len:
+    if p.pictures[i].id == id:
+      return i
+  -1
+
+func picture(s: X11Server, id: uint32): Picture =
+  let slot = owner(id)
+  if slot in 0 ..< maxPeers:
+    let p = s.peers[slot]
+    if p != nil:
+      let i = p.pictureSlot(id)
+      if i >= 0:
+        return p.pictures[i]
+  nil
+
+proc releasePicture(s: X11Server, p: Peer, slot: int) =
+  let d = p.pictures[slot].drawable
+  if d != nil:
+    dec d.retained
+    if d.retained == 0 and d.detached:
+      s.pixels -= d.frame.pixels.len
+  p.pictures.delete(slot)
+
+proc releasePixmap(s: X11Server, d: Drawable) =
+  if d.retained == 0:
+    s.pixels -= d.frame.pixels.len
+  else:
+    d.detached = true
+
+func glyphSetSlot(p: Peer, id: uint32): int =
+  for i in 0 ..< p.glyphSets.len:
+    if p.glyphSets[i].id == id:
+      return i
+  -1
+
+func glyphSet(s: X11Server, id: uint32): GlyphStore =
+  let slot = owner(id)
+  if slot in 0 ..< maxPeers:
+    let p = s.peers[slot]
+    if p != nil:
+      let i = p.glyphSetSlot(id)
+      if i >= 0:
+        return p.glyphSets[i].store
+  nil
+
+func glyphSlot(store: GlyphStore, id: uint32): int =
+  for i in 0 ..< store.glyphs.len:
+    if store.glyphs[i].id == id:
+      return i
+  -1
+
+proc releaseGlyphSet(s: X11Server, p: Peer, slot: int) =
+  let store = p.glyphSets[slot].store
+  dec store.refs
+  if store.refs == 0:
+    s.glyphBytes -= store.bytes
+  p.glyphSets.delete(slot)
+
+func available(s: X11Server, p: Peer, id: uint32): bool =
+  (id and not idMask) == p.baseId() and s.window(id) == nil and s.drawable(id) == nil and
+    p.gcSlot(id) < 0 and p.segmentSlot(id) < 0 and p.pictureSlot(id) < 0 and p.glyphSetSlot(id) < 0 and id notin p.fonts and id notin p.cursors
+
+func atomExists(s: X11Server, id: uint32): bool = id > 0 and id <= uint32(s.atoms.len)
+
+func outer(w: Window): Rect =
+  Rect(x: int64(w.x), y: int64(w.y), width: int64(w.width + 2 * w.border),
+       height: int64(w.height + 2 * w.border))
+
+func geometry(s: X11Server, w: Window): tuple[x, y: int] =
+  result = (0, 0)
+  var current = w
+  while current != nil:
+    result.x += current.x + current.border
+    result.y += current.y + current.border
+    current = s.window(current.parent)
+
+func viewable(s: X11Server, w: Window): bool =
+  var current = w
+  while current != nil:
+    if not current.mapped:
+      return false
+    current = s.window(current.parent)
+  true
+
+func top(s: X11Server, w: Window): Window =
+  result = w
+  while result.parent != 0 and result.parent != root:
+    result = s.window(result.parent)
+
+proc dirty(s: X11Server, w: Window) =
+  if w != nil:
+    s.top(w).dirty = true
+
+proc newImage(s: X11Server, d: Drawable, width, height: int, color: uint32): bool =
+  let count = width * height
+  let previous = d.frame.pixels.len
+  if width > maxWindowSize or height > maxWindowSize or count > maxDrawPixels or
+      count > maxPixels - s.pixels + previous:
+    return false
+  var next = ShmFrame(width: width, height: height, pixels: newSeq[uint32](count))
+  for i in 0 ..< count:
+    next.pixels[i] = color
+  for y in 0 ..< min(height, d.frame.height):
+    for x in 0 ..< min(width, d.frame.width):
+      next.pixels[y * width + x] = d.frame.pixels[y * d.frame.width + x]
+  d.frame = move(next)
+  s.pixels += count - previous
+  true
 
 proc setup(p: Peer, scene: Scene) {.lameRaises.} =
-  var data = default(array[124, byte])
+  const screen = 44 + pictureDepths.len * 8
+  var data = default(array[screen + 40 + pictureDepths.len * 8 + 24, byte])
   data[0] = 1
   data.put16(2, 11)
   data.put16(6, (data.len - 8) div 4)
   data.put32(8, 1)
-  data.put32(12, idBase)
+  data.put32(12, p.baseId())
   data.put32(16, idMask)
   data.put16(24, 4)
   data.put16(26, maxRequest div 4)
-  data[28] = 1 # One screen and one pixmap format.
-  data[29] = 1
-  data[32] = 32 # Little endian, 32-bit bitmap scanline unit/pad.
+  data[28] = 1
+  data[29] = byte(pictureDepths.len)
+  data[32] = 32
   data[33] = 32
   data[34] = 8
   data[35] = 255
   for i, ch in "LAME":
     data[40 + i] = byte(ch)
-  data[44] = 24
-  data[45] = 32
-  data[46] = 32
-  data.put32(52, root)
-  data.put32(56, colormap)
-  data.put32(60, 0x00ffffff)
-  data.put16(72, int(scene.width))
-  data.put16(74, int(scene.height))
-  data.put16(76, max(1, int(scene.width) div 4))
-  data.put16(78, max(1, int(scene.height) div 4))
-  data.put16(80, 1)
-  data.put16(82, 1)
-  data.put32(84, visual)
-  data[90] = 24
-  data[91] = 1
-  data[92] = 24
-  data.put16(94, 1)
-  data.put32(100, visual)
-  data[104] = 4 # TrueColor.
-  data[105] = 8
-  data.put16(106, 256)
-  data.put32(108, 0xff0000)
-  data.put32(112, 0x00ff00)
-  data.put32(116, 0x0000ff)
+  for i, depth in pictureDepths:
+    data[44 + i * 8] = depth
+    data[45 + i * 8] = if depth < 24: depth else: 32'u8
+    data[46 + i * 8] = 32
+  data.put32(screen, root)
+  data.put32(screen + 4, colormap)
+  data.put32(screen + 8, 0x00ffffff)
+  data.put16(screen + 20, int(scene.width))
+  data.put16(screen + 22, int(scene.height))
+  data.put16(screen + 24, max(1, int(scene.width) div 4))
+  data.put16(screen + 26, max(1, int(scene.height) div 4))
+  data.put16(screen + 28, 1)
+  data.put16(screen + 30, 1)
+  data.put32(screen + 32, visual)
+  data[screen + 38] = 24
+  data[screen + 39] = byte(pictureDepths.len)
+  var offset = screen + 40
+  for depth in pictureDepths:
+    data[offset] = depth
+    if depth == 24:
+      data.put16(offset + 2, 1)
+      data.put32(offset + 8, visual)
+      data[offset + 12] = 4
+      data[offset + 13] = 8
+      data.put16(offset + 14, 256)
+      data.put32(offset + 16, 0xff0000)
+      data.put32(offset + 20, 0x00ff00)
+      data.put32(offset + 24, 0x0000ff)
+      offset += 24
+    offset += 8
   p.transport.enqueue(data)
   p.ready = true
 
-proc packet(p: Peer, kind: byte): array[32, byte] =
-  result = default(array[32, byte])
+proc packet(p: Peer, kind: byte): Packet =
+  result = default(Packet)
   result[0] = kind
   result.put16(2, int(p.serial))
 
@@ -121,242 +357,498 @@ proc error(p: Peer, code: byte, value = 0'u32) {.lameRaises.} =
   reply[1] = code
   reply.put32(4, value)
   reply[10] = p.input[0]
+  if p.input[0] >= 128:
+    reply.put16(8, int(p.input[1]))
   p.transport.enqueue(reply)
 
-func gcSlot(p: Peer, id: uint32): int =
-  for i in 0 ..< p.gcs.len:
-    if p.gcs[i].id == id:
+proc reply(p: Peer, header: Packet, tail: openArray[byte]) {.lameRaises.} =
+  var message = newSeq[byte](32 + padded(tail.len))
+  for i, b in header:
+    message[i] = b
+  message.put32(4, uint32(padded(tail.len) div 4))
+  for i, b in tail:
+    message[32 + i] = b
+  p.transport.enqueue(message)
+
+proc event(p: Peer, packet: Packet) =
+  if p == nil or not p.ready or p.failed:
+    return
+  var message = packet
+  message.put16(2, int(p.serial))
+  try:
+    p.transport.enqueue(message)
+  except LameError:
+    p.failed = true
+
+proc broadcast(s: X11Server, w: Window, mask: uint32, packet: Packet) =
+  for i in 0 ..< w.selections.len:
+    let selected = w.selections[i]
+    if (selected and mask) != 0:
+      s.peers[i].event(packet)
+
+proc notifyStructure(s: X11Server, w: Window, packet: Packet) =
+  var message = packet
+  message.put32(4, w.xid)
+  message.put32(8, w.xid)
+  s.broadcast(w, structureMask, message)
+  let parent = s.window(w.parent)
+  if parent != nil:
+    message.put32(4, parent.xid)
+    s.broadcast(parent, substructureMask, message)
+
+func redirect(s: X11Server, w: Window, sender: Peer): Peer =
+  if w.overrideRedirect:
+    return nil
+  let parent = s.window(w.parent)
+  if parent != nil:
+    for i in 0 ..< parent.selections.len:
+      let mask = parent.selections[i]
+      if i != sender.slot and (mask and redirectMask) != 0:
+        return s.peers[i]
+  nil
+
+proc expose(s: X11Server, w: Window) =
+  if not w.inputOnly and s.viewable(w):
+    var message = default(Packet)
+    message[0] = 12
+    message.put32(4, w.xid)
+    message.put16(12, w.width)
+    message.put16(14, w.height)
+    s.broadcast(w, exposureMask, message)
+    for childIndex in 0 ..< w.children.len:
+      let child = w.children[childIndex]
+      s.expose(s.window(child))
+
+proc setMapped(s: X11Server, w: Window, mapped: bool) =
+  if w.mapped == mapped:
+    return
+  w.mapped = mapped
+  s.dirty(w)
+  var message = default(Packet)
+  message[0] = if mapped: 19'u8 else: 18'u8
+  if mapped:
+    message[12] = byte(w.overrideRedirect)
+  s.notifyStructure(w, message)
+  if mapped:
+    s.expose(w)
+
+proc unlinkWindow(parent: Window, id: uint32) =
+  for i in 0 ..< parent.children.len:
+    let child = parent.children[i]
+    if child == id:
+      parent.children.delete(i)
+      return
+
+proc destroy(s: X11Server, scene: Scene, w: Window) =
+  if w.mapped:
+    s.setMapped(w, false)
+  while w.children.len > 0:
+    s.destroy(scene, s.window(w.children[^1]))
+  s.dirty(w)
+  var message = default(Packet)
+  message[0] = 17
+  s.notifyStructure(w, message)
+  s.window(w.parent).unlinkWindow(w.xid)
+  if w.layer != nil and w.layer.identity != nil:
+    w.layer.identity.alive = false
+  scene.remove(w.layer)
+  for slot in 0 ..< maxPeers:
+    let p = s.peers[slot]
+    if p != nil:
+      for i in countdown(p.pictures.high, 0):
+        if p.pictures[i].drawable == w.drawable:
+          s.releasePicture(p, i)
+      for i in countdown(p.saveSet.high, 0):
+        if p.saveSet[i] == w.xid:
+          p.saveSet.delete(i)
+  s.pixels -= w.drawable.frame.pixels.len
+  for propertyIndex in 0 ..< w.properties.len:
+    let property = w.properties[propertyIndex]
+    s.propertyBytes -= property.bytes.len
+  for i in countdown(s.selections.high, 0):
+    if s.selections[i].window == w.xid:
+      s.selections.delete(i)
+  if s.pointerGrab.window == w.xid:
+    s.pointerGrab = InputGrab()
+  if s.keyboardGrab.window == w.xid:
+    s.keyboardGrab = InputGrab()
+  for i in countdown(s.passiveGrabs.high, 0):
+    if s.passiveGrabs[i].window == w.xid:
+      s.passiveGrabs.delete(i)
+  if s.focus == w.xid:
+    s.focus = 1
+  if s.pointerWindow == w.xid:
+    s.pointerWindow = root
+  for i in 0 ..< s.windows.len:
+    let candidate = s.windows[i]
+    if candidate == w:
+      s.windows.delete(i)
+      return
+
+proc reparent(s: X11Server, scene: Scene, w, parent: Window, x, y: int) =
+  let old = s.window(w.parent)
+  let wasMapped = w.mapped
+  if wasMapped:
+    s.setMapped(w, false)
+  s.dirty(w)
+  scene.remove(w.layer)
+  old.unlinkWindow(w.xid)
+  parent.children.add(w.xid)
+  w.parent = parent.xid
+  w.x = x
+  w.y = y
+  var message = default(Packet)
+  message[0] = 21
+  message.put32(12, parent.xid)
+  message.put16(16, x)
+  message.put16(18, y)
+  message[20] = byte(w.overrideRedirect)
+  if old != parent:
+    message.put32(4, old.xid)
+    message.put32(8, w.xid)
+    s.broadcast(old, substructureMask, message)
+  s.notifyStructure(w, message)
+  if wasMapped:
+    s.setMapped(w, true)
+
+proc renderTree(s: X11Server, w: Window, target: var ShmFrame, x, y: int, clip: Rect) =
+  if not w.mapped or w.inputOnly:
+    return
+  let border = w.border
+  let bounds = intersect(clip, Rect(x: int64(x), y: int64(y),
+    width: int64(w.width + 2 * border), height: int64(w.height + 2 * border)))
+  if bounds.width == 0 or bounds.height == 0:
+    return
+  if border > 0:
+    for row in int(bounds.y) ..< int(bounds.y + bounds.height):
+      for col in int(bounds.x) ..< int(bounds.x + bounds.width):
+        target.pixels[row * target.width + col] = w.borderColor
+  let dx = x + border
+  let dy = y + border
+  let inside = intersect(bounds, Rect(x: int64(dx), y: int64(dy),
+    width: int64(w.width), height: int64(w.height)))
+  let frame = w.drawable.frame
+  if frame.pixels.len != 0:
+    for row in int(inside.y) ..< int(inside.y + inside.height):
+      for col in int(inside.x) ..< int(inside.x + inside.width):
+        target.pixels[row * target.width + col] = frame.pixels[(row - dy) * frame.width + col - dx]
+  for childIndex in 0 ..< w.children.len:
+    let child = w.children[childIndex]
+    let next = s.window(child)
+    s.renderTree(next, target, dx + next.x, dy + next.y, inside)
+
+proc publish(s: X11Server, scene: Scene) =
+  let rootWindow = s.window(root)
+  for idIndex in 0 ..< rootWindow.children.len:
+    let id = rootWindow.children[idIndex]
+    let w = s.window(id)
+    if not w.dirty:
+      continue
+    w.dirty = false
+    if not w.mapped or w.inputOnly:
+      scene.hide(w.layer)
+      continue
+    let bounds = w.outer()
+    var frame = ShmFrame(width: int(bounds.width), height: int(bounds.height),
+                         pixels: newSeq[uint32](int(bounds.width * bounds.height)))
+    s.renderTree(w, frame, 0, 0, Rect(width: bounds.width, height: bounds.height))
+    if not scene.storeFrame(w.layer, move(frame)):
+      scene.hide(w.layer)
+      continue
+    if not w.layer.mapped:
+      scene.show(w.layer, nil, nil)
+      w.layer.x = bounds.x
+      w.layer.y = bounds.y
+      w.layer.originX = bounds.x
+      w.layer.originY = bounds.y
+      if w.layer.identity == nil:
+        w.layer.identity = SurfaceIdentity(surfaceId: id, alive: true)
+    else:
+      scene.moveWindow(w.layer, bounds.x, bounds.y)
+    w.layer.bounds = bounds
+    scene.markSurfaceChanged(w.layer, SurfaceDamage(full: true))
+
+proc propertySlot(w: Window, atom: uint32): int =
+  for i in 0 ..< w.properties.len:
+    let property = w.properties[i]
+    if property.atom == atom:
       return i
   -1
 
-func available(p: Peer, id: uint32): bool =
-  (id and not idMask) == idBase and id != p.window and p.gcSlot(id) < 0
+proc propertyEvent(s: X11Server, w: Window, atom: uint32, deleted: bool) =
+  var message = default(Packet)
+  message[0] = 28
+  message.put32(4, w.xid)
+  message.put32(8, atom)
+  message.put32(12, s.clock)
+  message[16] = byte(deleted)
+  s.broadcast(w, propertyMask, message)
 
-func validValues(mask, supported: uint32, size, base: int): bool =
-  if (mask and not supported) != 0:
-    return false
-  var bits = mask
-  var bytes = base
-  while bits != 0:
-    bits = bits and (bits - 1)
-    bytes += 4
-  size == bytes
+proc deleteProperty(s: X11Server, w: Window, index: int) =
+  let atom = w.properties[index].atom
+  s.propertyBytes -= w.properties[index].bytes.len
+  w.properties.delete(index)
+  s.propertyEvent(w, atom, true)
 
-func value(
-    data: openArray[byte], offset: int, mask, bit: uint32, fallback: uint32
-): uint32 =
-  if (mask and bit) == 0:
-    return fallback
-  var lower = mask and (bit - 1)
-  var pos = offset
-  while lower != 0:
-    lower = lower and (lower - 1)
-    pos += 4
-  data.u32(pos)
+proc setAttributes(w: Window, data: openArray[byte], offset: int, mask: uint32, slot: int) =
+  w.background = data.value(offset, mask, 2, w.background) or opaque
+  w.borderColor = data.value(offset, mask, 8, w.borderColor) or opaque
+  w.overrideRedirect = data.value(offset, mask, 512, uint32(w.overrideRedirect)) != 0
+  w.selections[slot] = data.value(offset, mask, 2048, w.selections[slot])
+  w.doNotPropagate = data.value(offset, mask, 4096, w.doNotPropagate)
 
-proc dropWindow(p: Peer, scene: Scene) =
-  if p.layer != nil and p.layer.identity != nil:
-    p.layer.identity.alive = false
-  scene.remove(p.layer)
-  p.frame = ShmFrame()
-  p.window = 0
-  p.events = 0
-  p.mapped = false
-  p.dirty = false
+func exclusiveConflict(w: Window, slot: int, mask: uint32): bool =
+  for i in 0 ..< w.selections.len:
+    let existing = w.selections[i]
+    if i != slot and (existing and mask and (redirectMask or resizeRedirectMask or 4)) != 0:
+      return true
+  false
 
-proc publish(p: Peer, scene: Scene): bool =
-  if p.mapped and p.dirty:
-    if not scene.storeFrame(p.layer, p.frame):
-      return false
-    if not p.layer.mapped:
-      scene.show(p.layer, nil, nil)
-      if p.layer.identity == nil:
-        p.layer.identity = SurfaceIdentity(surfaceId: p.window, alive: true)
-      p.layer.x = int64(p.x)
-      p.layer.y = int64(p.y)
-      p.layer.originX = p.layer.x
-      p.layer.originY = p.layer.y
-      p.layer.bounds = Rect(
-        x: p.layer.x,
-        y: p.layer.y,
-        width: int64(p.frame.width),
-        height: int64(p.frame.height),
-      )
-    scene.markSurfaceChanged(p.layer, SurfaceDamage(full: true))
-    p.dirty = false
-  true
+func roomForWindow(width, height, border: int): bool =
+  let outerWidth = width + 2 * border
+  let outerHeight = height + 2 * border
+  outerWidth <= maxWindowSize and outerHeight <= maxWindowSize and
+    outerWidth * outerHeight <= maxDrawPixels
 
-proc dispatch(p: Peer, scene: Scene, data: openArray[byte]) {.lameRaises.} =
-  # Every branch checks the fixed header before inspecting variable fields.
-  template require(test: bool, code: byte, bad = 0'u32) =
-    if not test:
-      p.error(code, bad)
-      return
-
-  template id(): uint32 =
-    data.u32(4)
-
-  template windowRequest() =
-    require(data.len == 8, 16)
-    require(p.window != 0 and id == p.window, 3, id)
-
-  case data[0]
-  of 1: # CreateWindow, one borderless InputOutput child of the root.
-    require(data.len >= 32, 16)
-    require(p.available(id), 14, id)
-    require(p.window == 0, 11)
-    require(data.u32(8) == root, 3, data.u32(8))
-    require(
-      data[1] in [0'u8, 24] and data.u16(20) == 0 and data.u16(22) in [0, 1] and
-        data.u32(24) in [0'u32, visual],
-      8,
-    )
-    let w = data.u16(16)
-    let h = data.u16(18)
-    require(w > 0 and h > 0, 2)
-    require(w <= maxWindowSize and h <= maxWindowSize, 11)
-    let mask = data.u32(28)
-    require(validValues(mask, 2'u32 or 8 or 2048, data.len, 32), 2, mask)
-    let events = data.value(32, mask, 2048, 0)
-    require((events and not exposureMask) == 0, 2, events)
-    let color = data.value(32, mask, 2, 0) or 0xff000000'u32
-    p.window = id
-    p.events = events
-    p.x = data.s16(12)
-    p.y = data.s16(14)
-    p.frame = ShmFrame(width: w, height: h, pixels: newSeq[uint32](w * h))
-    for i in 0 ..< p.frame.pixels.len:
-      p.frame.pixels[i] = color
-  of 2: # ChangeWindowAttributes: event mask only.
-    require(data.len >= 12, 16)
-    require(id != 0 and id == p.window, 3, id)
-    let mask = data.u32(8)
-    require(validValues(mask, 2048, data.len, 12), 2, mask)
-    let events = data.value(12, mask, 2048, p.events)
-    require((events and not exposureMask) == 0, 2, events)
-    p.events = events
-  of 4: # DestroyWindow
-    windowRequest()
-    p.dropWindow(scene)
-  of 8: # MapWindow
-    windowRequest()
-    if not p.mapped:
-      p.mapped = true
-      p.dirty = true
-      if (p.events and exposureMask) != 0:
-        var event = p.packet(12)
-        event.put32(4, id)
-        event.put16(12, p.frame.width)
-        event.put16(14, p.frame.height)
-        p.transport.enqueue(event)
-  of 10: # UnmapWindow
-    windowRequest()
-    p.mapped = false
-    scene.hide(p.layer)
-  of 20: # GetProperty: all properties are absent.
-    require(data.len == 24, 16)
-    require(id == root or (id != 0 and id == p.window), 3, id)
-    p.transport.enqueue(p.packet(1))
-  of 43: # GetInputFocus, also used by XSync.
-    require(data.len == 4, 16)
-    var reply = p.packet(1)
-    reply.put32(8, 1) # PointerRoot.
-    p.transport.enqueue(reply)
-  of 55, 56: # CreateGC, ChangeGC
-    let create = data[0] == 55
-    let base = if create: 16 else: 12
-    require(data.len >= base, 16)
-    var slot = -1
-    if create:
-      require(p.available(id), 14, id)
-      let drawable = data.u32(8)
-      require(drawable == root or (drawable != 0 and drawable == p.window), 9, drawable)
-      slot = p.gcSlot(0)
-      require(slot >= 0, 11)
-    else:
-      slot = p.gcSlot(id)
-      require(id != 0 and slot >= 0, 13, id)
-    let mask = data.u32(base - 4)
-    require(validValues(mask, 4'u32 or 8, data.len, base), 2, mask)
-    let fg = data.value(base, mask, 4, p.gcs[slot].foreground)
-    p.gcs[slot] = GraphicsContext(id: id, foreground: fg or 0xff000000'u32)
-  of 60: # FreeGC
-    require(data.len == 8, 16)
-    let slot = p.gcSlot(id)
-    require(id != 0 and slot >= 0, 13, id)
-    p.gcs[slot] = GraphicsContext()
-  of 70: # PolyFillRectangle, solid GXcopy. Clip against the window.
-    require(data.len >= 12 and (data.len - 12) mod 8 == 0, 16)
-    require(id != 0 and id == p.window, 9, id)
-    let gc = data.u32(8)
-    let slot = p.gcSlot(gc)
-    require(gc != 0 and slot >= 0, 13, gc)
-    var areas = default(array[16, Rect])
-    let count = (data.len - 12) div 8
-    require(count <= areas.len, 11)
-    let bounds = Rect(width: int64(p.frame.width), height: int64(p.frame.height))
-    var work = 0'i64
-    for i in 0 ..< count:
-      let pos = 12 + i * 8
-      let area = intersect(
-        bounds,
-        Rect(
-          x: int64(data.s16(pos)),
-          y: int64(data.s16(pos + 2)),
-          width: int64(data.u16(pos + 4)),
-          height: int64(data.u16(pos + 6)),
-        ),
-      )
-      areas[i] = area
-      work += area.width * area.height
-    require(work <= maxDrawPixels, 11)
-    for i in 0 ..< count:
-      let area = areas[i]
-      for y in int(area.y) ..< int(area.y + area.height):
-        for x in int(area.x) ..< int(area.x + area.width):
-          p.frame.pixels[y * p.frame.width + x] = p.gcs[slot].foreground
-    p.dirty = true
-  of 72: # PutImage: the single advertised ZPixmap format.
-    require(data.len >= 24, 16)
-    require(id != 0 and id == p.window, 9, id)
-    let gc = data.u32(8)
-    require(gc != 0 and p.gcSlot(gc) >= 0, 13, gc)
-    require(data[1] == 2 and data[20] == 0 and data[21] == 24, 8)
-    let w = data.u16(12)
-    let h = data.u16(14)
-    require(int64(w) * int64(h) * 4 == data.len - 24, 16)
-    let dx = data.s16(16)
-    let dy = data.s16(18)
-    for row in max(0, -dy) ..< min(h, p.frame.height - dy):
-      for col in max(0, -dx) ..< min(w, p.frame.width - dx):
-        let pixel = data.u32(24 + (row * w + col) * 4)
-        p.frame.pixels[(dy + row) * p.frame.width + dx + col] = pixel or 0xff000000'u32
-    p.dirty = true
-  of 98: # QueryExtension: no extensions advertised.
-    require(data.len >= 8 and data.len == 8 + ((data.u16(4) + 3) div 4) * 4, 16)
-    p.transport.enqueue(p.packet(1))
-  of 127:
-    discard
-  # NoOperation
+proc restack(s: X11Server, scene: Scene, w: Window, parent: Window, sibling: uint32, below: bool) =
+  parent.unlinkWindow(w.xid)
+  var index = if below: 0 else: parent.children.len
+  for i in 0 ..< parent.children.len:
+    let child = parent.children[i]
+    if child == sibling:
+      index = if below: i else: i + 1
+      break
+  parent.children.add(w.xid)
+  for i in countdown(parent.children.high, index + 1):
+    parent.children[i] = parent.children[i - 1]
+  parent.children[index] = w.xid
+  if parent.xid == root:
+    for childIndex in 0 ..< parent.children.len:
+      let child = parent.children[childIndex]
+      let layer = s.window(child).layer
+      if layer != nil and layer.mapped:
+        scene.raiseWindow(layer)
   else:
-    p.error(1) # BadRequest
+    s.dirty(w)
 
-proc recv(
-  fd: cint, data: pointer, size: csize_t, flags: cint
-): int {.importc, header: "<sys/socket.h>".}
+proc selectWindow(s: X11Server, id: uint32): int =
+  for i in 0 ..< s.selections.len:
+    let selection = s.selections[i]
+    if selection.atom == id:
+      return i
+  -1
 
-proc service(p: Peer, scene: Scene, readable: bool): bool {.lameRaises.} =
+proc rectangleClip(data: openArray[byte]): Clip =
+  let region = ClipRegion()
+  for i in 0 ..< (data.len - 12) div 8:
+    let offset = 12 + i * 8
+    region.rectangles.add(Rect(
+      x: int64(data.s16(offset)), y: int64(data.s16(offset + 2)),
+      width: int64(data.u16(offset + 4)), height: int64(data.u16(offset + 6))))
+  Clip(x: data.s16(8), y: data.s16(10), region: region)
+
+func allows(clip: Clip, x, y: int): bool =
+  if clip.region == nil:
+    return true
+  let cx = int64(x - clip.x)
+  let cy = int64(y - clip.y)
+  for i in 0 ..< clip.region.rectangles.len:
+    let area = clip.region.rectangles[i]
+    if cx >= area.x and cy >= area.y and cx < area.x + area.width and cy < area.y + area.height:
+      return true
+  false
+
+proc putPixel(d: Drawable, gc: GraphicsContext, x, y: int, color: uint32) =
+  if x < 0 or y < 0 or x >= d.frame.width or y >= d.frame.height:
+    return
+  if not gc.clip.allows(x, y):
+    return
+  let index = y * d.frame.width + x
+  let old = d.frame.pixels[index]
+  let value = case gc.operation
+    of 0: 0'u32
+    of 1: color and old
+    of 2: color and not old
+    of 3: color
+    of 4: not color and old
+    of 5: old
+    of 6: color xor old
+    of 7: color or old
+    of 8: not (color or old)
+    of 9: not (color xor old)
+    of 10: not old
+    of 11: color or not old
+    of 12: not color
+    of 13: not color or old
+    of 14: not (color and old)
+    else: high(uint32)
+  let validMask = case d.depth
+    of 1: 1'u32
+    of 4: 15'u32
+    of 8: 255'u32
+    of 24: 0xffffff'u32
+    else: high(uint32)
+  let mask = gc.planeMask and validMask
+  let pixel = ((value and mask) or (old and not mask)) and validMask
+  d.frame.pixels[index] = if d.depth == 24: pixel or opaque else: pixel
+
+proc drawLine(d: Drawable, gc: GraphicsContext, x1, y1, x2, y2: int) =
+  var x = x1
+  var y = y1
+  let dx = abs(x2 - x1)
+  let dy = -abs(y2 - y1)
+  let stepX = if x1 < x2: 1 else: -1
+  let stepY = if y1 < y2: 1 else: -1
+  var err = dx + dy
+  while true:
+    d.putPixel(gc, x, y, gc.foreground)
+    if x == x2 and y == y2:
+      break
+    let doubled = 2 * err
+    if doubled >= dy:
+      err += dy
+      x += stepX
+    if doubled <= dx:
+      err += dx
+      y += stepY
+
+func fontName(name: string): string =
+  let requested = name.toLowerAscii()
+  if requested == "cursor":
+    return "cursor"
+  if requested in ["fixed", "6x13", "*"] or
+      (requested.len > 0 and requested[0] == '-'):
+    return fixedFontName
+  ""
+
+proc fontMetrics(p: Peer, listName = "") {.lameRaises.} =
+  var header = p.packet(1)
+  var extra = newSeq[byte](28 + listName.len)
+  header[1] = byte(listName.len)
+  for offset in [8, 24]:
+    header.put16(offset + 2, glyphAdvance)
+    header.put16(offset + 4, glyphAdvance)
+    header.put16(offset + 6, glyphAscent)
+    if offset == 8:
+      header.put16(offset + 8, glyphDescent)
+  extra.put16(0, glyphDescent)
+  extra.put16(10, 255)
+  extra[19] = 1
+  extra.put16(20, glyphAscent)
+  extra.put16(22, glyphDescent)
+  for i, ch in listName:
+    extra[28 + i] = byte(ch)
+  p.reply(header, extra)
+
+proc drawGlyph(d: Drawable, gc: GraphicsContext, x, baseline, code: int, image: bool) =
+  for row in 0 ..< glyphHeight:
+    let bits = glyphRow(code, row)
+    for col in 0 ..< glyphAdvance:
+      let lit = (bits and (0x80'u8 shr col)) != 0
+      if lit or image:
+        d.putPixel(gc, x + col, baseline - glyphAscent + row,
+                   if lit: gc.foreground else: gc.background)
+
+func namedColor(name: string): int =
+  let lower = name.toLowerAscii()
+  case lower
+  of "black": return 0
+  of "white": return 0xffffff
+  of "red": return 0xff0000
+  of "green": return 0x00ff00
+  of "blue": return 0x0000ff
+  of "yellow": return 0xffff00
+  of "cyan": return 0x00ffff
+  of "magenta": return 0xff00ff
+  of "gray", "grey": return 0xbebebe
+  of "slategrey", "slategray", "slate grey", "slate gray": return 0x708090
+  of "lightgray", "lightgrey", "light gray", "light grey": return 0xd3d3d3
+  of "darkgray", "darkgrey", "dark gray", "dark grey": return 0xa9a9a9
+  else: discard
+  if lower.len in 5 .. 7 and (lower.startsWith("gray") or lower.startsWith("grey")):
+    var percent = 0
+    for i in 4 ..< lower.len:
+      if lower[i] notin {'0' .. '9'}:
+        return -1
+      percent = percent * 10 + ord(lower[i]) - ord('0')
+    if percent <= 100:
+      let value = (percent * 255 + 50) div 100
+      return value * 0x10101
+  -1
+
+proc setFocus(s: X11Server, id: uint32) =
+  if s.focus == id:
+    return
+  let previous = s.window(s.focus)
+  let next = s.window(id)
+  var message = default(Packet)
+  message[1] = 3 # NotifyNonlinear.
+  if previous != nil:
+    message[0] = 10
+    message.put32(4, previous.xid)
+    s.broadcast(previous, focusMask, message)
+  s.focus = id
+  if next != nil:
+    message[0] = 9
+    message.put32(4, next.xid)
+    s.broadcast(next, focusMask, message)
+
+func samplePicture(picture: Picture, x, y: int): uint32 =
+  if not picture.clip.allows(x, y):
+    return 0
+  let d = picture.drawable
+  if d == nil:
+    return picture.color
+  if d.frame.width <= 0 or d.frame.height <= 0:
+    return 0
+  var sx = x
+  var sy = y
+  if picture.repeat == 1:
+    sx = ((x mod d.frame.width) + d.frame.width) mod d.frame.width
+    sy = ((y mod d.frame.height) + d.frame.height) mod d.frame.height
+  if sx < 0 or sy < 0 or sx >= d.frame.width or sy >= d.frame.height:
+    return 0
+  let pixel = d.frame.pixels[sy * d.frame.width + sx]
+  case d.depth
+  of 1: (pixel and 1) * 0xff000000'u32
+  of 4: ((pixel and 15) * 17) shl 24
+  of 8: (pixel and 255) shl 24
+  of 24: pixel or opaque
+  else: pixel
+
+proc blendPixel(picture: Picture, x, y: int, source: uint32, op: byte) =
+  if not picture.clip.allows(x, y):
+    return
+  let d = picture.drawable
+  let index = y * d.frame.width + x
+  let previous = d.frame.pixels[index]
+  let color = case d.depth
+    of 1: (previous and 1) * 0xff000000'u32
+    of 4: ((previous and 15) * 17) shl 24
+    of 8: (previous and 255) shl 24
+    of 24: previous or opaque
+    else: previous
+  let mixed = blend(source, color, op)
+  d.frame.pixels[index] = case d.depth
+    of 1: mixed shr 31
+    of 4: mixed shr 28
+    of 8: mixed shr 24
+    of 24: mixed or opaque
+    else: mixed
+
+include ./x11requests
+
+proc recv(fd: cint, data: pointer, size: csize_t, flags: cint): int {.
+  importc, header: "<sys/socket.h>".}
+
+proc service(s: X11Server, p: Peer, scene: Scene, readable: bool): bool {.lameRaises.} =
   if readable:
     for attempt in 0 ..< 16:
       let header = if p.ready: 4 else: 12
       template receiveTo(target: int) =
         if p.received < target:
-          let count = recv(
-            p.transport.socketFd,
-            addr p.input[p.received],
-            csize_t(target - p.received),
-            0,
-          )
+          let count = recv(p.transport.socketFd, addr p.input[p.received],
+                           csize_t(target - p.received), 0)
           if count < 0:
             if lastErrno() == EINTR:
               continue
@@ -368,7 +860,6 @@ proc service(p: Peer, scene: Scene, readable: bool): bool {.lameRaises.} =
           p.received += count
           if p.received < target:
             continue
-
       receiveTo(header)
       var size = header
       if p.ready:
@@ -376,72 +867,333 @@ proc service(p: Peer, scene: Scene, readable: bool): bool {.lameRaises.} =
       else:
         if p.input[0] != byte('l') or p.input.u16(2) != 11:
           return false
-        size = 12 + ((p.input.u16(6) + 3) div 4 + (p.input.u16(8) + 3) div 4) * 4
+        size = 12 + padded(p.input.u16(6)) + padded(p.input.u16(8))
       if size < header or size > maxRequest:
         return false
       receiveTo(size)
       if p.ready:
         p.serial = uint16((int(p.serial) + 1) and 65535)
-        p.dispatch(scene, p.input.toOpenArray(0, size - 1))
+        s.dispatch(p, scene, p.input.toOpenArray(0, size - 1))
       else:
-        if scene.width <= 0 or scene.height <= 0 or scene.width > 65535 or
-            scene.height > 65535:
+        if scene.width <= 0 or scene.height <= 0 or scene.width > 65535 or scene.height > 65535:
           return false
         p.setup(scene)
       p.received = 0
-      # Yield after one allocation or raster operation so Wayland stays responsive.
-      if p.input[0] in [1'u8, 70, 72]:
+      if p.input[0] in [1'u8, 53, 62, 63, 64, 65, 66, 67, 70, 72, 73, shmOpcode, renderOpcode]:
         break
-  if not p.publish(scene):
-    return false
   p.transport.flush()
-  true
+  not p.failed
 
 proc openX11*(number: int): X11Server {.lameRaises.} =
   let lock = reserveDisplay(number)
   let endpoint = listenOnDisplay(number)
-  X11Server(lock: lock, endpoint: endpoint)
+  let rootWindow = Window(drawable: Drawable(id: root, depth: 24), mapped: true)
+  X11Server(lock: lock, endpoint: endpoint, windows: @[rootWindow], atoms: @coreAtoms,
+            focus: 1, pointerWindow: root, serverGrab: -1)
 
-proc disconnect(server: X11Server, scene: Scene) =
-  if server.peer != nil:
-    server.peer.dropWindow(scene)
-    server.peer.transport.close()
-    server.peer = nil
+proc disconnect(s: X11Server, scene: Scene, slot: int) =
+  let p = s.peers[slot]
+  if p == nil:
+    return
+  p.transport.close()
+  while p.pictures.len > 0:
+    s.releasePicture(p, p.pictures.high)
+  while p.glyphSets.len > 0:
+    s.releaseGlyphSet(p, p.glyphSets.high)
+  for i in 0 ..< p.segments.len:
+    p.segments[i].detach()
+  s.peers[slot] = nil
+  if s.serverGrab == slot:
+    s.serverGrab = -1
+  if s.pointerGrab.slot == slot:
+    s.pointerGrab = InputGrab()
+  if s.keyboardGrab.slot == slot:
+    s.keyboardGrab = InputGrab()
+  for i in countdown(s.passiveGrabs.high, 0):
+    if s.passiveGrabs[i].slot == slot:
+      s.passiveGrabs.delete(i)
+  for wIndex in 0 ..< s.windows.len:
+    let w = s.windows[wIndex]
+    w.selections[slot] = 0
+  let rootWindow = s.window(root)
+  for idIndex in 0 ..< p.saveSet.len:
+    let id = p.saveSet[idIndex]
+    let w = s.window(id)
+    if w != nil:
+      var parent = s.window(w.parent)
+      while parent.xid != root and owner(parent.xid) == slot:
+        parent = s.window(parent.parent)
+      if parent.xid != w.parent:
+        let xy = s.geometry(w)
+        let parentXy = s.geometry(parent)
+        s.reparent(scene, w, parent, xy.x - parentXy.x - w.border, xy.y - parentXy.y - w.border)
+        s.setMapped(w, true)
+  var owned: seq[uint32] = @[]
+  for wIndex in 0 ..< s.windows.len:
+    let w = s.windows[wIndex]
+    if owner(w.xid) == slot:
+      owned.add(w.xid)
+  for id in owned:
+    let w = s.window(id)
+    if w != nil:
+      s.destroy(scene, w)
+  for i in countdown(s.pixmaps.high, 0):
+    if owner(s.pixmaps[i].id) == slot:
+      s.releasePixmap(s.pixmaps[i])
+      s.pixmaps.delete(i)
+  for i in countdown(s.selections.high, 0):
+    if s.selections[i].slot == slot:
+      s.selections.delete(i)
+  rootWindow.dirty = true
 
-proc close*(server: X11Server, scene: Scene) =
-  if server != nil:
-    server.disconnect(scene)
-    server.endpoint.close()
-    server.lock.close()
+proc close*(s: X11Server, scene: Scene) =
+  if s != nil:
+    for slot in 0 ..< maxPeers:
+      s.disconnect(scene, slot)
+    s.endpoint.close()
+    s.lock.close()
 
-proc pollInterests*(server: X11Server, polls: var seq[TPollfd]) =
-  polls.add(TPollfd(fd: server.endpoint.fd, events: POLLIN))
-  var client = TPollfd(fd: -1)
-  if server.peer != nil:
-    client = TPollfd(fd: server.peer.transport.socketFd, events: POLLIN)
-    if server.peer.transport.wantsWrite:
-      client.events = client.events or POLLOUT
-  polls.add(client)
+proc pollInterests*(s: X11Server, polls: var seq[TPollfd]) =
+  polls.add(TPollfd(fd: s.endpoint.fd, events: POLLIN))
+  for pIndex in 0 ..< s.peers.len:
+    let p = s.peers[pIndex]
+    var interest = TPollfd(fd: -1)
+    if p != nil:
+      interest = TPollfd(fd: p.transport.socketFd,
+                         events: (if s.serverGrab < 0 or s.serverGrab == p.slot: POLLIN else: 0.cshort))
+      if p.transport.wantsWrite:
+        interest.events = interest.events or POLLOUT
+    polls.add(interest)
 
-proc dispatchX11*(server: X11Server, scene: Scene, listener, peer: cshort): bool =
+proc dispatchX11*(s: X11Server, scene: Scene, polls: openArray[TPollfd]): bool =
   ## False asks the display loop to back off accepting after fd exhaustion.
-  if peer != 0 and server.peer != nil:
+  let rootWindow = s.window(root)
+  rootWindow.width = int(scene.width)
+  rootWindow.height = int(scene.height)
+  for i in 0 ..< maxPeers:
+    let p = s.peers[i]
+    let events = polls[1 + i].revents
+    if p == nil or (events == 0 and not p.failed):
+      continue
+    let allowed = s.serverGrab < 0 or s.serverGrab == i
+    let readable = (events and (POLLIN or POLLHUP)) != 0
     try:
-      if (peer and (POLLERR or POLLNVAL)) != 0 or
-          not server.peer.service(scene, (peer and (POLLIN or POLLHUP)) != 0):
-        server.disconnect(scene)
+      if p.failed or (events and (POLLERR or POLLNVAL)) != 0 or
+          (not allowed and (events and POLLHUP) != 0) or
+          not s.service(p, scene, allowed and readable):
+        s.disconnect(scene, i)
     except LameError:
-      server.disconnect(scene)
-  if (listener and POLLIN) != 0:
-    let fd = cint(accept(SocketHandle(server.endpoint.fd), nil, nil))
+      s.disconnect(scene, i)
+  s.publish(scene)
+  if (polls[0].revents and POLLIN) != 0:
+    let fd = cint(accept(SocketHandle(s.endpoint.fd), nil, nil))
     if fd < 0:
       return lastErrno() != EMFILE and lastErrno() != ENFILE
-    else:
-      if server.peer != nil or not sameUser(fd):
-        discard systemPosix.close(fd)
-      else:
-        try:
-          server.peer = Peer(transport: newTransport(fd))
-        except LameError:
-          discard # newTransport takes ownership, including on failure.
+    if sameUser(fd):
+      for i in 0 ..< maxPeers:
+        if s.peers[i] == nil:
+          try:
+            s.peers[i] = Peer(slot: i, transport: newTransport(fd))
+          except LameError:
+            discard # newTransport takes ownership, including on failure.
+          return true
+    discard systemPosix.close(fd)
   true
+
+func childAt(s: X11Server, w: Window, x, y: int): Window =
+  for i in countdown(w.children.high, 0):
+    let child = s.window(w.children[i])
+    let width = child.width + 2 * child.border
+    let height = child.height + 2 * child.border
+    let dx = x - child.x
+    let dy = y - child.y
+    if child.mapped and dx >= 0 and dy >= 0 and dx < width and dy < height:
+      return s.childAt(child, dx - child.border, dy - child.border)
+  w
+
+proc devicePacket(s: X11Server, w: Window, kind, detail: byte, child: uint32): Packet =
+  result = default(Packet)
+  result[0] = kind
+  result[1] = detail
+  result.put32(4, s.clock)
+  result.put32(8, root)
+  result.put32(12, w.xid)
+  result.put32(16, child)
+  let xy = s.geometry(w)
+  result.put16(20, s.pointerX)
+  result.put16(22, s.pointerY)
+  result.put16(24, s.pointerX - xy.x)
+  result.put16(26, s.pointerY - xy.y)
+  result.put16(28, int(s.inputState))
+  result[30] = 1
+
+proc deliverDevice(s: X11Server, target: Window, kind, detail: byte, mask: uint32, keyboard: bool) =
+  let grab = if keyboard: s.keyboardGrab else: s.pointerGrab
+  var child = 0'u32
+  var w = target
+  var remaining = mask
+  while w != nil and remaining != 0 and (grab.window == 0 or grab.ownerEvents):
+    var delivered = false
+    for i in 0 ..< w.selections.len:
+      let selected = w.selections[i]
+      if (selected and remaining) != 0 and (grab.window == 0 or grab.slot == i):
+        s.peers[i].event(s.devicePacket(w, kind, detail, child))
+        delivered = true
+    if delivered:
+      return
+    remaining = remaining and not w.doNotPropagate
+    child = w.xid
+    w = s.window(w.parent)
+  if grab.window != 0 and (uint32(grab.mask) and mask) != 0:
+    let destination = s.window(grab.window)
+    if destination != nil:
+      s.peers[grab.slot].event(s.devicePacket(destination, kind, detail, 0))
+
+proc crossing(s: X11Server, previous, next: Window) =
+  if previous == next:
+    return
+  if previous != nil:
+    var message = s.devicePacket(previous, 8, 3, 0)
+    message[30] = 0
+    message[31] = 3
+    s.broadcast(previous, 32, message)
+  if next != nil:
+    var message = s.devicePacket(next, 7, 3, 0)
+    message[30] = 0
+    message[31] = 3
+    s.broadcast(next, 16, message)
+
+proc selectPointer(s: X11Server, scene: Scene): Window =
+  if not s.pointerInside:
+    return nil
+  let hit = scene.hitTest(WireFixed(int32(s.pointerX * 256)), WireFixed(int32(s.pointerY * 256)))
+  if hit == nil:
+    return s.window(root)
+  let rootWindow = s.window(root)
+  for idIndex in 0 ..< rootWindow.children.len:
+    let id = rootWindow.children[idIndex]
+    let w = s.window(id)
+    if w.layer == hit:
+      return s.childAt(w, s.pointerX - w.x - w.border, s.pointerY - w.y - w.border)
+  nil
+
+func buttonNumber(code: uint32): int =
+  case code
+  of 0x110: 1
+  of 0x112: 2
+  of 0x111: 3
+  of 0x113: 8
+  of 0x114: 9
+  else: 0
+
+proc activateGrab(s: X11Server, target: Window, detail: byte, keyboard: bool) =
+  var w = target
+  while w != nil:
+    for grabIndex in 0 ..< s.passiveGrabs.len:
+      let grab = s.passiveGrabs[grabIndex]
+      if grab.window == w.xid and grab.keyboard == keyboard and
+          (grab.detail == 0 or grab.detail == detail) and
+          (grab.modifiers == 0x8000 or grab.modifiers == (s.inputState and 255)):
+        if keyboard:
+          s.keyboardGrab = grab
+        else:
+          s.pointerGrab = grab
+        return
+    w = s.window(w.parent)
+
+func windowForLayer(s: X11Server, layer: Layer): Window =
+  if layer != nil:
+    let rootWindow = s.window(root)
+    for i in 0 ..< rootWindow.children.len:
+      let w = s.window(rootWindow.children[i])
+      if w.layer == layer:
+        return w
+  nil
+
+proc routeX11Input*(s: X11Server, scene: Scene, event: InputEvent, keyboardLayer: Layer) =
+  if scene.sessionLocked:
+    s.xFocused = false
+    s.inputState = 0
+    s.keys = default(array[32, byte])
+    s.pointerGrab = InputGrab()
+    s.keyboardGrab = InputGrab()
+    return
+  case event.kind
+  of pointerMotion, pointerEnter, pointerLeave:
+    s.pointerInside = event.kind != pointerLeave
+    if s.pointerInside:
+      s.pointerX = int(int32(event.x) shr 8)
+      s.pointerY = int(int32(event.y) shr 8)
+      s.clock = event.motionTime
+    let next = s.selectPointer(scene)
+    s.crossing(s.window(s.pointerWindow), next)
+    s.pointerWindow = if next == nil: 0'u32 else: next.xid
+    if event.kind == pointerMotion:
+      let baseMask = if (s.inputState and 0x1f00) != 0: 0x2040'u32 else: 64'u32
+      let motionMask = baseMask or uint32(s.inputState and 0x1f00)
+      s.deliverDevice(next, 6, 0, motionMask, false)
+  of pointerButton:
+    let button = buttonNumber(event.code)
+    if button == 0:
+      return
+    s.clock = event.time
+    let next = s.selectPointer(scene)
+    s.crossing(s.window(s.pointerWindow), next)
+    s.pointerWindow = if next == nil: 0'u32 else: next.xid
+    let pressed = event.state != 0
+    if pressed:
+      s.xFocused = next != nil
+      if next != nil and s.focus == 0:
+        s.setFocus(1)
+      if s.pointerGrab.window == 0:
+        s.activateGrab(next, byte(button), false)
+    let bit = if button <= 5: uint16(1 shl (button + 7)) else: 0'u16
+    s.deliverDevice(next, (if pressed: 4'u8 else: 5'u8), byte(button),
+                    (if pressed: 4'u32 else: 8'u32), false)
+    s.inputState = if pressed: s.inputState or bit else: s.inputState and not bit
+    if not pressed and s.pointerGrab.detail != 0 and (s.inputState and 0x1f00) == 0:
+      s.pointerGrab = InputGrab()
+  of pointerAxis:
+    let amount = int32(event.value)
+    if amount != 0:
+      let target = s.selectPointer(scene)
+      s.clock = event.axisTime
+      let button = if event.axis == 0: (if amount < 0: 4'u8 else: 5'u8)
+                   else: (if amount < 0: 6'u8 else: 7'u8)
+      s.deliverDevice(target, 4, button, 4, false)
+      s.deliverDevice(target, 5, button, 8, false)
+  of keyboardKey:
+    if event.code > 247:
+      return
+    s.clock = event.time
+    let code = int(event.code) + 8
+    let pressed = event.state != 0
+    let selected = s.windowForLayer(keyboardLayer)
+    if keyboardLayer != nil and selected == nil:
+      s.xFocused = false
+      s.keys = default(array[32, byte])
+      s.keyboardGrab = InputGrab()
+      return
+    if s.xFocused or selected != nil:
+      var target = s.window(if s.focus == 1: s.pointerWindow else: s.focus)
+      if selected != nil and (target == nil or s.top(target) != selected):
+        target = selected
+      if pressed and s.keyboardGrab.window == 0:
+        s.activateGrab(target, byte(code), true)
+      s.deliverDevice(target, (if pressed: 2'u8 else: 3'u8), byte(code),
+                      (if pressed: 1'u32 else: 2'u32), true)
+      if not pressed and s.keyboardGrab.detail == byte(code):
+        s.keyboardGrab = InputGrab()
+      let mask = byte(1 shl (code mod 8))
+      if pressed:
+        s.keys[code div 8] = s.keys[code div 8] or mask
+      else:
+        s.keys[code div 8] = s.keys[code div 8] and not mask
+  of keyboardModifiers:
+    s.inputState = (s.inputState and 0xff00) or
+      uint16((event.depressed or event.latched or event.locked) and 255)
+  of keyboardLeave:
+    s.xFocused = false
+    s.keys = default(array[32, byte])
+  else:
+    discard

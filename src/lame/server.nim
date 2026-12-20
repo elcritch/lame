@@ -430,7 +430,15 @@ proc sendInput*(server: DisplayServer, event: InputEvent) {.lameRaises.} =
   if server.stepping:
     failWire("cannot deliver input during a display step")
   let previousRevision = server.scene.revision
+  when defined(lameNativeX11):
+    let wasSwitching = seat.switchingWindow
   routeInput(server.scene, seat, server.clients, event)
+  when defined(lameNativeX11):
+    if server.nativeX11 != nil and not seat.hostGrab:
+      let consumedShortcut = event.kind == keyboardKey and event.code == 15 and
+        (wasSwitching or seat.switchingWindow)
+      if not consumedShortcut:
+        server.nativeX11.routeX11Input(server.scene, event, seat.keyboardFocus)
   server.updateInputMethod()
   if previousRevision != server.scene.revision:
     for i in 0 ..< server.clients.len:
@@ -495,6 +503,7 @@ proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.}
   if wakeCount != 0:
     polls[polls.len - 1] = TPollfd(fd: wakeFd, events: POLLIN)
   when defined(lameNativeX11):
+    let x11PollStart = polls.len
     if server.nativeX11 != nil:
       server.nativeX11.pollInterests(polls)
   var timeout = timeoutMs
@@ -504,7 +513,7 @@ proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.}
     polls[0].fd = -1
     when defined(lameNativeX11):
       if server.nativeX11 != nil:
-        polls[polls.len - 2].fd = -1
+        polls[x11PollStart].fd = -1
     let retryMs = int32(retryIn.inMilliseconds + 1)
     if timeout < 0 or retryMs < timeout:
       timeout = retryMs
@@ -545,7 +554,7 @@ proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.}
   when defined(lameNativeX11):
     if server.nativeX11 != nil and
         not server.nativeX11.dispatchX11(
-          server.scene, polls[polls.len - 2].revents, polls[polls.len - 1].revents
+          server.scene, polls.toOpenArray(x11PollStart, polls.high)
         ):
       server.retryAcceptAt = getMonoTime() + initDuration(milliseconds = 100)
   if (polls[0].revents and POLLIN) != 0:
