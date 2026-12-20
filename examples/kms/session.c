@@ -984,6 +984,10 @@ int lame_session_take_flip_at(struct lame_session *session, unsigned index) {
   return flipped;
 }
 
+int lame_session_input_fd(const struct lame_session *session) {
+  return session->input && can_dispatch_input(session) ? libinput_get_fd(session->input) : -1;
+}
+
 static uint32_t capabilities(const struct lame_session *session) {
   return (session->pointers ? pointer_capability : 0) |
          (session->keyboards ? keyboard_capability : 0);

@@ -37,6 +37,9 @@ renderer supports it. A copy fence keeps the client's buffer alive until the
 GPU finishes reading it. For the rendering and scanout tests, see the
 [DRM/KMS test guide](testing.md#drmkms).
 
+Mouse input wakes the compositor as soon as libinput has events ready.
+The cursor is drawn into the KMS frame and becomes visible on a page flip.
+
 ### Start a session from a FreeBSD text console
 
 With Xorg stopped, run the launcher from your console as a user in the

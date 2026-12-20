@@ -75,6 +75,8 @@ extensions. GLX, XKB and XInput2 are also unavailable. Only pixmaps support
 temporary retention after a client disconnects. Core clipping supports
 rectangles and clearing the mask. Pixmap clip masks are unsupported.
 CopyArea and CopyPlane send the graphics exposure events used by xterm scrolling.
+LAME processes short bursts of X11 drawing requests before publishing window
+updates so menu repaints can share a single composition pass.
 The RENDER subset has no gradients, transforms, or subpixel glyph compositing.
 MIT-SHM has no shared pixmaps or file-descriptor requests.
 

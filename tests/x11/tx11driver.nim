@@ -58,9 +58,9 @@ proc readExact(sock: Socket, n: int): string =
 proc word(s: string, i: int): uint32 =
   for j in 0 .. 3: result = result or (uint32(ord(s[i+j])) shl (8*j))
 
-proc checkErrorReply(path: string) =
-  let sock = newSocket(Domain.AF_UNIX, SockType.SOCK_STREAM, Protocol.IPPROTO_IP)
-  defer: sock.close()
+proc connectRaw(path: string): tuple[socket: Socket, base: uint32] =
+  result.socket = newSocket(Domain.AF_UNIX, SockType.SOCK_STREAM, Protocol.IPPROTO_IP)
+  let sock = result.socket
   sock.connectUnix(path)
   var setup = "l\0"
   for n in [11, 0, 0, 0, 0]: setup.add16(n)
@@ -68,7 +68,11 @@ proc checkErrorReply(path: string) =
   let prefix = sock.readExact(8)
   doAssert prefix[0] == '\1'
   let data = sock.readExact(4 * (ord(prefix[6]) + 256 * ord(prefix[7])))
-  let base = word(data, 4)
+  result.base = word(data, 4)
+
+proc checkErrorReply(path: string) =
+  let (sock, base) = connectRaw(path)
+  defer: sock.close()
   var req = "\1\0"
   req.add16(8); req.add32(base); req.add32(0x100)
   for n in [0, 0, 2, 2, 0, 1]: req.add16(n)
@@ -78,6 +82,44 @@ proc checkErrorReply(path: string) =
   sock.send(req)
   let reply = sock.readExact(32)
   doAssert reply[0 .. 3] == "\0\13\2\0" and ord(reply[10]) == 70
+
+proc fence(sock: Socket) =
+  sock.send("\x2b\0\1\0") # GetInputFocus
+  doAssert sock.readExact(32)[0] == '\1'
+
+proc revision(host: Process): uint64 =
+  host.send('r')
+  parseBiggestUInt(host.line())
+
+proc checkDrawingBurst(host: Process, path: string) =
+  let (sock, base) = connectRaw(path)
+  defer: sock.close()
+  let window = base
+  let gc = base + 1
+  var setup = "\1\0"
+  setup.add16(9); setup.add32(window); setup.add32(0x100)
+  for field in [1, 1, 3, 3, 0, 1]: setup.add16(field)
+  setup.add32(0); setup.add32(2); setup.add32(0xffffff)
+  setup.add "\x08\0\2\0"; setup.add32(window) # MapWindow
+  setup.add "\x37\0\4\0"; setup.add32(gc); setup.add32(window); setup.add32(0)
+  sock.send(setup)
+  sock.fence()
+  let before = host.revision()
+
+  # Put every request in the socket before the host can read any of them.
+  host.send('p')
+  check host.line() == "paused"
+  var draws = ""
+  for i in 1 .. 12:
+    draws.add "\x38\0\4\0"; draws.add32(gc); draws.add32(4)
+    draws.add32(uint32(i)) # ChangeGC foreground
+    draws.add "\x46\0\5\0"; draws.add32(window); draws.add32(gc)
+    for field in [1, 1, 1, 1]: draws.add16(field)
+  sock.send(draws)
+  host.send('p')
+  sock.fence()
+  check host.revision() - before < 12
+  check host.frame()[2 * 12 + 2] == 0xff00000c'u32
 
 when defined(linux):
   proc occupyAbstract(path: string): SocketHandle =
@@ -163,6 +205,13 @@ proc main() =
         defer: collision.stop()
         check collision.waitForExit(5000) > 0
         check not fileExists(path) and not fileExists(lock)
+    test "small drawing bursts publish together in request order":
+      let host = child(hostExe, args)
+      defer: host.stop()
+      require host.line() == "ready"
+      checkDrawingBurst(host, path)
+      host.send('q')
+      check host.waitForExit(5000) == 0
     test "an existing filesystem entry is preserved":
       let fd = posix.open(path.cstring, O_WRONLY or O_CREAT or O_EXCL, Mode(0o600))
       require fd >= 0

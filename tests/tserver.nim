@@ -8,7 +8,7 @@ else:
   import std/tempfiles
   import lame/private/errors
 
-import std/[options, os, tables]
+import std/[monotimes, options, os, tables, times]
 when defined(bsd) or defined(macosx):
   import std/strutils
 
@@ -17,6 +17,30 @@ import lame/private/oscompat
 import fixtures/localclient
 
 suite "Wayland display over a Unix socket":
+  test "either host descriptor wakes a display step with no client traffic":
+    let dir = createTempDir("lame-wake-", "")
+    defer: removeDir(dir)
+    let display = newDisplayServer(dir / "display")
+    defer: display.close()
+    var first = default(array[2, cint])
+    var second = default(array[2, cint])
+    require posix.pipe(first) == 0
+    defer:
+      discard posix.close(first[0])
+      discard posix.close(first[1])
+    require posix.pipe(second) == 0
+    defer:
+      discard posix.close(second[0])
+      discard posix.close(second[1])
+    let wakeFds = [first[0], -1.cint, second[0]]
+    for pair in [first, second]:
+      var byte = 'w'
+      require posix.write(pair[1], addr byte, 1) == 1
+      let start = getMonoTime()
+      display.step(1500, wakeFds)
+      check (getMonoTime() - start).inMilliseconds < 1000
+      require posix.read(pair[0], addr byte, 1) == 1
+
   test "output v4 publishes its name and description and releases cleanly":
     let dir = createTempDir("lame-output-", "")
     defer:

@@ -482,10 +482,10 @@ proc layoutDesktop(server: DisplayServer, notifyWindows = true) =
     for i in 0 ..< server.clients.len:
       server.clients[i].desktopLayoutChanged(changed and notifyWindows)
 
-proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.} =
+proc step*(server: DisplayServer, timeoutMs: int32, wakeFds: openArray[cint]) {.lameRaises.} =
   ## Waits up to `timeoutMs` milliseconds and services ready clients once.
   ## Zero polls immediately. The default waits for activity.
-  ## A readable `wakeFd` ends the wait so the host can service its own I/O.
+  ## A readable host descriptor ends the wait. Negative descriptors are ignored.
   if server.endpoint.fd < 0:
     failWire("display is closed")
   if timeoutMs < -1:
@@ -497,11 +497,11 @@ proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.}
     server.stepping = false
   let previousRevision = server.scene.revision
   server.layoutDesktop()
-  let wakeCount = if wakeFd >= 0: 1 else: 0
-  var polls = newSeq[TPollfd](1 + server.clients.len + wakeCount)
+  let wakeStart = 1 + server.clients.len
+  var polls = newSeq[TPollfd](wakeStart + wakeFds.len)
   polls[0] = TPollfd(fd: server.endpoint.fd, events: POLLIN)
-  if wakeCount != 0:
-    polls[polls.len - 1] = TPollfd(fd: wakeFd, events: POLLIN)
+  for i in 0 ..< wakeFds.len:
+    polls[wakeStart + i] = TPollfd(fd: wakeFds[i], events: POLLIN)
   when defined(lameNativeX11):
     let x11PollStart = polls.len
     if server.nativeX11 != nil:
@@ -579,6 +579,11 @@ proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.}
   )
   if not server.scene.sessionLocked:
     server.idleResetOnUnlock = false
+
+proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.} =
+  ## A readable host descriptor ends the wait.
+  let wakeFds = [wakeFd]
+  server.step(timeoutMs, wakeFds)
 
 proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   ## Waits up to `timeoutMs` milliseconds and services ready clients once.

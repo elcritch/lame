@@ -143,6 +143,7 @@ proc startSession(
 proc closeSession(session: ptr Session): cint {.importc: "lame_session_close".}
 proc sessionError(session: ptr Session): cstring {.importc: "lame_session_error".}
 proc stepSession(session: ptr Session): cint {.importc: "lame_session_step".}
+proc inputFd(session: ptr Session): cint {.importc: "lame_session_input_fd".}
 proc generation(session: ptr Session): cuint {.importc: "lame_session_generation".}
 proc outputEpoch(
   session: ptr Session, slot: cuint
@@ -935,6 +936,20 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     if volatileLoad(addr reloadRequested) != Sig_atomic(0):
       volatileStore(addr reloadRequested, Sig_atomic(0))
       session.reloadOutput(config.outputControl)
+    # Wait before sampling input and completed flips. Waiting between input
+    # dispatch and submission adds latency even when a frame is ready to draw.
+    try:
+      when defined(lameLiveVnc):
+        let wakeFds = [session.inputFd(), mirror.eventFd()]
+        display.step(8, wakeFds)
+      else:
+        display.step(8, wakeFd = session.inputFd())
+    finally:
+      session.setLock(display.sessionLocked(), display.sessionLockFrame())
+      when defined(lameLiveVnc):
+        mirror.setLock(display.sessionLocked())
+    if volatileLoad(addr stopping) != Sig_atomic(0):
+      break
     session.stepSession().check(session)
     let layoutChanged = layout.syncOutputs(session, display, config)
     let primary = layout.primary
@@ -1000,15 +1015,6 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         session.dispatchInput(display, layout, input, activeSelector)
       else:
         session.dispatchInput(display, layout, input)
-    try:
-      when defined(lameLiveVnc):
-        display.step(8, wakeFd = mirror.eventFd())
-      else:
-        display.step(8)
-    finally:
-      session.setLock(display.sessionLocked(), display.sessionLockFrame())
-      when defined(lameLiveVnc):
-        mirror.setLock(display.sessionLocked())
     when defined(lameWindowManager):
       manager.step(display)
     for i in 0 ..< layout.outputs.len:

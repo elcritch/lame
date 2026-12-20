@@ -6,7 +6,7 @@ when defined(nimony):
 else:
   import std/posix as systemPosix
   import ./errors
-import std/[algorithm, strutils]
+import std/[algorithm, monotimes, strutils, times]
 import ../[input, shm, transport, wire]
 import ./[displaysocket, oscompat, scene, x11font, x11keys, x11render, x11shm, x11socket, x11wire]
 from ./layershell import backgroundBand
@@ -15,6 +15,8 @@ include ./errorpragmas
 
 const
   maxPeers = 16
+  maxRequestsPerPeer = 64
+  requestSliceMs = 2
   # Fluxbox creates more than 128 windows for menus and decorations alone.
   # All windows and pixmaps still share the same pixel budget.
   maxWindows = 512
@@ -1050,8 +1052,10 @@ proc recv(fd: cint, data: pointer, size: csize_t, flags: cint): int {.
   importc, header: "<sys/socket.h>".}
 
 proc service(s: X11Server, p: Peer, scene: Scene, readable: bool): bool {.lameRaises.} =
+  p.transport.flush()
   if readable:
-    for attempt in 0 ..< 16:
+    let deadline = getMonoTime() + initDuration(milliseconds = requestSliceMs)
+    for attempt in 0 ..< maxRequestsPerPeer:
       let header = if p.ready: 4 else: 12
       template receiveTo(target: int) =
         if p.received < target:
@@ -1087,9 +1091,14 @@ proc service(s: X11Server, p: Peer, scene: Scene, readable: bool): bool {.lameRa
           return false
         p.setup(scene)
       p.received = 0
-      if p.input[0] in [1'u8, 53, 62, 63, 64, 65, 66, 67, 69, 70, 72, 73, shmOpcode, renderOpcode]:
+      if p.transport.wantsWrite:
+        p.transport.flush()
+        if p.transport.wantsWrite:
+          break
+      # Publish the window tree after the burst. A menu repaint typically
+      # queues several fills, copies and glyph requests together.
+      if getMonoTime() >= deadline:
         break
-  p.transport.flush()
   not p.failed
 
 proc openX11*(number: int): X11Server {.lameRaises.} =
