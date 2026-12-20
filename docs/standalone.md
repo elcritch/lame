@@ -37,6 +37,26 @@ renderer supports it. A copy fence keeps the client's buffer alive until the
 GPU finishes reading it. For the rendering and scanout tests, see the
 [DRM/KMS test guide](testing.md#drmkms).
 
+### Start a session from a FreeBSD text console
+
+Install `seatd` and `foot`. With Xorg stopped, run the launcher from your
+console as a user in the `video` group.
+
+```sh
+./tools/start-lame.sh
+```
+
+The launcher starts a per-session `seatd` instance and opens Foot once LAME
+is ready. Close that first terminal to end the session and return to the console.
+The default devices match a QEMU VirtIO guest with connector `Virtual-1` and
+input devices `event3`, `event4`, and `event5`. Pass your own standalone
+arguments to replace those defaults. The launcher supplies the Wayland socket.
+
+```sh
+./tools/start-lame.sh --drm /dev/dri/card0 \
+  --input /dev/input/eventN --input /dev/input/eventM
+```
+
 ## Set the mode and scale
 
 Pass `--connector DP-3` to choose a connected output. LAME normally uses its

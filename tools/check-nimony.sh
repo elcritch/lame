@@ -56,6 +56,7 @@ printf '\nTesting standalone on two mock DRM outputs\n'
   --passC:"$kms_cflags" --passL:"$PWD/$build/mock-drm.o -Wl,--wrap=connect $kms_libs" \
   -o:"$build/mock-standalone" examples/standalone.nim
 python3 -B tests/kms/dual_output.py "$build/mock-standalone"
+python3 -B tests/tstart_lame.py "$build/mock-standalone"
 
 if pkg-config --exists $portal_packages; then
   printf '\nBuilding standalone with Screenshot portal support\n'
