@@ -7,7 +7,7 @@ const
   McpProtocolVersions* = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
     ## Supported MCP revisions, newest first.
   McpServerName* = "lame-dev"
-  McpServerVersion* = "0.4.2"
+  McpServerVersion* = "0.4.3"
   McpParseError = -32700
   McpInvalidRequest = -32600
   McpMethodNotFound = -32601

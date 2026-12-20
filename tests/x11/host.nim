@@ -66,15 +66,21 @@ proc main() {.lameRaises.} =
       proc read(fd: cint, dest: pointer, n: int): int {.importc, header: "<unistd.h>".}
       if read(0, addr cmd, 1) != 1 or cmd == 'q':
         break
-      if cmd in {'p', 'm'}:
-        if cmd == 'm':
+      if cmd in {'p', 'm', 'h'}:
+        if cmd in {'m', 'h'}:
           display.sendInput(InputEvent(kind: pointerMotion, x: WireFixed(2 * 256), y: WireFixed(2 * 256), motionTime: 123))
+        if cmd == 'm':
           display.sendInput(InputEvent(kind: pointerButton, code: 0x110, state: 1, time: 124))
         echo "paused"
         stdout.flushFile()
-        if read(0, addr cmd, 1) != 1 or cmd != 'p':
+        if read(0, addr cmd, 1) != 1:
           break
-        continue
+        if cmd == 'p':
+          continue
+        if cmd != 'f':
+          break
+        # Compose the cursor frame without a normal display step in between.
+        display.dispatchX11PopupRedraw()
       if cmd == 'r':
         echo display.sceneRevision()
         stdout.flushFile()

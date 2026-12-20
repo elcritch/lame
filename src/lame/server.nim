@@ -589,6 +589,21 @@ proc step*(server: DisplayServer, timeoutMs: int32 = -1) {.lameRaises.} =
   ## Waits up to `timeoutMs` milliseconds and services ready clients once.
   server.step(timeoutMs, wakeFd = -1)
 
+when defined(lameNativeX11):
+  proc dispatchX11PopupRedraw*(server: DisplayServer) {.lameRaises.} =
+    ## After a batch of pointer input, give an X11 popup a chance to draw
+    ## its highlight before the host submits the cursor frame.
+    if server.nativeX11 == nil or server.scene.sessionLocked:
+      return
+    if server.stepping:
+      failWire("cannot dispatch popup redraws during a display step")
+    let revision = server.scene.revision
+    server.nativeX11.dispatchPopupRedraw(server.scene)
+    if server.scene.revision != revision:
+      refreshInput(server.scene, server.seat, server.clients)
+      for i in 0 ..< server.clients.len:
+        server.clients[i].syncSurfaceOutputs()
+
 proc repaint(
     server: DisplayServer, output: DisplayOutput, timeMs: uint32
 ) {.lameRaises.} =

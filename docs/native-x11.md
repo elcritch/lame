@@ -77,6 +77,10 @@ rectangles and clearing the mask. Pixmap clip masks are unsupported.
 CopyArea and CopyPlane send the graphics exposure events used by xterm scrolling.
 LAME processes short bursts of X11 drawing requests before publishing window
 updates so menu repaints can share a single composition pass.
+After pointer motion over an override-redirect popup, the standalone compositor
+gives its owner a short opportunity to redraw the highlight in the cursor frame.
+Embedding hosts can call `display.dispatchX11PopupRedraw()` once after dispatching
+input and before composing a frame.
 The RENDER subset has no gradients, transforms, or subpixel glyph compositing.
 MIT-SHM has no shared pixmaps or file-descriptor requests.
 

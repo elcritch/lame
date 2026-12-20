@@ -160,7 +160,7 @@ type
     serverGrab: int
     clock, focus, pointerWindow: uint32
     pointerX, pointerY: int
-    pointerInside, xFocused: bool
+    pointerInside, xFocused, pointerMoved: bool
     inputState: uint16
     keys: array[32, byte]
     pointerGrab, keyboardGrab: InputGrab
@@ -1051,7 +1051,8 @@ include ./x11requests
 proc recv(fd: cint, data: pointer, size: csize_t, flags: cint): int {.
   importc, header: "<sys/socket.h>".}
 
-proc service(s: X11Server, p: Peer, scene: Scene, readable: bool): bool {.lameRaises.} =
+proc service(s: X11Server, p: Peer, scene: Scene, readable: bool,
+             popup: Window = nil): bool {.lameRaises.} =
   p.transport.flush()
   if readable:
     let deadline = getMonoTime() + initDuration(milliseconds = requestSliceMs)
@@ -1065,6 +1066,12 @@ proc service(s: X11Server, p: Peer, scene: Scene, readable: bool): bool {.lameRa
             if lastErrno() == EINTR:
               continue
             if lastErrno() in [EAGAIN, EWOULDBLOCK]:
+              # Popup clients can make synchronous queries before drawing a
+              # highlight. Keep their round trips within this request slice.
+              if popup != nil and not popup.dirty and getMonoTime() < deadline:
+                var fd = TPollfd(fd: p.transport.socketFd, events: POLLIN)
+                if systemPosix.poll(addr fd, Tnfds(1), 1) > 0:
+                  continue
               break
             return false
           if count == 0:
@@ -1190,6 +1197,7 @@ proc pollInterests*(s: X11Server, polls: var seq[TPollfd]) =
 
 proc dispatchX11*(s: X11Server, scene: Scene, polls: openArray[TPollfd]): bool =
   ## False asks the display loop to back off accepting after fd exhaustion.
+  s.pointerMoved = false
   let rootWindow = s.window(root)
   rootWindow.width = int(scene.width)
   rootWindow.height = int(scene.height)
@@ -1340,6 +1348,27 @@ func windowForLayer(s: X11Server, layer: Layer): Window =
         return w
   nil
 
+proc dispatchPopupRedraw*(s: X11Server, scene: Scene) =
+  if not s.pointerMoved:
+    return
+  s.pointerMoved = false
+  let w = s.window(s.pointerWindow)
+  if w == nil:
+    return
+  let popup = s.top(w)
+  if not popup.overrideRedirect or popup.xid == root:
+    return
+  let slot = owner(popup.xid)
+  let p = s.peers[slot]
+  if p == nil or p.failed or (s.serverGrab >= 0 and s.serverGrab != slot):
+    return
+  try:
+    if not s.service(p, scene, true, popup):
+      s.disconnect(scene, slot)
+  except LameError:
+    s.disconnect(scene, slot)
+  s.publish(scene)
+
 proc routeX11Input*(s: X11Server, scene: Scene, event: InputEvent, keyboardLayer: Layer) =
   if scene.sessionLocked:
     s.xFocused = false
@@ -1358,6 +1387,7 @@ proc routeX11Input*(s: X11Server, scene: Scene, event: InputEvent, keyboardLayer
     let next = s.selectPointer(scene)
     s.crossing(s.window(s.pointerWindow), next)
     s.pointerWindow = if next == nil: 0'u32 else: next.xid
+    s.pointerMoved = event.kind == pointerMotion
     if event.kind == pointerMotion:
       let baseMask = if (s.inputState and 0x1f00) != 0: 0x2040'u32 else: 64'u32
       let motionMask = baseMask or uint32(s.inputState and 0x1f00)

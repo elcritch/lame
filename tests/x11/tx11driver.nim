@@ -91,11 +91,12 @@ proc revision(host: Process): uint64 =
   host.send('r')
   parseBiggestUInt(host.line())
 
-proc mapRawWindow(sock: Socket, window: uint32, events = 0'u32) =
+proc mapRawWindow(sock: Socket, window: uint32, events = 0'u32, popup = false) =
   var setup = "\1\0"
-  setup.add16(10); setup.add32(window); setup.add32(0x100)
+  setup.add16(11); setup.add32(window); setup.add32(0x100)
   for field in [1, 1, 3, 3, 0, 1]: setup.add16(field)
-  setup.add32(0); setup.add32(0x802); setup.add32(0xffffff); setup.add32(events)
+  setup.add32(0); setup.add32(0xa02) # Background pixel, override-redirect, events
+  setup.add32(0xffffff); setup.add32(uint32(popup)); setup.add32(events)
   setup.add "\x08\0\2\0"; setup.add32(window) # MapWindow
   sock.send(setup)
 
@@ -114,6 +115,28 @@ proc checkInputBeforeNextStep(host: Process, path: string) =
   let button = sock.readExact(32)
   check motion[0] == '\6' and word(motion, 4) == 123 and word(motion, 12) == window
   check button[0 .. 1] == "\4\1" and word(button, 4) == 124 and word(button, 12) == window
+
+proc checkHoverFrame(host: Process, path: string, popup: bool) =
+  let (sock, window) = connectRaw(path)
+  defer: sock.close()
+  sock.mapRawWindow(window, 64, popup)
+  sock.fence()
+  host.send('h')
+  require host.line() == "paused"
+  require sock.readExact(32)[0] == '\6'
+
+  # Queue the client's response while the host is paused after sending motion.
+  var redraw = "\x02\0\4\0" # ChangeWindowAttributes
+  redraw.add32(window); redraw.add32(2); redraw.add32(0x123456)
+  redraw.add "\x3d\0\4\0" # ClearArea
+  redraw.add32(window)
+  for field in [0, 1, 3, 1]: redraw.add16(field)
+  sock.send(redraw)
+  let frame = host.frame()
+  let expected = if popup: 0xff123456'u32 else: 0xffffffff'u32
+  check frame[2 * 12 + 2] == expected
+  sock.fence()
+  check host.frame()[2 * 12 + 2] == 0xff123456'u32
 
 proc checkDrawingBurst(host: Process, path: string) =
   let (sock, base) = connectRaw(path)
@@ -238,6 +261,14 @@ proc main() =
       defer: host.stop()
       require host.line() == "ready"
       checkInputBeforeNextStep(host, path)
+      host.send('q')
+      check host.waitForExit(5000) == 0
+    test "only popup hover redraws are serviced before the cursor frame":
+      let host = child(hostExe, args)
+      defer: host.stop()
+      require host.line() == "ready"
+      checkHoverFrame(host, path, true)
+      checkHoverFrame(host, path, false)
       host.send('q')
       check host.waitForExit(5000) == 0
     test "an existing filesystem entry is preserved":

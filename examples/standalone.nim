@@ -1015,6 +1015,11 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
         session.dispatchInput(display, layout, input, activeSelector)
       else:
         session.dispatchInput(display, layout, input)
+    when defined(lameNativeX11):
+      if inputActivity and config.x11Number >= 0:
+        let pointerOutput = layout.outputAt(input.physicalX, physical = true)
+        if pointerOutput >= 0 and session.canPresent(cuint(pointerOutput)) != 0:
+          display.dispatchX11PopupRedraw()
     when defined(lameWindowManager):
       manager.step(display)
     for i in 0 ..< layout.outputs.len:
