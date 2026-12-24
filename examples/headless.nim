@@ -10,6 +10,9 @@ when defined(lameNativeX11):
     type DisplayNumberError = ValueError
 when defined(lameWindowManager):
   import lame/windowmanager
+when defined(nimony):
+  # The helper launcher is written for Nimony.
+  import ./waylandhelper
 
 when defined(nimony):
   import std/[envvars, syncio]
@@ -29,6 +32,8 @@ proc main() {.lameRaises.} =
   when defined(lameNativeX11):
     var x11Number = -1
   var managerPath = ""
+  var riverPath = ""
+  var riverArgs: seq[string] = @[]
   var xdgShell = false
   var i = 1
   while i <= paramCount():
@@ -57,10 +62,24 @@ proc main() {.lameRaises.} =
         xdgShell = true
       else:
         quit "Build with -d:lameWindowManager to enable the external window manager.", 1
+    elif arg == "--river-window-manager":
+      when not defined(nimony):
+        quit "Build with Nimony to launch a River window manager.", 1
+      inc i
+      if riverPath.len != 0 or i > paramCount() or paramStr(i).len == 0 or paramStr(i)[0] != '/':
+        quit "Specify one absolute River window manager path.", 1
+      riverPath = paramStr(i)
+      xdgShell = true
+    elif arg == "--river-arg":
+      inc i
+      if i > paramCount():
+        quit "Specify a River window manager argument.", 1
+      riverArgs.add(paramStr(i))
     elif path.len == 0:
       path = arg
     else:
-      quit "Usage: headless [--xdg-shell] [--window-manager-socket absolute-path] [absolute-socket-path]",
+      quit "Usage: headless [--xdg-shell] [--window-manager-socket absolute-path] " &
+        "[--river-window-manager absolute-path] [--river-arg argument] [absolute-socket-path]",
         1
     inc i
   if path.len == 0:
@@ -68,14 +87,22 @@ proc main() {.lameRaises.} =
     if runtime.len == 0:
       quit "Set XDG_RUNTIME_DIR or pass an absolute socket path.", 1
     path = runtime / "wayland-nim-test"
+  if riverPath.len != 0 and managerPath.len != 0:
+    quit "Choose a River window manager or a window manager socket, not both.", 1
+  if riverPath.len == 0 and riverArgs.len != 0:
+    quit "River arguments require a River window manager.", 1
+  let managed = managerPath.len != 0 or riverPath.len != 0
   let display = newDisplayServer(
-    path,
-    experimentalXdgShell = xdgShell,
-    enableInput = managerPath.len != 0,
-    manageWindows = managerPath.len != 0,
+    path, experimentalXdgShell = xdgShell, enableInput = managed, manageWindows = managed
   )
   defer:
     display.close()
+  when defined(nimony):
+    var river = WaylandHelper()
+    defer:
+      river.terminate()
+    if riverPath.len != 0:
+      display.attachWindowManager(river.launch(riverPath, path, riverArgs))
   when defined(lameNativeX11):
     if x11Number >= 0:
       display.listenX11(x11Number)
@@ -96,7 +123,13 @@ proc main() {.lameRaises.} =
   let interval = initDuration(nanoseconds = 1_000_000_000 div 60)
   var nextFrame = start + interval
   while volatileLoad(addr stopping) == Sig_atomic(0):
+    when defined(nimony):
+      if river.reap():
+        stderr.writeLine("River window manager exited")
+    if display.windowManagerExitRequested():
+      break
     if xdgShell:
+
       let remaining = (nextFrame - getMonoTime()).inNanoseconds
       let wait =
         if remaining <= 0:

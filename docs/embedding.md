@@ -167,6 +167,48 @@ unissued or stale revision, or switching snapshot types returns current
 state immediately. While locked, both inventories are empty and the primary
 work area is zero.
 
+### River window managers
+
+LAME also serves River's protocol for external window managers:
+`river_window_manager_v1` (version 4) and `river_xkb_bindings_v1`
+(version 1), from [River 0.5.2](../protocols/README.md#upstream-versions).
+Programs written for River, such as nimdow-wl, can then manage LAME's windows.
+Only a trusted client sees these globals. Create a connected Unix stream pair,
+call `display.attachWindowManager(fd)` with one end, and start the manager
+with the other end as `WAYLAND_SOCKET`. Clients accepted by the listener never
+see them. The first manager to bind manages the windows; later ones receive
+`unavailable`.
+
+While a River manager is bound, it decides window size, position, stacking,
+visibility, focus and borders. LAME's own placement, focus on click and
+window switching step aside, and `placeWindow` declines. LAME holds a new
+window's first configure until the manager proposes dimensions, and shows
+the window only after a render sequence has placed it. A configure that the
+client has not acknowledged within 200 ms no longer holds up rendering. When
+the manager disconnects, LAME configures waiting windows itself and resumes
+its own policy. The next manager to bind is told about every open window.
+`display.windowManagerExitRequested()` reports `exit_session`.
+
+Key bindings match a key's XKB keysym and the active modifiers. A host
+that wants them fills `keysym` and `baseKeysym` in each `keyboardKey`
+`InputEvent`: the keysym for the state before the key, and the keysym of its
+first shift level. A binding matches either one, so Super+Shift+1 matches a
+binding for `exclam` or for `1`. The KMS host in `examples/kms` provides both.
+Pointer bindings, pointer operations and shell surfaces (for bars) are
+supported.
+
+wlr-layer-shell clients keep working under a River manager, which does not
+see them. A layer surface on the top or overlay layer that asks for the
+keyboard (exclusive or on demand) takes it when it maps or is clicked, as a
+Start menu or a picker expects. When it unmaps, or a window is clicked, the
+keyboard goes back to the window the manager focused. The manager repeating
+`focus_window` for the same window does not take it away.
+
+Not yet supported: `river_layer_shell_v1`, `river_input_management_v1` and
+`river_xkb_config_v1`; decoration surfaces, which are accepted but not
+drawn; clip boxes; `pointer_warp`; and `set_xcursor_theme`.
+
+
 ## Output capture
 
 `attachOutputCapturePeer(fd)` grants `ext-image-capture-source-v1` and

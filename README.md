@@ -113,6 +113,11 @@ Set `runtime_dir` to the same directory in another terminal. Run
 windows and their apps running. The standalone host accepts the same
 build flag and option. See the [window manager protocol and API](docs/embedding.md#window-management).
 
+Window managers written for River's protocol also work. Pass one with
+`--river-window-manager /usr/bin/nimdow-wl` to the headless or standalone
+host. See [River window managers](docs/embedding.md#river-window-managers).
+
+
 ## Run the window demo on macOS
 
 Build with Nimony 0.6.4 and the Apple command-line tools. The demo shows a

@@ -135,7 +135,18 @@ startlame x11 --config ~/other-managers.json
 LAME_WAYLAND_WM=lame-tiler startlame wayland
 ```
 
+To use a window manager written for River, such as nimdow-wl, pass its
+absolute path to the standalone host. LAME starts it on a private
+connection; see [River window managers](embedding.md#river-window-managers).
+Repeat `--river-arg` for each argument. The headless example takes the same
+options.
+
+```sh
+build/lame-standalone --drm /dev/dri/card0 --river-window-manager /usr/bin/nimdow-wl
+```
+
 For external Wayland managers, replay the Atlas lock and add
+
 `-d:lameWindowManager` to the [standalone build](#build-and-start).
 You can combine it with `-d:lameNativeX11`. Build the bundled tiler with
 
