@@ -929,9 +929,12 @@ proc handleRiverSeat(
       fail(1, 1, "focus_window requires a river_window_v1")
     if live:
       manager.requireManage()
+      # Focusing again what has the focus changes nothing: a layer surface
+      # that took the keyboard meanwhile keeps it.
+      if manager.focusWindow != target.riverWindowState or manager.focusShell != nil:
+        manager.focusChanged = true
       manager.focusWindow = target.riverWindowState
       manager.focusShell = nil
-      manager.focusChanged = true
   of "focus_shell_surface":
     let req = packet.decode(decodeRiverSeatV1FocusShellSurface)
     let target = c.nullable(req.shellSurface, riverShellSurface)
@@ -939,16 +942,18 @@ proc handleRiverSeat(
       fail(1, 1, "focus_shell_surface requires a river_shell_surface_v1")
     if live:
       manager.requireManage()
+      if manager.focusShell != target.riverShellState or manager.focusWindow != nil:
+        manager.focusChanged = true
       manager.focusShell = target.riverShellState
       manager.focusWindow = nil
-      manager.focusChanged = true
   of "clear_focus":
     discard packet.decode(decodeRiverSeatV1ClearFocus)
     if live:
       manager.requireManage()
+      if manager.focusWindow != nil or manager.focusShell != nil:
+        manager.focusChanged = true
       manager.focusWindow = nil
       manager.focusShell = nil
-      manager.focusChanged = true
   of "op_start_pointer":
     discard packet.decode(decodeRiverSeatV1OpStartPointer)
     if live:
@@ -1184,6 +1189,15 @@ proc riverKey*(clients: openArray[Client], seat: Seat, event: InputEvent): bool 
   except LameError:
     manager.client.dropClient()
     false
+
+proc riverFocusLayer*(clients: openArray[Client], seat: Seat): Layer =
+  ## The layer a River manager last gave the keyboard focus to, or nil.
+  result = nil
+  let manager = clients.riverOf()
+  if manager != nil and manager.focusWindow != nil:
+    result = manager.focusWindow.windowLayer()
+  elif manager != nil and manager.focusShell != nil:
+    result = manager.focusShell.shellLayer()
 
 proc riverButton*(
     clients: openArray[Client], seat: Seat, event: InputEvent, target: Layer

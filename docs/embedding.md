@@ -197,6 +197,13 @@ binding for `exclam` or for `1`. The KMS host in `examples/kms` provides both.
 Pointer bindings, pointer operations and shell surfaces (for bars) are
 supported.
 
+wlr-layer-shell clients keep working under a River manager, which does not
+see them. A layer surface on the top or overlay layer that asks for the
+keyboard (exclusive or on demand) takes it when it maps or is clicked, as a
+Start menu or a picker expects. When it unmaps, or a window is clicked, the
+keyboard goes back to the window the manager focused. The manager repeating
+`focus_window` for the same window does not take it away.
+
 Not yet supported: `river_layer_shell_v1`, `river_input_management_v1` and
 `river_xkb_config_v1`; decoration surfaces, which are accepted but not
 drawn; clip boxes; `pointer_warp`; and `set_xcursor_theme`.

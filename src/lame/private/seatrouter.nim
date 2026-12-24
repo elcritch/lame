@@ -233,6 +233,9 @@ proc clearVirtualKeyboard*(scene: Scene, seat: Seat, clients: openArray[Client])
 
 proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let active = not seat.hostGrab and seat.keyboardInside and seat.keymap().fd >= 0
+  if scene.externalManager and not seat.selected.canFocusKeyboard():
+    # A layer surface that had the keyboard went away: back to the manager's focus.
+    seat.selected = clients.riverFocusLayer(seat)
   if active and not scene.sessionLocked and not scene.externalManager and
       not seat.selected.canFocusKeyboard():
     let pointer = seat.pointerFocus.keyboardLayer()
@@ -435,7 +438,19 @@ proc pointerButton(
       break
   if event.state == 1 and index < 0:
     seat.buttons.add(event.code)
-    if not changingWindow and not seat.discardDragButtons and not scene.externalManager:
+    if not changingWindow and not seat.discardDragButtons and scene.externalManager and
+        not scene.sessionLocked:
+      # Under a River manager, clicks give the keyboard only to layer surfaces;
+      # a click on a window gives it back to the manager's choice.
+      let candidate = target.keyboardLayer()
+      let root = if candidate != nil: candidate.rootLayer() else: nil
+      if root != nil and root.band >= topBand and candidate.canFocusKeyboard():
+        seat.selected = candidate
+      elif root != nil and root.band == windowBand and
+          seat.selected != nil and seat.selected.rootLayer().band != windowBand:
+        seat.selected = clients.riverFocusLayer(seat)
+      refreshKeyboard(scene, seat, clients)
+    elif not changingWindow and not seat.discardDragButtons and not scene.externalManager:
       if scene.manageWindows:
         scene.raiseWindow(target)
       let candidate = target.keyboardLayer()

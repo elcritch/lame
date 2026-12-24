@@ -1125,6 +1125,11 @@ proc showSurface(
         core.layer.fixedOutputId = desktop.output.id
         let bounds = desktop.placement.bounds
         c.scene.moveWindow(core.layer, bounds.x, bounds.y)
+      # A River manager does not know layer surfaces: one over the windows that
+      # takes the keyboard gets it when it appears, as a click would give it.
+      if c.scene.externalManager and c.seat != nil and band >= topBand and
+          desktop.state.keyboard != keyboardNone:
+        c.seat.selected = core.layer
     elif core.role == riverShellRole:
       let shell = c.objects.getOrDefault(core.roleId)
       core.layer.managerHidden = shell == nil or not shell.riverShellState.displayed

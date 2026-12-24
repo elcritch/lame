@@ -152,6 +152,29 @@ proc drawRed(app: Transport, host: DisplayServer, serial, w, h: uint32) {.lameRa
   app.request(appSurface, 6)
   app.exchange(host)
 
+proc showWindow(
+    wm, app: Transport, host: DisplayServer, seat: uint32
+): uint32 {.lameRaises.} =
+  ## Opens the app's window and has the manager size, focus and show it.
+  app.openWindow(host)
+  wm.exchange(host)
+  var events = wm.collect()
+  result = events[events.find(managerId, wmWindow)].word()
+  wm.request(result, 3, [40'u32, 20'u32]) # propose_dimensions
+  wm.request(result, 2, [wmNode]) # get_node
+  wm.request(seat, 1, [result]) # focus_window
+  wm.request(managerId, wmManageFinish)
+  wm.exchange(host)
+  app.exchange(host)
+  let appEvents = app.collect(appKeyboard)
+  app.drawRed(host, appEvents[appEvents.find(appXdgSurface, 0)].word(), 40, 20)
+  wm.exchange(host)
+  discard wm.collect()
+  wm.request(wmNode, 2) # place_top
+  wm.request(managerId, wmRenderFinish)
+  wm.exchange(host)
+  app.exchange(host)
+
 suite "river-window-management-v1":
   test "only the attached window manager sees the globals, and only one manages":
     withDisplay(host, path):
@@ -327,3 +350,101 @@ suite "river-window-management-v1":
       events = next.collect()
       check events.find(adopted, 0) >= 0 # closed
       check events[^1].id == managerId and events[^1].opcode == wmManageStart
+
+  test "a layer surface that asks for the keyboard takes it from the managed window":
+    withDisplay(host, path):
+      host.initializeSeat()
+      let wm = host.connectManager()
+      defer:
+        wm.close()
+      let (_, seat) = wm.bindManager(host)
+      wm.request(bindingsId, 1, [seat, bindingId, 0x31'u32, 64'u32]) # Super+1
+      wm.request(bindingId, 2) # enable
+      wm.finishSequences(host)
+      let app = connectClient(path)
+      defer:
+        app.close()
+      let window = wm.showWindow(app, host, seat)
+      check app.collect(appKeyboard).find(appKeyboard, 1) >= 0 # enter
+
+      # A popup on the overlay layer, keyboard on demand (as a Start menu).
+      const
+        menuCompositor = 3'u32
+        menuShell = 4'u32
+        menuSeat = 5'u32
+        menuKeyboard = 6'u32
+        menuPixels = 7'u32
+        menuViewporter = 8'u32
+        menuSurface = 9'u32
+        menuLayer = 10'u32
+        menuViewport = 11'u32
+        menuBuffer = 12'u32
+      let menu = connectClient(path)
+      defer:
+        menu.close()
+      let globals = menu.discover(host)
+      menu.bindGlobal(globals.globalId("wl_compositor"), "wl_compositor", menuCompositor, 6)
+      menu.bindGlobal(
+        globals.globalId("zwlr_layer_shell_v1"), "zwlr_layer_shell_v1", menuShell, 4
+      )
+      menu.bindGlobal(globals.globalId("wl_seat"), "wl_seat", menuSeat, 5)
+      menu.request(menuSeat, 1, [menuKeyboard])
+      menu.bindGlobal(
+        globals.globalId("wp_single_pixel_buffer_manager_v1"),
+        "wp_single_pixel_buffer_manager_v1", menuPixels,
+      )
+      menu.bindGlobal(globals.globalId("wp_viewporter"), "wp_viewporter", menuViewporter)
+      menu.request(menuCompositor, 0, [menuSurface])
+      var layer = initWireMessage(menuShell, 0)
+      layer.addUint(menuLayer)
+      layer.addUint(menuSurface)
+      layer.addUint(0)
+      layer.addUint(3) # overlay
+      layer.addString("menu")
+      layer.finishMessage()
+      menu.enqueue(layer.bytes)
+      menu.request(menuLayer, 0, [10'u32, 10'u32]) # set_size
+      menu.request(menuLayer, 1, [2'u32 or 4'u32]) # set_anchor: bottom, left
+      menu.request(menuLayer, 4, [2'u32]) # set_keyboard_interactivity: on demand
+      menu.request(menuSurface, 6)
+      menu.exchange(host)
+      var events = menu.collect(menuKeyboard)
+      let configure = events.find(menuLayer, 0)
+      check configure >= 0
+      menu.request(menuLayer, 6, [events[configure].word()]) # ack_configure
+      menu.request(menuViewporter, 1, [menuViewport, menuSurface])
+      menu.request(menuViewport, 2, [10'u32, 10'u32])
+      menu.request(menuPixels, 1, [menuBuffer, 0xffff_ffff'u32, 0, 0, 0xffff_ffff'u32])
+      menu.request(menuSurface, 1, [menuBuffer, 0, 0])
+      menu.request(menuSurface, 6)
+      menu.exchange(host)
+      host.step(0)
+      menu.exchange(host)
+      check menu.collect(menuKeyboard).find(menuKeyboard, 1) >= 0 # enter
+      app.exchange(host)
+      check app.collect(appKeyboard).find(appKeyboard, 2) >= 0 # leave
+
+      # The manager focusing the same window again leaves the keyboard alone.
+      host.sendInput(InputEvent(kind: keyboardModifiers, depressed: 64))
+      host.sendInput(
+        InputEvent(kind: keyboardKey, code: 2, state: 1, keysym: 0x21, baseKeysym: 0x31)
+      )
+      host.sendInput(InputEvent(kind: keyboardKey, code: 2, state: 0))
+      host.sendInput(InputEvent(kind: keyboardModifiers))
+      wm.exchange(host)
+      let started = wm.collect() # (one call: Nimony evaluates a call before [^1] twice)
+      check started.len > 0 and started[^1].opcode == wmManageStart
+      wm.request(seat, 1, [window]) # focus_window
+      wm.finishSequences(host)
+      app.exchange(host)
+      check app.collect(appKeyboard).find(appKeyboard, 1) < 0
+      menu.exchange(host)
+      check menu.collect(menuKeyboard).find(menuKeyboard, 2) < 0
+
+      # When the popup goes, the keyboard goes back to the manager's window.
+      menu.request(menuSurface, 1, [0'u32, 0, 0]) # attach no buffer: unmap
+      menu.request(menuSurface, 6)
+      menu.exchange(host)
+      host.step(0)
+      app.exchange(host)
+      check app.collect(appKeyboard).find(appKeyboard, 1) >= 0 # enter
