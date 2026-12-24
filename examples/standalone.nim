@@ -58,6 +58,9 @@ type
     gestureCancelled {.importc: "gesture_cancelled".}: uint32
     gestureScale {.importc: "gesture_scale".}: int32
     gestureRotation {.importc: "gesture_rotation".}: int32
+    keysym: uint32
+    baseKeysym {.importc: "base_keysym".}: uint32
+
 
   NativePresentation {.
     importc: "struct lame_presentation_sample", header: "kms/session.h"
@@ -76,8 +79,10 @@ type
     card, mode, socket, outputControl: string
     vncSocket, windowManagerSocket, screenshotPanelHelper: string
     clipboardManager, sessionLocker, inputMethod, captureHelper, portalGrim: string
+    riverManager: string
     connectors, devices, clipboardArgs, lockerArgs, inputMethodArgs, captureArgs:
       seq[string]
+    riverArgs: seq[string]
     lockOnStart, portalNative, screenCast: bool
     scale: uint32
     lockIdleSeconds: int
@@ -252,7 +257,8 @@ const usage =
   "[--capture-helper absolute-path] [--capture-arg argument] " &
   "[--screenshot-portal-native | --screenshot-portal absolute-grim-path] " &
   "[--screencast-portal] " & "[--screenshot-panel-helper absolute-path] " &
-  "[--vnc-socket absolute-path] " & "[--window-manager-socket absolute-path]"
+  "[--vnc-socket absolute-path] " & "[--window-manager-socket absolute-path] " &
+  "[--river-window-manager absolute-path] [--river-arg argument]"
 
 const screenshotPortalBuild =
   "Build with -d:lameScreenshotPortal, Gio, and libpng to enable the screenshot portal."
@@ -359,6 +365,12 @@ proc configuration(): Configuration {.lameRaises.} =
       result.sessionLocker = value
     of "--locker-arg":
       result.lockerArgs.add(value)
+    of "--river-window-manager":
+      if result.riverManager.len != 0 or value.len == 0 or value[0] != '/':
+        failWire("Specify one absolute River window manager path.")
+      result.riverManager = value
+    of "--river-arg":
+      result.riverArgs.add(value)
     of "--capture-helper":
       if result.captureHelper.len != 0 or value.len == 0 or value[0] != '/':
         failWire("Specify one absolute capture helper executable path.")
@@ -444,6 +456,10 @@ proc configuration(): Configuration {.lameRaises.} =
     result.lockerArgs.len != 0 or result.lockOnStart
   ):
     failWire("Locker arguments and --lock-on-start require a session locker.")
+  if result.riverManager.len == 0 and result.riverArgs.len != 0:
+    failWire("River arguments require a River window manager.")
+  if result.riverManager.len != 0 and result.windowManagerSocket.len != 0:
+    failWire("Choose a River window manager or a window manager socket, not both.")
   if result.socket.len == 0:
     let runtime = getEnv("XDG_RUNTIME_DIR")
     if runtime.len == 0:
@@ -633,8 +649,10 @@ proc dispatchInput(
     elif event.kind == keyEvent:
       route(
         InputEvent(
-          kind: keyboardKey, time: event.time, code: event.code, state: event.state
+          kind: keyboardKey, time: event.time, code: event.code, state: event.state,
+          keysym: event.keysym, baseKeysym: event.baseKeysym,
         )
+
       )
       let modifiers = [event.depressed, event.latched, event.locked, event.group]
       if modifiers != input.modifiers:
@@ -840,6 +858,13 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
     display.attachInputMethod(
       inputMethod.launch(config.inputMethod, socketPath, config.inputMethodArgs)
     )
+  var riverManager = WaylandHelper()
+  defer:
+    riverManager.terminate()
+  if config.riverManager.len != 0:
+    display.attachWindowManager(
+      riverManager.launch(config.riverManager, socketPath, config.riverArgs)
+    )
   var locker = WaylandHelper()
   defer:
     locker.terminate()
@@ -939,6 +964,11 @@ proc serve(session: ptr Session, config: Configuration) {.lameRaises.} =
       stderr.writeLine("Input method exited")
     if locker.reap():
       stderr.writeLine("Session locker exited")
+    if riverManager.reap():
+      stderr.writeLine("River window manager exited")
+    if display.windowManagerExitRequested():
+      break
+
     if captureHelper.reap():
       stderr.writeLine("Capture helper exited")
     if volatileLoad(addr lockRequested) != Sig_atomic(0):

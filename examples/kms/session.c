@@ -1195,7 +1195,16 @@ static int keyboard_event(struct lame_session *session, struct libinput_event_ke
   result->time = libinput_event_keyboard_get_time(event);
   result->code = libinput_event_keyboard_get_key(event);
   struct xkb_state *keyboard = session->keyboard;
-  xkb_state_update_key(keyboard, result->code + 8, result->state ? XKB_KEY_DOWN : XKB_KEY_UP);
+  xkb_keycode_t keycode = result->code + 8;
+  result->keysym = xkb_state_key_get_one_sym(keyboard, keycode);
+  xkb_layout_index_t layout = xkb_state_key_get_layout(keyboard, keycode);
+  const xkb_keysym_t *syms = NULL;
+  if (layout != XKB_LAYOUT_INVALID &&
+      xkb_keymap_key_get_syms_by_level(xkb_state_get_keymap(keyboard), keycode, layout, 0,
+                                       &syms) == 1)
+    result->base_keysym = syms[0];
+  xkb_state_update_key(keyboard, keycode, result->state ? XKB_KEY_DOWN : XKB_KEY_UP);
+
   result->depressed = xkb_state_serialize_mods(keyboard, XKB_STATE_MODS_DEPRESSED);
   result->latched = xkb_state_serialize_mods(keyboard, XKB_STATE_MODS_LATCHED);
   result->locked = xkb_state_serialize_mods(keyboard, XKB_STATE_MODS_LOCKED);

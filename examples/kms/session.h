@@ -37,7 +37,11 @@ struct lame_input_event {
   uint32_t depressed, latched, locked, group;
   uint32_t gesture_kind, gesture_phase, gesture_fingers, gesture_cancelled;
   int32_t gesture_scale, gesture_rotation;
+  /* Key events: the XKB keysym for the state before the key, and the
+   * keysym of its first shift level in the same layout. Zero when none. */
+  uint32_t keysym, base_keysym;
 };
+
 
 struct lame_session *lame_session_create(const char *card, const char *connector,
                                          const char *mode);

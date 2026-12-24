@@ -175,7 +175,7 @@ proc refreshPointer(scene: Scene, seat: Seat, clients: openArray[Client]) =
     seat.buttonSerial = 0
   var target =
     if not seat.hostGrab and seat.pointerInside and seat.windowGrab.target == nil and
-        seat.drag == nil:
+        seat.drag == nil and not seat.managerOp:
       if seat.buttons.len > 0 and previousActive and not seat.discardDragButtons:
         previous
       else:
@@ -233,7 +233,8 @@ proc clearVirtualKeyboard*(scene: Scene, seat: Seat, clients: openArray[Client])
 
 proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   let active = not seat.hostGrab and seat.keyboardInside and seat.keymap().fd >= 0
-  if active and not scene.sessionLocked and not seat.selected.canFocusKeyboard():
+  if active and not scene.sessionLocked and not scene.externalManager and
+      not seat.selected.canFocusKeyboard():
     let pointer = seat.pointerFocus.keyboardLayer()
     if pointer.canFocusKeyboard() and pointer.rootLayer().band == windowBand:
       seat.selected = pointer
@@ -249,7 +250,10 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
     target =
       if scene.visibleOnOutput(seat.lockSelected): seat.lockSelected else: exclusive
   elif active:
-    target = seat.selected
+    # An external window manager chooses the focus; nothing takes its place.
+    target =
+      if scene.externalManager and not seat.selected.canFocusKeyboard(): nil
+      else: seat.selected
     if exclusive != nil:
       target = exclusive
     else:
@@ -272,7 +276,8 @@ proc refreshKeyboard(scene: Scene, seat: Seat, clients: openArray[Client]) =
   seat.keyboardFocus = target
   let serial = seat.nextSerial()
   clients.deliver(previous, InputEvent(kind: keyboardLeave), serial)
-  if scene.manageWindows and previous.rootLayer() != target.rootLayer():
+  if (scene.manageWindows or scene.externalManager) and
+      previous.rootLayer() != target.rootLayer():
     clients.updateActivation(previous, false)
     clients.updateActivation(target, true)
   if target != nil:
@@ -353,7 +358,8 @@ func modifierHeld(seat: Seat, left, right: uint32): bool =
 proc switchWindow(
     scene: Scene, seat: Seat, clients: openArray[Client], event: InputEvent
 ): bool =
-  if scene.sessionLocked or not scene.manageWindows or event.code != 15: # KEY_TAB
+  if scene.sessionLocked or not scene.manageWindows or scene.externalManager or
+      event.code != 15: # KEY_TAB
     return false
   if scene.exclusiveKeyboardLayer() != nil:
     seat.switchingWindow = false
@@ -397,6 +403,10 @@ proc pointerButton(
     scene: Scene, seat: Seat, clients: openArray[Client], event: InputEvent
 ) =
   let target = seat.pointerFocus
+  if scene.externalManager and seat.drag == nil and
+      clients.riverButton(seat, event, target):
+    refreshPointer(scene, seat, clients)
+    return
   let changingWindow = seat.windowGrab.target != nil
   if seat.popupGrabs.len > 0 and target == nil and event.state == 1:
     dismissPopups(clients, seat)
@@ -425,7 +435,7 @@ proc pointerButton(
       break
   if event.state == 1 and index < 0:
     seat.buttons.add(event.code)
-    if not changingWindow and not seat.discardDragButtons:
+    if not changingWindow and not seat.discardDragButtons and not scene.externalManager:
       if scene.manageWindows:
         scene.raiseWindow(target)
       let candidate = target.keyboardLayer()
@@ -513,6 +523,8 @@ proc routeInput*(
     seat.pointerY = position[1]
     if seat.windowGrab.target != nil:
       clients.updateGrab(seat, false)
+    if seat.managerOp:
+      clients.riverMotion(seat)
     let previousDragTarget: Layer = if seat.drag == nil: nil else: seat.drag.target
     refreshDrag(scene, seat, clients)
     refreshPointer(scene, seat, clients)
@@ -594,6 +606,9 @@ proc routeInput*(
       elif seat.drag != nil and event.code == KeyEscape and event.state == 1:
         seat.finishDrag(clients, false)
         refreshPointer(scene, seat, clients)
+      elif seat.drag == nil and scene.externalManager and
+          clients.riverKey(seat, event):
+        discard
       elif seat.drag != nil or not switchWindow(scene, seat, clients, event):
         # A press already sent to the focused client needs its matching release.
         if event.state == 0 and seat.keys.trackKey(event.code, 0):

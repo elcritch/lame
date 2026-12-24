@@ -131,6 +131,16 @@ type
     inputMethodPopupSurface = "zwp_input_popup_surface_v2"
     virtualKeyboardManager = "zwp_virtual_keyboard_manager_v1"
     virtualKeyboard = "zwp_virtual_keyboard_v1"
+    riverWindowManager = "river_window_manager_v1"
+    riverWindow = "river_window_v1"
+    riverDecoration = "river_decoration_v1"
+    riverShellSurface = "river_shell_surface_v1"
+    riverNode = "river_node_v1"
+    riverOutput = "river_output_v1"
+    riverSeat = "river_seat_v1"
+    riverPointerBinding = "river_pointer_binding_v1"
+    riverXkbBindings = "river_xkb_bindings_v1"
+    riverXkbBinding = "river_xkb_binding_v1"
 
   SurfaceRole = enum
     noRole
@@ -142,6 +152,7 @@ type
     layerShellRole
     sessionLockRole
     inputPopupRole
+    riverShellRole
 
   SizeLimits = object
     minWidth, minHeight, maxWidth, maxHeight: int32
@@ -310,6 +321,8 @@ type
       popupOutputBounds: Rect
       dismissed: bool
       grabSerial: uint32
+      riverManaged: RiverWindow
+      toplevelClient: Client
     of xdgDecoration:
       decoratedToplevel: Resource
       sentDecoration: bool
@@ -324,6 +337,19 @@ type
     of shortcutInhibitor:
       inhibitedSurface: Resource
       shortcutsActive: bool
+    of riverWindow:
+      riverWindowState: RiverWindow
+    of riverShellSurface:
+      riverShellState: RiverShell
+    of riverNode:
+      nodeWindow: RiverWindow
+      nodeShell: RiverShell
+    of riverOutput:
+      riverOutputTarget: DisplayOutput
+      riverOutputBounds: Rect
+      riverOutputRemoved: bool
+    of riverPointerBinding, riverXkbBinding:
+      riverBinding: RiverBinding
     else:
       discard
 
@@ -333,12 +359,85 @@ type
     roles: Table[uint64, Resource]
     exports: Table[string, Resource]
     suspensionChanged*: bool
+    river: RiverManager ## The River window manager, when one is bound.
+
+  RiverPhase = enum
+    riverIdle ## Waiting for state worth a manage sequence.
+    riverManaging ## manage_start sent, waiting for manage_finish.
+    riverConfiguring ## Windows were configured, waiting for their commits.
+    riverRendering ## render_start sent, waiting for render_finish.
+
+  RiverWindow = ref object
+    ## An xdg_toplevel as the River window manager sees it.
+    role: Resource
+    owner: Client
+    objectId, nodeId: uint32
+    announced, closed, displayed: bool
+    titleSent, appIdSent, limitsSent, decorationSent: bool
+    sentTitle, sentAppId: string
+    sentParent: RiverWindow
+    sentLimits: SizeLimits
+    sentDecoration: uint32
+    sentWidth, sentHeight: int32
+    proposedWidth, proposedHeight: int32
+    proposed, configurePending, awaitingCommit, closeRequested: bool
+    serverSide, resizing, informedFullscreen, informedMaximized: bool
+    tiledEdges: uint32
+    fullscreenOutput: DisplayOutput
+    fullscreenChanged: bool
+    x, y: int64
+    positioned, hidden: bool
+    borderEdges: uint32
+    borderWidth: int32
+    borderColor, borderDrawn: uint32
+    borders: array[4, Layer]
+
+
+  RiverShell = ref object
+    ## A surface of the window manager's own, such as its bar.
+    core: Resource
+    objectId, nodeId: uint32
+    x, y: int64
+    positioned, displayed: bool
+
+  RiverBinding = ref object
+    objectId: uint32
+    pointer, enabled, down: bool
+    trigger, modifiers: uint32 ## A keysym or a pointer button, and its modifiers.
+    code: uint32 ## The key or button that pressed it.
+
+  RiverStackOp = object
+    node, other: Resource
+    above: bool
+
+  RiverManager = ref object
+    ## River window management for one display: one manager client at a time.
+    client: Client
+    managerId, seatId: uint32
+    phase: RiverPhase
+    dirty, renderDirty, lockedSent: bool
+    deadline: MonoTime
+    windows: seq[RiverWindow]
+    shells: seq[RiverShell]
+    outputs: seq[Resource]
+    bindings: seq[RiverBinding]
+    events: seq[WireMessage]
+    stackOps: seq[RiverStackOp]
+    focusChanged: bool
+    focusWindow: RiverWindow
+    focusShell: RiverShell
+    pointerWindow: RiverWindow
+    pointerSent: bool
+    sentPointerX, sentPointerY: int32
+    opStart, opEnd, opDeltaQueued: bool
+    exitRequested: bool
 
   ClientCapability* = enum
     sessionLockerCapability
     dataControlCapability
     outputCaptureCapability
     inputMethodCapability
+    windowManagerCapability ## May bind river_window_manager_v1.
 
   BufferCopy = object
     source: Resource
@@ -400,7 +499,7 @@ const
     pointerConstraints, xdgExporter, xdgImporter, layerShell, pointerGestures,
     textInputManager, sessionLockManager, dataControlManager,
     outputCaptureSourceManager, imageCopyCaptureManager, inputMethodManager,
-    virtualKeyboardManager,
+    virtualKeyboardManager, riverWindowManager, riverXkbBindings,
   ]
   LockInvalidDestroy = 0'u32
   LockInvalidUnlock = 1'u32
@@ -468,6 +567,24 @@ const
   maxDisplayDmaBufPlanes = 256
   maxObjects = 4096
   requestsPerStep = 32
+  RiverSequenceOrder = 0'u32
+  RiverRoleError = 1'u32
+  RiverNodeExists = 0'u32
+  RiverInvalidDimensions = 1'u32
+  RiverInvalidBorder = 2'u32
+  RiverShellNodeExists = 0'u32
+  RiverEdgeTop = 1'u32
+  RiverEdgeBottom = 2'u32
+  RiverEdgeLeft = 4'u32
+  RiverEdgeRight = 8'u32
+  RiverOnlyClientSide = 0'u32
+  RiverNoPreference = 3'u32
+  RiverModifierMask = 0xed'u32 ## Shift, Ctrl, Mod1, Mod3, Mod4 and Mod5.
+  RiverConfigureTimeoutMs = 200
+  XdgStateTiledLeft = 5'u32
+  XdgStateTiledRight = 6'u32
+  XdgStateTiledTop = 7'u32
+  XdgStateTiledBottom = 8'u32
 
 proc fail(objectId, code: uint32, message: string) {.lameRaises, noreturn.} =
   when defined(nimony):
@@ -667,6 +784,10 @@ func advertises(c: Client, kind: Kind): bool =
     c.scene.idleNotificationsEnabled
   of sessionLockManager:
     sessionLockerCapability in c.capabilities
+  of riverWindowManager:
+    windowManagerCapability in c.capabilities
+  of riverXkbBindings:
+    windowManagerCapability in c.capabilities and c.seat != nil
   of cursorShapeManager:
     c.seat != nil and c.scene.cursorShapeVersion != 0
   else:
@@ -694,6 +815,8 @@ func globalVersion(c: Client, kind: Kind): uint32 =
     if c.scene.renderer.dmaBuf.tableFd >= 0: 5'u32 else: 3'u32
   of presentationManager:
     2'u32
+  of riverWindowManager:
+    4'u32
   else:
     1'u32
 
@@ -781,6 +904,16 @@ proc syncSurfaceOutput(c: Client, core, bound: Resource) {.lameRaises.} =
     c.send encodeWlSurfaceLeave(core.id, bound.id)
     core.enteredOutputs.delete(entered)
 
+# River window management, defined in river.nim.
+proc holdRiverConfigure(c: Client, role: Resource): bool {.raises: [].}
+proc releaseRiverWindow(c: Client, role: Resource) {.raises: [].}
+proc riverCommitted(role: Resource) {.raises: [].}
+proc bindRiverManager(c: Client, bound: Resource) {.lameRaises.}
+proc releaseRiver(registry: ToplevelRegistry) {.raises: [].}
+proc forwardRiverRequest(
+  c: Client, role: Resource, name: string, packet: IncomingMessage
+) {.lameRaises.}
+
 proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRaises.} =
   let request = decodeWlRegistryBind(packet.bytes, packet.fds)
   let isOutput = request.name >= FirstOutputId and request.name <= c.scene.lastOutputId
@@ -838,6 +971,8 @@ proc bindGlobal(c: Client, packet: IncomingMessage, resource: Resource) {.lameRa
       c.send encodeWlSeatName(id, "seat0")
   of idleInhibitManager:
     bound.idleManagerActive = c.scene.enableIdleInhibit
+  of riverWindowManager:
+    c.bindRiverManager(bound)
   else:
     discard
 
@@ -865,7 +1000,7 @@ func windowGeometry(c: Client, core: Resource): Rect =
 
 proc applyGeometry(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
   if core.layer != nil and core.layer.mapped:
-    if core.role in {layerShellRole, sessionLockRole}:
+    if core.role in {layerShellRole, sessionLockRole, riverShellRole}:
       let layer = core.layer
       if layer.lockOutput != nil:
         layer.bounds.x = layer.lockOutput.x
@@ -897,6 +1032,8 @@ proc applyGeometry(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
       else:
         WindowConfigure()
     let layer = core.layer
+    if configured.acknowledged and core.role == toplevelRole:
+      riverCommitted(c.objects.getOrDefault(core.roleId))
     if configured.acknowledged and
         configured.positionGeneration == layer.positionGeneration:
       let fixedOutput =
@@ -941,10 +1078,15 @@ proc applyGeometry(c: Client, core: Resource, ownCommit: bool) {.lameRaises.} =
     if configured.width > 0 and configured.mode == windowed and not configured.resizing and
         configured.positionGeneration == layer.positionGeneration:
       let role = c.objects.getOrDefault(core.roleId)
-      if role != nil and role.kind == xdgToplevel and not role.window.resizing:
+      # A window manager's proposal lasts until it proposes again.
+      if role != nil and role.kind == xdgToplevel and not role.window.resizing and
+          role.riverManaged == nil:
         role.window = WindowConfigure(activated: role.window.activated)
 
 proc activateWindow(c: Client, core: Resource) =
+  if c.scene.externalManager:
+    core.activateOnMap = false
+    return
   if core.layer != nil and core.layer.mapped:
     c.scene.restore(core.layer)
     c.scene.raiseWindow(core.layer)
@@ -983,6 +1125,14 @@ proc showSurface(
         core.layer.fixedOutputId = desktop.output.id
         let bounds = desktop.placement.bounds
         c.scene.moveWindow(core.layer, bounds.x, bounds.y)
+    elif core.role == riverShellRole:
+      let shell = c.objects.getOrDefault(core.roleId)
+      core.layer.managerHidden = shell == nil or not shell.riverShellState.displayed
+    elif core.role == toplevelRole and
+        c.objects.getOrDefault(core.roleId).riverManaged != nil:
+      let window = c.objects.getOrDefault(core.roleId).riverManaged
+      core.layer.xdgToplevel = true
+      core.layer.managerHidden = window.hidden or not window.displayed
     elif core.role == toplevelRole:
       core.layer.xdgToplevel = true
       let role = c.objects.getOrDefault(core.roleId)
@@ -1396,6 +1546,7 @@ proc revokeExport(c: Client, exported: Resource) =
   exported.exportedToplevel = nil
 
 proc forgetToplevel(c: Client, role: Resource) =
+  c.releaseRiverWindow(role)
   if role.toplevelKey != 0:
     while role.exportedHandles.len != 0:
       c.revokeExport(c.toplevels.exports.getOrDefault(role.exportedHandles[^1]))
@@ -1651,12 +1802,15 @@ proc sendToplevelConfigure(
     let decoration = c.objects.getOrDefault(role.decorationId)
     if configureDecoration or not decoration.sentDecoration or
         core.mapping.needsConfigure:
-      c.send encodeZxdgToplevelDecorationV1Configure(
-        decoration.id, DecorationClientSide
-      )
+      let mode =
+        if role.riverManaged != nil and role.riverManaged.serverSide:
+          DecorationServerSide
+        else:
+          DecorationClientSide
+      c.send encodeZxdgToplevelDecorationV1Configure(decoration.id, mode)
       decoration.sentDecoration = true
   let window = role.window
-  var states = default(array[16, byte])
+  var states = default(array[32, byte])
   var count = 0
   if window.mode != windowed:
     let state = if window.mode == maximized: XdgStateMaximized else: XdgStateFullscreen
@@ -1674,6 +1828,15 @@ proc sendToplevelConfigure(
     let state = XdgStateSuspended
     copyMem(addr states[count], addr state, sizeof(state))
     count += sizeof(state)
+  if role.version >= 2 and role.riverManaged != nil:
+    let edges = role.riverManaged.tiledEdges
+    for (edge, state) in [
+      (RiverEdgeLeft, XdgStateTiledLeft), (RiverEdgeRight, XdgStateTiledRight),
+      (RiverEdgeTop, XdgStateTiledTop), (RiverEdgeBottom, XdgStateTiledBottom),
+    ]:
+      if (edges and edge) != 0:
+        copyMem(addr states[count], addr state, sizeof(state))
+        count += sizeof(state)
   c.send encodeXdgToplevelConfigure(
     role.id, window.width, window.height, states.toOpenArray(0, count - 1)
   )
@@ -1932,6 +2095,8 @@ proc commitSurface(
     c.commitLayerState(resource, c.lookup(resource.roleId))
   if resource.role == sessionLockRole and resource.roleId != 0:
     c.commitLockState(resource, c.lookup(resource.roleId))
+  if resource.role == riverShellRole and resource.roleId != 0 and resource.attaching:
+    resource.mapping.commitBuffer(resource.pendingBuffer != nil)
   if resource.xdgSurfaceId != 0:
     if resource.roleId == 0:
       fail(resource.xdgSurfaceId, XdgNotConstructed, "xdg_surface has no role object")
@@ -1942,7 +2107,8 @@ proc commitSurface(
         role.commitSizeLimits()
       if resource.mapping.needsConfigure:
         if popup == nil:
-          c.sendToplevelConfigure(role)
+          if not c.holdRiverConfigure(role):
+            c.sendToplevelConfigure(role)
         else:
           c.sendPopupConfigure(popup)
       elif resource.attaching:
@@ -1953,6 +2119,7 @@ proc commitSurface(
               c.dismissPopup(popup)
               resource.attaching = true
             else:
+              c.releaseRiverWindow(role)
               c.unmap(resource)
               c.syncSuspension()
               role.title = ""
@@ -2225,6 +2392,7 @@ proc handleXdgSurface(
       fail(resource.id, XdgAlreadyConstructed, "xdg_surface already has a role")
     let toplevel = c.register(req.id, xdgToplevel, resource.version)
     toplevel.shellSurface = resource
+    toplevel.toplevelClient = c
     inc c.toplevels.nextKey
     toplevel.toplevelKey = c.toplevels.nextKey
     c.toplevels.roles[toplevel.toplevelKey] = toplevel
@@ -2311,6 +2479,12 @@ proc startWindowGrab(
 proc handleXdgToplevel(
     c: Client, resource: Resource, name: string, packet: IncomingMessage
 ) {.lameRaises.} =
+  if resource.riverManaged != nil and name in [
+    "set_maximized", "unset_maximized", "set_fullscreen", "unset_fullscreen",
+    "set_minimized", "move", "resize", "show_window_menu",
+  ]:
+    c.forwardRiverRequest(resource, name, packet)
+    return
   case name
   of "destroy":
     discard packet.decode(decodeXdgToplevelDestroy)
@@ -2562,6 +2736,8 @@ proc clearDmaBufPlanes(c: Client, params: DmaBufParams) =
   c.scene.pendingDmaBufPlanes -= closed
 
 proc clearOwnedResources(c: Client) =
+  if c.toplevels.river != nil and c.toplevels.river.client == c:
+    c.toplevels.releaseRiver()
   if c.activeLock != nil:
     c.activeLock = nil
     c.scene.lockClient = 0
@@ -5644,6 +5820,8 @@ proc handleLayerSurface(
     c.desktopRoles.removeDevice(role.id)
     c.retire(role.id)
 
+include ./river
+
 proc dispatch(
     c: Client,
     resource: Resource,
@@ -5997,6 +6175,24 @@ proc dispatch(
       if entered >= 0:
         core.enteredOutputs.delete(entered)
     c.retire(resource.id)
+  of riverWindowManager:
+    c.handleRiverWindowManager(resource, name, packet)
+  of riverWindow:
+    c.handleRiverWindow(resource, name, packet)
+  of riverDecoration:
+    c.handleRiverDecoration(resource, name, packet)
+  of riverShellSurface:
+    c.handleRiverShellSurface(resource, name, packet)
+  of riverNode:
+    c.handleRiverNode(resource, name, packet)
+  of riverOutput:
+    c.handleRiverOutput(resource, name, packet)
+  of riverSeat:
+    c.handleRiverSeat(resource, name, packet)
+  of riverPointerBinding, riverXkbBinding:
+    c.handleRiverBinding(resource, name, packet)
+  of riverXkbBindings:
+    c.handleRiverXkbBindings(resource, name, packet)
   of callback, presentationFeedback:
     fail(resource.id, 1, "no requests at the bound version of " & $resource.kind)
 
