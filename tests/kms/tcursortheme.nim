@@ -1,4 +1,5 @@
-## Exercise a headless libXcursor load using ordinary cursor theme files.
+## Exercise a headless Xcursor theme load (libXcursor, or LAME's own reader with
+## -d:lameNoXcursor) using ordinary cursor theme files.
 
 import std/[assertions, envvars, os, syncio]
 import ../../examples/kms/cursortheme

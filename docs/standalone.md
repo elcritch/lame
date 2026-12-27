@@ -16,6 +16,13 @@ nimony c -d:release --path:src --nimcache:build/nimony-kms-cache \
   -o:build/lame-standalone examples/standalone.nim
 ```
 
+To build without libXcursor (and so without any X11 library), add
+`-d:lameNoXcursor` and leave `xcursor` out of both `pkg-config` lists. LAME
+then reads the Xcursor theme files itself, searching `XCURSOR_PATH` (or
+`~/.local/share/icons`, `~/.icons`, `/usr/share/icons` and `/usr/share/pixmaps`)
+and following each theme's `Inherits` line, as libXcursor does. Without a
+theme it draws a built-in arrow.
+
 Start LAME from a seat that can acquire the DRM card. Substitute your own
 card and evdev device paths. Give each mouse and keyboard its own `--input`
 argument. Set `LIBSEAT_BACKEND=seatd` if you use seatd.

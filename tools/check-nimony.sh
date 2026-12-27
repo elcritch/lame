@@ -122,6 +122,9 @@ fi
 printf '\nLoading cursor theme fixtures\n'
 "$nimony" c -r --path:src --nimcache:"$build/cache" --outdir:"$build" \
   --passC:"$kms_cflags" --passL:"$kms_libs" tests/kms/tcursortheme.nim
+printf '\nLoading cursor theme fixtures without libXcursor\n'
+"$nimony" c -r -d:lameNoXcursor --path:src --nimcache:"$build/cache-noxcursor" --outdir:"$build/noxcursor" \
+  tests/kms/tcursortheme.nim
 
 printf '\nRunning the KMS lifecycle test\n'
 # pkg-config emits separate compiler and linker arguments.
