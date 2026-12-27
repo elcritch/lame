@@ -75,6 +75,7 @@ type
     dragIcon: bool
     lockOutput*: DisplayOutput
     xdgToplevel*: bool
+    managerHidden*: bool ## Hidden by an external window manager.
 
   CursorTexture = object
     layer: Layer
@@ -109,6 +110,7 @@ type
     damage: Rect
     outputCaptureEpoch*, outputCaptureSequence*: uint64
     manageWindows*, enableIdleInhibit*, idleNotificationsEnabled*: bool
+    externalManager*: bool ## A window manager client places, stacks and focuses windows.
     presentationEnabled*: bool
     relativePointerEnabled*, pointerConstraintsEnabled*, textInputEnabled*: bool
     pointerGesturesVersion*: uint32
@@ -180,7 +182,7 @@ func rootLayer*(layer: Layer): Layer =
   if layer != nil and layer.toplevel != nil: layer.toplevel else: layer
 
 func visible*(layer: Layer): bool =
-  if layer == nil or not layer.mapped:
+  if layer == nil or not layer.mapped or layer.rootLayer().managerHidden:
     return false
   var window = layer.rootLayer()
   while window != nil:
@@ -506,7 +508,8 @@ proc show*(
     if dragIcon:
       scene.dragLayers.add(layer)
     else:
-      if scene.manageWindows and band == windowBand and layer.lockOutput == nil:
+      if scene.manageWindows and not scene.externalManager and band == windowBand and
+          layer.lockOutput == nil:
         let area = scene.workArea()
         layer.bounds.x =
           area.x + min(int64(scene.nextWindow * 48), max(0'i64, area.width - 48))
@@ -592,6 +595,42 @@ proc raiseWindow*(scene: Scene, layer: Layer) =
   scene.layers = ordered
   scene.markChanged()
 
+proc placeRoot*(scene: Scene, root, other: Layer, above: bool) =
+  ## Moves a root layer with its popups and subsurfaces within the window band:
+  ## directly above or below `other`'s, or to the top or bottom of the band when
+  ## `other` is nil. Transient links are ignored; the caller orders dialogs.
+  if root == nil or root.band != windowBand or root == other or
+      (other != nil and other.band != windowBand):
+    return
+  var ordered, moved: seq[Layer] = @[]
+  for i in 0 ..< scene.layers.len:
+    let layer = scene.layers[i]
+    if layer.rootLayer() == root:
+      moved.add(layer)
+    else:
+      ordered.add(layer)
+  if moved.len == 0:
+    return
+  var index = -1
+  if other == nil:
+    if above:
+      index = bandEnd(ordered, windowBand)
+    else:
+      index = bandEnd(ordered, LayerBand(ord(windowBand) - 1))
+  else:
+    for i in 0 ..< ordered.len:
+      if ordered[i].rootLayer() == other:
+        if index < 0 or above:
+          index = if above: i + 1 else: i
+        if not above:
+          break
+    if index < 0:
+      return
+  ordered.insertLayers(moved, index)
+  if ordered != scene.layers:
+    scene.layers = ordered
+    scene.markChanged()
+
 proc setLayerBand(scene: Scene, root: Layer, band: LayerBand) =
   if root.band != band:
     var ordered, moved: seq[Layer] = @[]
@@ -658,7 +697,7 @@ proc positionWindow*(scene: Scene, root: Layer, x, y: int64) =
     scene.moveWindow(root, left, top)
 
 proc repositionWindows*(scene: Scene) =
-  if scene.manageWindows and scene.outputs.len > 0:
+  if scene.manageWindows and not scene.externalManager and scene.outputs.len > 0:
     for i in 0 ..< scene.layers.len:
       let layer = scene.layers[i]
       if layer == layer.rootLayer() and layer.band == windowBand and

@@ -95,6 +95,9 @@ proc discover*(
       assert version == 2
     of "wp_cursor_shape_manager_v1":
       assert version in 1'u32 .. 2'u32
+    of "river_window_manager_v1":
+      assert version == 4
+
     else:
       assert version == 1
     result[iface] = name

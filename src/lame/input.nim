@@ -50,6 +50,9 @@ type
       motionTime*: uint32
     of pointerButton, keyboardKey:
       time*, code*, state*: uint32
+      keysym*, baseKeysym*: uint32
+        ## Optional XKB keysyms of a key, with the active modifiers and at the
+        ## base level, for window manager key bindings. Zero when unknown.
     of pointerAxis:
       axisTime*, axis*: uint32
       value*: WireFixed

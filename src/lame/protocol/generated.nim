@@ -1797,6 +1797,351 @@ const interfaces* = [
     ],
     events: @[
     ]),
+  InterfaceInfo(name: "river_window_manager_v1", version: 6,
+    requests: @[
+      MessageInfo(name: "stop", opcode: 0, since: 1),
+      MessageInfo(name: "destroy", opcode: 1, since: 1, isDestructor: true),
+      MessageInfo(name: "manage_finish", opcode: 2, since: 1),
+      MessageInfo(name: "manage_dirty", opcode: 3, since: 1),
+      MessageInfo(name: "render_finish", opcode: 4, since: 1),
+      MessageInfo(name: "get_shell_surface", opcode: 5, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "river_shell_surface_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+      MessageInfo(name: "exit_session", opcode: 6, since: 4),
+    ],
+    events: @[
+      MessageInfo(name: "unavailable", opcode: 0, since: 1),
+      MessageInfo(name: "finished", opcode: 1, since: 1),
+      MessageInfo(name: "manage_start", opcode: 2, since: 1),
+      MessageInfo(name: "render_start", opcode: 3, since: 1),
+      MessageInfo(name: "session_locked", opcode: 4, since: 1),
+      MessageInfo(name: "session_unlocked", opcode: 5, since: 1),
+      MessageInfo(name: "window", opcode: 6, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "river_window_v1"),
+      ]),
+      MessageInfo(name: "output", opcode: 7, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "river_output_v1"),
+      ]),
+      MessageInfo(name: "seat", opcode: 8, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "river_seat_v1"),
+      ]),
+    ]),
+  InterfaceInfo(name: "river_window_v1", version: 6,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "close", opcode: 1, since: 1),
+      MessageInfo(name: "get_node", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "river_node_v1"),
+      ]),
+      MessageInfo(name: "propose_dimensions", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+      ]),
+      MessageInfo(name: "hide", opcode: 4, since: 1),
+      MessageInfo(name: "show", opcode: 5, since: 1),
+      MessageInfo(name: "use_csd", opcode: 6, since: 1),
+      MessageInfo(name: "use_ssd", opcode: 7, since: 1),
+      MessageInfo(name: "set_borders", opcode: 8, since: 1, args: @[
+        ArgumentInfo(name: "edges", kind: akUint, enumName: "edges"),
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "r", kind: akUint),
+        ArgumentInfo(name: "g", kind: akUint),
+        ArgumentInfo(name: "b", kind: akUint),
+        ArgumentInfo(name: "a", kind: akUint),
+      ]),
+      MessageInfo(name: "set_tiled", opcode: 9, since: 1, args: @[
+        ArgumentInfo(name: "edges", kind: akUint, enumName: "edges"),
+      ]),
+      MessageInfo(name: "get_decoration_above", opcode: 10, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "river_decoration_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+      MessageInfo(name: "get_decoration_below", opcode: 11, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "river_decoration_v1"),
+        ArgumentInfo(name: "surface", kind: akObject, interfaceName: "wl_surface"),
+      ]),
+      MessageInfo(name: "inform_resize_start", opcode: 12, since: 1),
+      MessageInfo(name: "inform_resize_end", opcode: 13, since: 1),
+      MessageInfo(name: "set_capabilities", opcode: 14, since: 1, args: @[
+        ArgumentInfo(name: "caps", kind: akUint, enumName: "capabilities"),
+      ]),
+      MessageInfo(name: "inform_maximized", opcode: 15, since: 1),
+      MessageInfo(name: "inform_unmaximized", opcode: 16, since: 1),
+      MessageInfo(name: "inform_fullscreen", opcode: 17, since: 1),
+      MessageInfo(name: "inform_not_fullscreen", opcode: 18, since: 1),
+      MessageInfo(name: "fullscreen", opcode: 19, since: 1, args: @[
+        ArgumentInfo(name: "output", kind: akObject, interfaceName: "river_output_v1"),
+      ]),
+      MessageInfo(name: "exit_fullscreen", opcode: 20, since: 1),
+      MessageInfo(name: "set_clip_box", opcode: 21, since: 2, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+      ]),
+      MessageInfo(name: "set_content_clip_box", opcode: 22, since: 3, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+      ]),
+      MessageInfo(name: "set_dimension_bounds", opcode: 23, since: 4, args: @[
+        ArgumentInfo(name: "max_width", kind: akInt),
+        ArgumentInfo(name: "max_height", kind: akInt),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "closed", opcode: 0, since: 1),
+      MessageInfo(name: "dimensions_hint", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "min_width", kind: akInt),
+        ArgumentInfo(name: "min_height", kind: akInt),
+        ArgumentInfo(name: "max_width", kind: akInt),
+        ArgumentInfo(name: "max_height", kind: akInt),
+      ]),
+      MessageInfo(name: "dimensions", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+      ]),
+      MessageInfo(name: "app_id", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "app_id", kind: akString, nullable: true),
+      ]),
+      MessageInfo(name: "title", opcode: 4, since: 1, args: @[
+        ArgumentInfo(name: "title", kind: akString, nullable: true),
+      ]),
+      MessageInfo(name: "parent", opcode: 5, since: 1, args: @[
+        ArgumentInfo(name: "parent", kind: akObject, nullable: true, interfaceName: "river_window_v1"),
+      ]),
+      MessageInfo(name: "decoration_hint", opcode: 6, since: 1, args: @[
+        ArgumentInfo(name: "hint", kind: akUint, enumName: "decoration_hint"),
+      ]),
+      MessageInfo(name: "pointer_move_requested", opcode: 7, since: 1, args: @[
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "river_seat_v1"),
+      ]),
+      MessageInfo(name: "pointer_resize_requested", opcode: 8, since: 1, args: @[
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "river_seat_v1"),
+        ArgumentInfo(name: "edges", kind: akUint, enumName: "edges"),
+      ]),
+      MessageInfo(name: "show_window_menu_requested", opcode: 9, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+      ]),
+      MessageInfo(name: "maximize_requested", opcode: 10, since: 1),
+      MessageInfo(name: "unmaximize_requested", opcode: 11, since: 1),
+      MessageInfo(name: "fullscreen_requested", opcode: 12, since: 1, args: @[
+        ArgumentInfo(name: "output", kind: akObject, nullable: true, interfaceName: "river_output_v1"),
+      ]),
+      MessageInfo(name: "exit_fullscreen_requested", opcode: 13, since: 1),
+      MessageInfo(name: "minimize_requested", opcode: 14, since: 1),
+      MessageInfo(name: "unreliable_pid", opcode: 15, since: 2, args: @[
+        ArgumentInfo(name: "unreliable_pid", kind: akInt),
+      ]),
+      MessageInfo(name: "presentation_hint", opcode: 16, since: 4, args: @[
+        ArgumentInfo(name: "hint", kind: akUint, enumName: "river_output_v1.presentation_mode"),
+      ]),
+      MessageInfo(name: "identifier", opcode: 17, since: 4, args: @[
+        ArgumentInfo(name: "identifier", kind: akString),
+      ]),
+      MessageInfo(name: "capture_sessions", opcode: 18, since: 5, args: @[
+        ArgumentInfo(name: "count", kind: akUint),
+      ]),
+      MessageInfo(name: "touch_move_requested", opcode: 19, since: 6, args: @[
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "river_seat_v1"),
+        ArgumentInfo(name: "touch_point", kind: akInt),
+      ]),
+      MessageInfo(name: "touch_resize_requested", opcode: 20, since: 6, args: @[
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "river_seat_v1"),
+        ArgumentInfo(name: "touch_point", kind: akInt),
+        ArgumentInfo(name: "edges", kind: akUint, enumName: "edges"),
+      ]),
+    ]),
+  InterfaceInfo(name: "river_decoration_v1", version: 6,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_offset", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+      ]),
+      MessageInfo(name: "sync_next_commit", opcode: 2, since: 1),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "river_shell_surface_v1", version: 6,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_node", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "river_node_v1"),
+      ]),
+      MessageInfo(name: "sync_next_commit", opcode: 2, since: 1),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "river_node_v1", version: 6,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_position", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+      ]),
+      MessageInfo(name: "place_top", opcode: 2, since: 1),
+      MessageInfo(name: "place_bottom", opcode: 3, since: 1),
+      MessageInfo(name: "place_above", opcode: 4, since: 1, args: @[
+        ArgumentInfo(name: "other", kind: akObject, interfaceName: "river_node_v1"),
+      ]),
+      MessageInfo(name: "place_below", opcode: 5, since: 1, args: @[
+        ArgumentInfo(name: "other", kind: akObject, interfaceName: "river_node_v1"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "river_output_v1", version: 6,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_presentation_mode", opcode: 1, since: 4, args: @[
+        ArgumentInfo(name: "mode", kind: akUint, enumName: "presentation_mode"),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "removed", opcode: 0, since: 1),
+      MessageInfo(name: "wl_output", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "name", kind: akUint),
+      ]),
+      MessageInfo(name: "position", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+      ]),
+      MessageInfo(name: "dimensions", opcode: 3, since: 1, args: @[
+        ArgumentInfo(name: "width", kind: akInt),
+        ArgumentInfo(name: "height", kind: akInt),
+      ]),
+      MessageInfo(name: "capture_sessions", opcode: 4, since: 5, args: @[
+        ArgumentInfo(name: "count", kind: akUint),
+      ]),
+    ]),
+  InterfaceInfo(name: "river_seat_v1", version: 6,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "focus_window", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "window", kind: akObject, interfaceName: "river_window_v1"),
+      ]),
+      MessageInfo(name: "focus_shell_surface", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "shell_surface", kind: akObject, interfaceName: "river_shell_surface_v1"),
+      ]),
+      MessageInfo(name: "clear_focus", opcode: 3, since: 1),
+      MessageInfo(name: "op_start_pointer", opcode: 4, since: 1),
+      MessageInfo(name: "op_end", opcode: 5, since: 1),
+      MessageInfo(name: "get_pointer_binding", opcode: 6, since: 1, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "river_pointer_binding_v1"),
+        ArgumentInfo(name: "button", kind: akUint),
+        ArgumentInfo(name: "modifiers", kind: akUint, enumName: "modifiers"),
+      ]),
+      MessageInfo(name: "set_xcursor_theme", opcode: 7, since: 2, args: @[
+        ArgumentInfo(name: "name", kind: akString),
+        ArgumentInfo(name: "size", kind: akUint),
+      ]),
+      MessageInfo(name: "pointer_warp", opcode: 8, since: 3, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+      ]),
+      MessageInfo(name: "op_start_touch", opcode: 9, since: 6, args: @[
+        ArgumentInfo(name: "touch_point", kind: akInt),
+      ]),
+      MessageInfo(name: "op_end_touch", opcode: 10, since: 6, args: @[
+        ArgumentInfo(name: "touch_point", kind: akInt),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "removed", opcode: 0, since: 1),
+      MessageInfo(name: "wl_seat", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "name", kind: akUint),
+      ]),
+      MessageInfo(name: "pointer_enter", opcode: 2, since: 1, args: @[
+        ArgumentInfo(name: "window", kind: akObject, interfaceName: "river_window_v1"),
+      ]),
+      MessageInfo(name: "pointer_leave", opcode: 3, since: 1),
+      MessageInfo(name: "window_interaction", opcode: 4, since: 1, args: @[
+        ArgumentInfo(name: "window", kind: akObject, interfaceName: "river_window_v1"),
+      ]),
+      MessageInfo(name: "shell_surface_interaction", opcode: 5, since: 1, args: @[
+        ArgumentInfo(name: "shell_surface", kind: akObject, interfaceName: "river_shell_surface_v1"),
+      ]),
+      MessageInfo(name: "op_delta", opcode: 6, since: 1, args: @[
+        ArgumentInfo(name: "dx", kind: akInt),
+        ArgumentInfo(name: "dy", kind: akInt),
+      ]),
+      MessageInfo(name: "op_release", opcode: 7, since: 1),
+      MessageInfo(name: "pointer_position", opcode: 8, since: 2, args: @[
+        ArgumentInfo(name: "x", kind: akInt),
+        ArgumentInfo(name: "y", kind: akInt),
+      ]),
+      MessageInfo(name: "op_delta_touch", opcode: 9, since: 6, args: @[
+        ArgumentInfo(name: "touch_point", kind: akInt),
+        ArgumentInfo(name: "dx", kind: akInt),
+        ArgumentInfo(name: "dy", kind: akInt),
+      ]),
+      MessageInfo(name: "op_release_touch", opcode: 10, since: 6, args: @[
+        ArgumentInfo(name: "touch_point", kind: akInt),
+      ]),
+      MessageInfo(name: "op_cancel_touch", opcode: 11, since: 6, args: @[
+        ArgumentInfo(name: "touch_point", kind: akInt),
+      ]),
+    ]),
+  InterfaceInfo(name: "river_pointer_binding_v1", version: 6,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "enable", opcode: 1, since: 1),
+      MessageInfo(name: "disable", opcode: 2, since: 1),
+    ],
+    events: @[
+      MessageInfo(name: "pressed", opcode: 0, since: 1),
+      MessageInfo(name: "released", opcode: 1, since: 1),
+    ]),
+  InterfaceInfo(name: "river_xkb_bindings_v1", version: 3,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "get_xkb_binding", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "river_seat_v1"),
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "river_xkb_binding_v1"),
+        ArgumentInfo(name: "keysym", kind: akUint),
+        ArgumentInfo(name: "modifiers", kind: akUint, enumName: "river_seat_v1.modifiers"),
+      ]),
+      MessageInfo(name: "get_seat", opcode: 2, since: 2, args: @[
+        ArgumentInfo(name: "id", kind: akNewId, interfaceName: "river_xkb_bindings_seat_v1"),
+        ArgumentInfo(name: "seat", kind: akObject, interfaceName: "river_seat_v1"),
+      ]),
+    ],
+    events: @[
+    ]),
+  InterfaceInfo(name: "river_xkb_binding_v1", version: 3,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 1, isDestructor: true),
+      MessageInfo(name: "set_layout_override", opcode: 1, since: 1, args: @[
+        ArgumentInfo(name: "layout", kind: akUint),
+      ]),
+      MessageInfo(name: "enable", opcode: 2, since: 1),
+      MessageInfo(name: "disable", opcode: 3, since: 1),
+    ],
+    events: @[
+      MessageInfo(name: "pressed", opcode: 0, since: 1),
+      MessageInfo(name: "released", opcode: 1, since: 1),
+      MessageInfo(name: "stop_repeat", opcode: 2, since: 2),
+    ]),
+  InterfaceInfo(name: "river_xkb_bindings_seat_v1", version: 3,
+    requests: @[
+      MessageInfo(name: "destroy", opcode: 0, since: 2, isDestructor: true),
+      MessageInfo(name: "ensure_next_key_eaten", opcode: 1, since: 2),
+      MessageInfo(name: "cancel_ensure_next_key_eaten", opcode: 2, since: 2),
+      MessageInfo(name: "modifiers_watch", opcode: 3, since: 3, args: @[
+        ArgumentInfo(name: "modifiers", kind: akUint, enumName: "river_seat_v1.modifiers"),
+      ]),
+    ],
+    events: @[
+      MessageInfo(name: "ate_unbound_key", opcode: 0, since: 2),
+      MessageInfo(name: "modifiers_update", opcode: 1, since: 3, args: @[
+        ArgumentInfo(name: "old", kind: akUint, enumName: "river_seat_v1.modifiers"),
+        ArgumentInfo(name: "new", kind: akUint, enumName: "river_seat_v1.modifiers"),
+      ]),
+    ]),
 ]
 
 func interfaceIndex(name: string): int =
@@ -1898,6 +2243,17 @@ func interfaceIndex(name: string): int =
   of "zwp_input_method_manager_v2": 94
   of "zwp_virtual_keyboard_v1": 95
   of "zwp_virtual_keyboard_manager_v1": 96
+  of "river_window_manager_v1": 97
+  of "river_window_v1": 98
+  of "river_decoration_v1": 99
+  of "river_shell_surface_v1": 100
+  of "river_node_v1": 101
+  of "river_output_v1": 102
+  of "river_seat_v1": 103
+  of "river_pointer_binding_v1": 104
+  of "river_xkb_bindings_v1": 105
+  of "river_xkb_binding_v1": 106
+  of "river_xkb_bindings_seat_v1": 107
   else: -1
 
 type WlDisplaySyncRequest* = object
@@ -5953,3 +6309,1025 @@ proc decodeZwpVirtualKeyboardManagerV1CreateVirtualKeyboard*(bytes: openArray[by
   result.seat = readObjectId(bytes, pos)
   result.id = readObjectId(bytes, pos)
   finishRequest(bytes, pos)
+
+type RiverWindowManagerV1StopRequest* = object
+
+proc decodeRiverWindowManagerV1Stop*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowManagerV1StopRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = RiverWindowManagerV1StopRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowManagerV1DestroyRequest* = object
+
+proc decodeRiverWindowManagerV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowManagerV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = RiverWindowManagerV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowManagerV1ManageFinishRequest* = object
+
+proc decodeRiverWindowManagerV1ManageFinish*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowManagerV1ManageFinishRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = RiverWindowManagerV1ManageFinishRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowManagerV1ManageDirtyRequest* = object
+
+proc decodeRiverWindowManagerV1ManageDirty*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowManagerV1ManageDirtyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 3, 0)
+  result = RiverWindowManagerV1ManageDirtyRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowManagerV1RenderFinishRequest* = object
+
+proc decodeRiverWindowManagerV1RenderFinish*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowManagerV1RenderFinishRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 4, 0)
+  result = RiverWindowManagerV1RenderFinishRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowManagerV1GetShellSurfaceRequest* = object
+  id*: uint32
+  surface*: uint32
+
+proc decodeRiverWindowManagerV1GetShellSurface*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowManagerV1GetShellSurfaceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 5, 0)
+  result = RiverWindowManagerV1GetShellSurfaceRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverWindowManagerV1ExitSessionRequest* = object
+
+proc decodeRiverWindowManagerV1ExitSession*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowManagerV1ExitSessionRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 6, 0)
+  result = RiverWindowManagerV1ExitSessionRequest()
+  finishRequest(bytes, pos)
+
+proc encodeRiverWindowManagerV1Unavailable*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeRiverWindowManagerV1Finished*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+proc encodeRiverWindowManagerV1ManageStart*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.finishMessage()
+
+proc encodeRiverWindowManagerV1RenderStart*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.finishMessage()
+
+proc encodeRiverWindowManagerV1SessionLocked*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 4)
+  result.finishMessage()
+
+proc encodeRiverWindowManagerV1SessionUnlocked*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 5)
+  result.finishMessage()
+
+proc encodeRiverWindowManagerV1Window*(
+  objectId: uint32,
+  id: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 6)
+  result.addObjectId(id)
+  result.finishMessage()
+
+proc encodeRiverWindowManagerV1Output*(
+  objectId: uint32,
+  id: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 7)
+  result.addObjectId(id)
+  result.finishMessage()
+
+proc encodeRiverWindowManagerV1Seat*(
+  objectId: uint32,
+  id: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 8)
+  result.addObjectId(id)
+  result.finishMessage()
+
+type RiverWindowV1DestroyRequest* = object
+
+proc decodeRiverWindowV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = RiverWindowV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1CloseRequest* = object
+
+proc decodeRiverWindowV1Close*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1CloseRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = RiverWindowV1CloseRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1GetNodeRequest* = object
+  id*: uint32
+
+proc decodeRiverWindowV1GetNode*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1GetNodeRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = RiverWindowV1GetNodeRequest()
+  result.id = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverWindowV1ProposeDimensionsRequest* = object
+  width*: int32
+  height*: int32
+
+proc decodeRiverWindowV1ProposeDimensions*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1ProposeDimensionsRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 3, 0)
+  result = RiverWindowV1ProposeDimensionsRequest()
+  result.width = cast[int32](readUint(bytes, pos))
+  result.height = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type RiverWindowV1HideRequest* = object
+
+proc decodeRiverWindowV1Hide*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1HideRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 4, 0)
+  result = RiverWindowV1HideRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1ShowRequest* = object
+
+proc decodeRiverWindowV1Show*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1ShowRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 5, 0)
+  result = RiverWindowV1ShowRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1UseCsdRequest* = object
+
+proc decodeRiverWindowV1UseCsd*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1UseCsdRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 6, 0)
+  result = RiverWindowV1UseCsdRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1UseSsdRequest* = object
+
+proc decodeRiverWindowV1UseSsd*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1UseSsdRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 7, 0)
+  result = RiverWindowV1UseSsdRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1SetBordersRequest* = object
+  edges*: uint32
+  width*: int32
+  r*: uint32
+  g*: uint32
+  b*: uint32
+  a*: uint32
+
+proc decodeRiverWindowV1SetBorders*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1SetBordersRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 8, 0)
+  result = RiverWindowV1SetBordersRequest()
+  result.edges = readUint(bytes, pos)
+  result.width = cast[int32](readUint(bytes, pos))
+  result.r = readUint(bytes, pos)
+  result.g = readUint(bytes, pos)
+  result.b = readUint(bytes, pos)
+  result.a = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverWindowV1SetTiledRequest* = object
+  edges*: uint32
+
+proc decodeRiverWindowV1SetTiled*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1SetTiledRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 9, 0)
+  result = RiverWindowV1SetTiledRequest()
+  result.edges = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverWindowV1GetDecorationAboveRequest* = object
+  id*: uint32
+  surface*: uint32
+
+proc decodeRiverWindowV1GetDecorationAbove*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1GetDecorationAboveRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 10, 0)
+  result = RiverWindowV1GetDecorationAboveRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverWindowV1GetDecorationBelowRequest* = object
+  id*: uint32
+  surface*: uint32
+
+proc decodeRiverWindowV1GetDecorationBelow*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1GetDecorationBelowRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 11, 0)
+  result = RiverWindowV1GetDecorationBelowRequest()
+  result.id = readObjectId(bytes, pos)
+  result.surface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverWindowV1InformResizeStartRequest* = object
+
+proc decodeRiverWindowV1InformResizeStart*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1InformResizeStartRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 12, 0)
+  result = RiverWindowV1InformResizeStartRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1InformResizeEndRequest* = object
+
+proc decodeRiverWindowV1InformResizeEnd*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1InformResizeEndRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 13, 0)
+  result = RiverWindowV1InformResizeEndRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1SetCapabilitiesRequest* = object
+  caps*: uint32
+
+proc decodeRiverWindowV1SetCapabilities*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1SetCapabilitiesRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 14, 0)
+  result = RiverWindowV1SetCapabilitiesRequest()
+  result.caps = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverWindowV1InformMaximizedRequest* = object
+
+proc decodeRiverWindowV1InformMaximized*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1InformMaximizedRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 15, 0)
+  result = RiverWindowV1InformMaximizedRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1InformUnmaximizedRequest* = object
+
+proc decodeRiverWindowV1InformUnmaximized*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1InformUnmaximizedRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 16, 0)
+  result = RiverWindowV1InformUnmaximizedRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1InformFullscreenRequest* = object
+
+proc decodeRiverWindowV1InformFullscreen*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1InformFullscreenRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 17, 0)
+  result = RiverWindowV1InformFullscreenRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1InformNotFullscreenRequest* = object
+
+proc decodeRiverWindowV1InformNotFullscreen*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1InformNotFullscreenRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 18, 0)
+  result = RiverWindowV1InformNotFullscreenRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1FullscreenRequest* = object
+  output*: uint32
+
+proc decodeRiverWindowV1Fullscreen*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1FullscreenRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 19, 0)
+  result = RiverWindowV1FullscreenRequest()
+  result.output = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverWindowV1ExitFullscreenRequest* = object
+
+proc decodeRiverWindowV1ExitFullscreen*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1ExitFullscreenRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 20, 0)
+  result = RiverWindowV1ExitFullscreenRequest()
+  finishRequest(bytes, pos)
+
+type RiverWindowV1SetClipBoxRequest* = object
+  x*: int32
+  y*: int32
+  width*: int32
+  height*: int32
+
+proc decodeRiverWindowV1SetClipBox*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1SetClipBoxRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 21, 0)
+  result = RiverWindowV1SetClipBoxRequest()
+  result.x = cast[int32](readUint(bytes, pos))
+  result.y = cast[int32](readUint(bytes, pos))
+  result.width = cast[int32](readUint(bytes, pos))
+  result.height = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type RiverWindowV1SetContentClipBoxRequest* = object
+  x*: int32
+  y*: int32
+  width*: int32
+  height*: int32
+
+proc decodeRiverWindowV1SetContentClipBox*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1SetContentClipBoxRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 22, 0)
+  result = RiverWindowV1SetContentClipBoxRequest()
+  result.x = cast[int32](readUint(bytes, pos))
+  result.y = cast[int32](readUint(bytes, pos))
+  result.width = cast[int32](readUint(bytes, pos))
+  result.height = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type RiverWindowV1SetDimensionBoundsRequest* = object
+  maxWidth*: int32
+  maxHeight*: int32
+
+proc decodeRiverWindowV1SetDimensionBounds*(bytes: openArray[byte], fds: openArray[cint] = []): RiverWindowV1SetDimensionBoundsRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 23, 0)
+  result = RiverWindowV1SetDimensionBoundsRequest()
+  result.maxWidth = cast[int32](readUint(bytes, pos))
+  result.maxHeight = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+proc encodeRiverWindowV1Closed*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeRiverWindowV1DimensionsHint*(
+  objectId: uint32,
+  minWidth: int32,
+  minHeight: int32,
+  maxWidth: int32,
+  maxHeight: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(cast[uint32](minWidth))
+  result.addUint(cast[uint32](minHeight))
+  result.addUint(cast[uint32](maxWidth))
+  result.addUint(cast[uint32](maxHeight))
+  result.finishMessage()
+
+proc encodeRiverWindowV1Dimensions*(
+  objectId: uint32,
+  width: int32,
+  height: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addUint(cast[uint32](width))
+  result.addUint(cast[uint32](height))
+  result.finishMessage()
+
+proc encodeRiverWindowV1AppId*(
+  objectId: uint32,
+  appId: Option[string]
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.addNullableString(appId)
+  result.finishMessage()
+
+proc encodeRiverWindowV1Title*(
+  objectId: uint32,
+  title: Option[string]
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 4)
+  result.addNullableString(title)
+  result.finishMessage()
+
+proc encodeRiverWindowV1Parent*(
+  objectId: uint32,
+  parent: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 5)
+  result.addObjectId(parent, true)
+  result.finishMessage()
+
+proc encodeRiverWindowV1DecorationHint*(
+  objectId: uint32,
+  hint: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 6)
+  result.addUint(hint)
+  result.finishMessage()
+
+proc encodeRiverWindowV1PointerMoveRequested*(
+  objectId: uint32,
+  seat: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 7)
+  result.addObjectId(seat)
+  result.finishMessage()
+
+proc encodeRiverWindowV1PointerResizeRequested*(
+  objectId: uint32,
+  seat: uint32,
+  edges: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 8)
+  result.addObjectId(seat)
+  result.addUint(edges)
+  result.finishMessage()
+
+proc encodeRiverWindowV1ShowWindowMenuRequested*(
+  objectId: uint32,
+  x: int32,
+  y: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 9)
+  result.addUint(cast[uint32](x))
+  result.addUint(cast[uint32](y))
+  result.finishMessage()
+
+proc encodeRiverWindowV1MaximizeRequested*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 10)
+  result.finishMessage()
+
+proc encodeRiverWindowV1UnmaximizeRequested*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 11)
+  result.finishMessage()
+
+proc encodeRiverWindowV1FullscreenRequested*(
+  objectId: uint32,
+  output: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 12)
+  result.addObjectId(output, true)
+  result.finishMessage()
+
+proc encodeRiverWindowV1ExitFullscreenRequested*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 13)
+  result.finishMessage()
+
+proc encodeRiverWindowV1MinimizeRequested*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 14)
+  result.finishMessage()
+
+proc encodeRiverWindowV1UnreliablePid*(
+  objectId: uint32,
+  unreliablePid: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 15)
+  result.addUint(cast[uint32](unreliablePid))
+  result.finishMessage()
+
+proc encodeRiverWindowV1PresentationHint*(
+  objectId: uint32,
+  hint: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 16)
+  result.addUint(hint)
+  result.finishMessage()
+
+proc encodeRiverWindowV1Identifier*(
+  objectId: uint32,
+  identifier: string
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 17)
+  result.addString(identifier)
+  result.finishMessage()
+
+proc encodeRiverWindowV1CaptureSessions*(
+  objectId: uint32,
+  count: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 18)
+  result.addUint(count)
+  result.finishMessage()
+
+proc encodeRiverWindowV1TouchMoveRequested*(
+  objectId: uint32,
+  seat: uint32,
+  touchPoint: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 19)
+  result.addObjectId(seat)
+  result.addUint(cast[uint32](touchPoint))
+  result.finishMessage()
+
+proc encodeRiverWindowV1TouchResizeRequested*(
+  objectId: uint32,
+  seat: uint32,
+  touchPoint: int32,
+  edges: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 20)
+  result.addObjectId(seat)
+  result.addUint(cast[uint32](touchPoint))
+  result.addUint(edges)
+  result.finishMessage()
+
+type RiverDecorationV1DestroyRequest* = object
+
+proc decodeRiverDecorationV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): RiverDecorationV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = RiverDecorationV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type RiverDecorationV1SetOffsetRequest* = object
+  x*: int32
+  y*: int32
+
+proc decodeRiverDecorationV1SetOffset*(bytes: openArray[byte], fds: openArray[cint] = []): RiverDecorationV1SetOffsetRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = RiverDecorationV1SetOffsetRequest()
+  result.x = cast[int32](readUint(bytes, pos))
+  result.y = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type RiverDecorationV1SyncNextCommitRequest* = object
+
+proc decodeRiverDecorationV1SyncNextCommit*(bytes: openArray[byte], fds: openArray[cint] = []): RiverDecorationV1SyncNextCommitRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = RiverDecorationV1SyncNextCommitRequest()
+  finishRequest(bytes, pos)
+
+type RiverShellSurfaceV1DestroyRequest* = object
+
+proc decodeRiverShellSurfaceV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): RiverShellSurfaceV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = RiverShellSurfaceV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type RiverShellSurfaceV1GetNodeRequest* = object
+  id*: uint32
+
+proc decodeRiverShellSurfaceV1GetNode*(bytes: openArray[byte], fds: openArray[cint] = []): RiverShellSurfaceV1GetNodeRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = RiverShellSurfaceV1GetNodeRequest()
+  result.id = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverShellSurfaceV1SyncNextCommitRequest* = object
+
+proc decodeRiverShellSurfaceV1SyncNextCommit*(bytes: openArray[byte], fds: openArray[cint] = []): RiverShellSurfaceV1SyncNextCommitRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = RiverShellSurfaceV1SyncNextCommitRequest()
+  finishRequest(bytes, pos)
+
+type RiverNodeV1DestroyRequest* = object
+
+proc decodeRiverNodeV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): RiverNodeV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = RiverNodeV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type RiverNodeV1SetPositionRequest* = object
+  x*: int32
+  y*: int32
+
+proc decodeRiverNodeV1SetPosition*(bytes: openArray[byte], fds: openArray[cint] = []): RiverNodeV1SetPositionRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = RiverNodeV1SetPositionRequest()
+  result.x = cast[int32](readUint(bytes, pos))
+  result.y = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type RiverNodeV1PlaceTopRequest* = object
+
+proc decodeRiverNodeV1PlaceTop*(bytes: openArray[byte], fds: openArray[cint] = []): RiverNodeV1PlaceTopRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = RiverNodeV1PlaceTopRequest()
+  finishRequest(bytes, pos)
+
+type RiverNodeV1PlaceBottomRequest* = object
+
+proc decodeRiverNodeV1PlaceBottom*(bytes: openArray[byte], fds: openArray[cint] = []): RiverNodeV1PlaceBottomRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 3, 0)
+  result = RiverNodeV1PlaceBottomRequest()
+  finishRequest(bytes, pos)
+
+type RiverNodeV1PlaceAboveRequest* = object
+  other*: uint32
+
+proc decodeRiverNodeV1PlaceAbove*(bytes: openArray[byte], fds: openArray[cint] = []): RiverNodeV1PlaceAboveRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 4, 0)
+  result = RiverNodeV1PlaceAboveRequest()
+  result.other = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverNodeV1PlaceBelowRequest* = object
+  other*: uint32
+
+proc decodeRiverNodeV1PlaceBelow*(bytes: openArray[byte], fds: openArray[cint] = []): RiverNodeV1PlaceBelowRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 5, 0)
+  result = RiverNodeV1PlaceBelowRequest()
+  result.other = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverOutputV1DestroyRequest* = object
+
+proc decodeRiverOutputV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): RiverOutputV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = RiverOutputV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type RiverOutputV1SetPresentationModeRequest* = object
+  mode*: uint32
+
+proc decodeRiverOutputV1SetPresentationMode*(bytes: openArray[byte], fds: openArray[cint] = []): RiverOutputV1SetPresentationModeRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = RiverOutputV1SetPresentationModeRequest()
+  result.mode = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+proc encodeRiverOutputV1Removed*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeRiverOutputV1WlOutput*(
+  objectId: uint32,
+  name: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(name)
+  result.finishMessage()
+
+proc encodeRiverOutputV1Position*(
+  objectId: uint32,
+  x: int32,
+  y: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addUint(cast[uint32](x))
+  result.addUint(cast[uint32](y))
+  result.finishMessage()
+
+proc encodeRiverOutputV1Dimensions*(
+  objectId: uint32,
+  width: int32,
+  height: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.addUint(cast[uint32](width))
+  result.addUint(cast[uint32](height))
+  result.finishMessage()
+
+proc encodeRiverOutputV1CaptureSessions*(
+  objectId: uint32,
+  count: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 4)
+  result.addUint(count)
+  result.finishMessage()
+
+type RiverSeatV1DestroyRequest* = object
+
+proc decodeRiverSeatV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): RiverSeatV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = RiverSeatV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type RiverSeatV1FocusWindowRequest* = object
+  window*: uint32
+
+proc decodeRiverSeatV1FocusWindow*(bytes: openArray[byte], fds: openArray[cint] = []): RiverSeatV1FocusWindowRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = RiverSeatV1FocusWindowRequest()
+  result.window = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverSeatV1FocusShellSurfaceRequest* = object
+  shellSurface*: uint32
+
+proc decodeRiverSeatV1FocusShellSurface*(bytes: openArray[byte], fds: openArray[cint] = []): RiverSeatV1FocusShellSurfaceRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = RiverSeatV1FocusShellSurfaceRequest()
+  result.shellSurface = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverSeatV1ClearFocusRequest* = object
+
+proc decodeRiverSeatV1ClearFocus*(bytes: openArray[byte], fds: openArray[cint] = []): RiverSeatV1ClearFocusRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 3, 0)
+  result = RiverSeatV1ClearFocusRequest()
+  finishRequest(bytes, pos)
+
+type RiverSeatV1OpStartPointerRequest* = object
+
+proc decodeRiverSeatV1OpStartPointer*(bytes: openArray[byte], fds: openArray[cint] = []): RiverSeatV1OpStartPointerRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 4, 0)
+  result = RiverSeatV1OpStartPointerRequest()
+  finishRequest(bytes, pos)
+
+type RiverSeatV1OpEndRequest* = object
+
+proc decodeRiverSeatV1OpEnd*(bytes: openArray[byte], fds: openArray[cint] = []): RiverSeatV1OpEndRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 5, 0)
+  result = RiverSeatV1OpEndRequest()
+  finishRequest(bytes, pos)
+
+type RiverSeatV1GetPointerBindingRequest* = object
+  id*: uint32
+  button*: uint32
+  modifiers*: uint32
+
+proc decodeRiverSeatV1GetPointerBinding*(bytes: openArray[byte], fds: openArray[cint] = []): RiverSeatV1GetPointerBindingRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 6, 0)
+  result = RiverSeatV1GetPointerBindingRequest()
+  result.id = readObjectId(bytes, pos)
+  result.button = readUint(bytes, pos)
+  result.modifiers = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverSeatV1SetXcursorThemeRequest* = object
+  name*: string
+  size*: uint32
+
+proc decodeRiverSeatV1SetXcursorTheme*(bytes: openArray[byte], fds: openArray[cint] = []): RiverSeatV1SetXcursorThemeRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 7, 0)
+  result = RiverSeatV1SetXcursorThemeRequest()
+  result.name = readString(bytes, pos)
+  result.size = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverSeatV1PointerWarpRequest* = object
+  x*: int32
+  y*: int32
+
+proc decodeRiverSeatV1PointerWarp*(bytes: openArray[byte], fds: openArray[cint] = []): RiverSeatV1PointerWarpRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 8, 0)
+  result = RiverSeatV1PointerWarpRequest()
+  result.x = cast[int32](readUint(bytes, pos))
+  result.y = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type RiverSeatV1OpStartTouchRequest* = object
+  touchPoint*: int32
+
+proc decodeRiverSeatV1OpStartTouch*(bytes: openArray[byte], fds: openArray[cint] = []): RiverSeatV1OpStartTouchRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 9, 0)
+  result = RiverSeatV1OpStartTouchRequest()
+  result.touchPoint = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+type RiverSeatV1OpEndTouchRequest* = object
+  touchPoint*: int32
+
+proc decodeRiverSeatV1OpEndTouch*(bytes: openArray[byte], fds: openArray[cint] = []): RiverSeatV1OpEndTouchRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 10, 0)
+  result = RiverSeatV1OpEndTouchRequest()
+  result.touchPoint = cast[int32](readUint(bytes, pos))
+  finishRequest(bytes, pos)
+
+proc encodeRiverSeatV1Removed*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeRiverSeatV1WlSeat*(
+  objectId: uint32,
+  name: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(name)
+  result.finishMessage()
+
+proc encodeRiverSeatV1PointerEnter*(
+  objectId: uint32,
+  window: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.addObjectId(window)
+  result.finishMessage()
+
+proc encodeRiverSeatV1PointerLeave*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 3)
+  result.finishMessage()
+
+proc encodeRiverSeatV1WindowInteraction*(
+  objectId: uint32,
+  window: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 4)
+  result.addObjectId(window)
+  result.finishMessage()
+
+proc encodeRiverSeatV1ShellSurfaceInteraction*(
+  objectId: uint32,
+  shellSurface: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 5)
+  result.addObjectId(shellSurface)
+  result.finishMessage()
+
+proc encodeRiverSeatV1OpDelta*(
+  objectId: uint32,
+  dx: int32,
+  dy: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 6)
+  result.addUint(cast[uint32](dx))
+  result.addUint(cast[uint32](dy))
+  result.finishMessage()
+
+proc encodeRiverSeatV1OpRelease*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 7)
+  result.finishMessage()
+
+proc encodeRiverSeatV1PointerPosition*(
+  objectId: uint32,
+  x: int32,
+  y: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 8)
+  result.addUint(cast[uint32](x))
+  result.addUint(cast[uint32](y))
+  result.finishMessage()
+
+proc encodeRiverSeatV1OpDeltaTouch*(
+  objectId: uint32,
+  touchPoint: int32,
+  dx: int32,
+  dy: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 9)
+  result.addUint(cast[uint32](touchPoint))
+  result.addUint(cast[uint32](dx))
+  result.addUint(cast[uint32](dy))
+  result.finishMessage()
+
+proc encodeRiverSeatV1OpReleaseTouch*(
+  objectId: uint32,
+  touchPoint: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 10)
+  result.addUint(cast[uint32](touchPoint))
+  result.finishMessage()
+
+proc encodeRiverSeatV1OpCancelTouch*(
+  objectId: uint32,
+  touchPoint: int32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 11)
+  result.addUint(cast[uint32](touchPoint))
+  result.finishMessage()
+
+type RiverPointerBindingV1DestroyRequest* = object
+
+proc decodeRiverPointerBindingV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): RiverPointerBindingV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = RiverPointerBindingV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type RiverPointerBindingV1EnableRequest* = object
+
+proc decodeRiverPointerBindingV1Enable*(bytes: openArray[byte], fds: openArray[cint] = []): RiverPointerBindingV1EnableRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = RiverPointerBindingV1EnableRequest()
+  finishRequest(bytes, pos)
+
+type RiverPointerBindingV1DisableRequest* = object
+
+proc decodeRiverPointerBindingV1Disable*(bytes: openArray[byte], fds: openArray[cint] = []): RiverPointerBindingV1DisableRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = RiverPointerBindingV1DisableRequest()
+  finishRequest(bytes, pos)
+
+proc encodeRiverPointerBindingV1Pressed*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeRiverPointerBindingV1Released*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+type RiverXkbBindingsV1DestroyRequest* = object
+
+proc decodeRiverXkbBindingsV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): RiverXkbBindingsV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = RiverXkbBindingsV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type RiverXkbBindingsV1GetXkbBindingRequest* = object
+  seat*: uint32
+  id*: uint32
+  keysym*: uint32
+  modifiers*: uint32
+
+proc decodeRiverXkbBindingsV1GetXkbBinding*(bytes: openArray[byte], fds: openArray[cint] = []): RiverXkbBindingsV1GetXkbBindingRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = RiverXkbBindingsV1GetXkbBindingRequest()
+  result.seat = readObjectId(bytes, pos)
+  result.id = readObjectId(bytes, pos)
+  result.keysym = readUint(bytes, pos)
+  result.modifiers = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverXkbBindingsV1GetSeatRequest* = object
+  id*: uint32
+  seat*: uint32
+
+proc decodeRiverXkbBindingsV1GetSeat*(bytes: openArray[byte], fds: openArray[cint] = []): RiverXkbBindingsV1GetSeatRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 2, 0)
+  result = RiverXkbBindingsV1GetSeatRequest()
+  result.id = readObjectId(bytes, pos)
+  result.seat = readObjectId(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverXkbBindingV1DestroyRequest* = object
+
+proc decodeRiverXkbBindingV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): RiverXkbBindingV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = RiverXkbBindingV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type RiverXkbBindingV1SetLayoutOverrideRequest* = object
+  layout*: uint32
+
+proc decodeRiverXkbBindingV1SetLayoutOverride*(bytes: openArray[byte], fds: openArray[cint] = []): RiverXkbBindingV1SetLayoutOverrideRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 1, 0)
+  result = RiverXkbBindingV1SetLayoutOverrideRequest()
+  result.layout = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+type RiverXkbBindingV1EnableRequest* = object
+
+proc decodeRiverXkbBindingV1Enable*(bytes: openArray[byte], fds: openArray[cint] = []): RiverXkbBindingV1EnableRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = RiverXkbBindingV1EnableRequest()
+  finishRequest(bytes, pos)
+
+type RiverXkbBindingV1DisableRequest* = object
+
+proc decodeRiverXkbBindingV1Disable*(bytes: openArray[byte], fds: openArray[cint] = []): RiverXkbBindingV1DisableRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 3, 0)
+  result = RiverXkbBindingV1DisableRequest()
+  finishRequest(bytes, pos)
+
+proc encodeRiverXkbBindingV1Pressed*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeRiverXkbBindingV1Released*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.finishMessage()
+
+proc encodeRiverXkbBindingV1StopRepeat*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 2)
+  result.finishMessage()
+
+type RiverXkbBindingsSeatV1DestroyRequest* = object
+
+proc decodeRiverXkbBindingsSeatV1Destroy*(bytes: openArray[byte], fds: openArray[cint] = []): RiverXkbBindingsSeatV1DestroyRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 0, 0)
+  result = RiverXkbBindingsSeatV1DestroyRequest()
+  finishRequest(bytes, pos)
+
+type RiverXkbBindingsSeatV1EnsureNextKeyEatenRequest* = object
+
+proc decodeRiverXkbBindingsSeatV1EnsureNextKeyEaten*(bytes: openArray[byte], fds: openArray[cint] = []): RiverXkbBindingsSeatV1EnsureNextKeyEatenRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 1, 0)
+  result = RiverXkbBindingsSeatV1EnsureNextKeyEatenRequest()
+  finishRequest(bytes, pos)
+
+type RiverXkbBindingsSeatV1CancelEnsureNextKeyEatenRequest* = object
+
+proc decodeRiverXkbBindingsSeatV1CancelEnsureNextKeyEaten*(bytes: openArray[byte], fds: openArray[cint] = []): RiverXkbBindingsSeatV1CancelEnsureNextKeyEatenRequest {.lameRaises.} =
+  let pos = startRequest(bytes, fds, 2, 0)
+  result = RiverXkbBindingsSeatV1CancelEnsureNextKeyEatenRequest()
+  finishRequest(bytes, pos)
+
+type RiverXkbBindingsSeatV1ModifiersWatchRequest* = object
+  modifiers*: uint32
+
+proc decodeRiverXkbBindingsSeatV1ModifiersWatch*(bytes: openArray[byte], fds: openArray[cint] = []): RiverXkbBindingsSeatV1ModifiersWatchRequest {.lameRaises.} =
+  var pos = startRequest(bytes, fds, 3, 0)
+  result = RiverXkbBindingsSeatV1ModifiersWatchRequest()
+  result.modifiers = readUint(bytes, pos)
+  finishRequest(bytes, pos)
+
+proc encodeRiverXkbBindingsSeatV1AteUnboundKey*(
+  objectId: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 0)
+  result.finishMessage()
+
+proc encodeRiverXkbBindingsSeatV1ModifiersUpdate*(
+  objectId: uint32,
+  old: uint32,
+  new: uint32
+): WireMessage {.lameRaises.} =
+  result = initWireMessage(objectId, 1)
+  result.addUint(old)
+  result.addUint(new)
+  result.finishMessage()

@@ -100,6 +100,8 @@ type
     buttonSerial*, serialButton*: uint32
     buttonX*, buttonY*: WireFixed
     windowGrab*: WindowGrab
+    managerOp*: bool ## A window manager's pointer operation holds the pointer.
+    managerOpX*, managerOpY*: WireFixed ## Where the operation started.
     popupGrabs*: seq[PopupGrab]
     activationTokens*: ActivationTokens
     textInputActive*: TextInputObject

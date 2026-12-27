@@ -255,6 +255,17 @@ proc attachClient(
     )
   server.addClient(peer, capabilities)
 
+proc attachWindowManager*(server: DisplayServer, fd: cint) {.lameRaises.} =
+  ## Attaches a trusted River window manager (river-window-management-v1) on a
+  ## private connected Unix stream; pass the other end to it as WAYLAND_SOCKET.
+  ## The first one to bind manages the windows; others are told it is unavailable.
+  ## The display takes ownership of fd, including on failure.
+  server.attachClient(fd, {windowManagerCapability})
+
+func windowManagerExitRequested*(server: DisplayServer): bool =
+  ## The River window manager asked to end the session.
+  server.toplevels.riverExitRequested()
+
 proc attachSessionLocker*(server: DisplayServer, fd: cint) {.lameRaises.} =
   ## Attaches an explicitly trusted client on a private connected Unix stream.
   ## The display takes ownership of fd, including on failure. Give the other
@@ -553,6 +564,8 @@ proc step*(server: DisplayServer, timeoutMs: int32, wakeFds: openArray[cint]) {.
       timeout = 4
     timeout = c.idlePollTimeout(now, timeout)
     polls[i + 1] = TPollfd(fd: c.transport.socketFd, events: events)
+  timeout = server.toplevels.riverPollTimeout(now, timeout)
+
   if systemPosix.poll(addr polls[0], Tnfds(polls.len), timeout) < 0:
     if lastErrno() == EINTR:
       return
@@ -604,6 +617,7 @@ proc step*(server: DisplayServer, timeoutMs: int32, wakeFds: openArray[cint]) {.
   )
   if not server.scene.sessionLocked:
     server.idleResetOnUnlock = false
+  server.toplevels.riverStep()
 
 proc step*(server: DisplayServer, timeoutMs: int32, wakeFd: cint) {.lameRaises.} =
   ## A readable host descriptor ends the wait.
@@ -691,7 +705,9 @@ proc placeWindow*(
   ## receives an xdg configure and applies the placement on its acknowledged commit.
   ## Returns false for unavailable windows and sizes outside the client's limits.
   if server.endpoint.fd < 0 or server.stepping or server.scene.sessionLocked or
+      server.scene.externalManager or
       bounds.width < 1 or bounds.width > high(int32) or bounds.height < 1 or
+
       bounds.height > high(int32) or bounds.x < low(int32) or bounds.x > high(int32) or
       bounds.y < low(int32) or bounds.y > high(int32):
     return false
