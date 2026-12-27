@@ -71,7 +71,7 @@ The host's options and renderer determine which globals clients see.
 | Linux DMA-BUF | Available with a suitable renderer. Format feedback requires v5 support. |
 | Relative pointer v1 and pointer gestures up to v3 | Standalone forwards libinput events. Nested LAME uses the host's supported protocols. |
 | Pointer constraints v1 | Pointer lock and confinement on standalone. |
-| Cursor shape v2 | Standalone loads libXcursor themes. Nested LAME forwards named shapes to compatible hosts. Both accept client cursor surfaces. |
+| Cursor shape v2 | Standalone loads Xcursor themes, with libXcursor or, built with `-d:lameNoXcursor`, its own reader. Nested LAME forwards named shapes to compatible hosts. Both accept client cursor surfaces. |
 | Text input v3 | Nested LAME bridges text edits to the host. Standalone can use a trusted input method. |
 | Presentation time v2 | Standalone reports completed DRM page flips when the presentation clock is available. |
 | Idle notify v2 and idle inhibition v1 | Idle timers and input resumptions. Standalone honors visible surface inhibitors. Nested LAME forwards inhibitors to compatible hosts. |
