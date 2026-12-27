@@ -12,6 +12,9 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__) && !defined(__GLIBC__)
+#include <sys/syscall.h>
+#endif
 
 extern char **environ;
 
@@ -23,7 +26,100 @@ extern char **environ;
 #endif
 #endif
 
-#ifdef HAVE_SPAWN_CLOSEFROM
+#if defined(__linux__) && !defined(HAVE_SPAWN_CLOSEFROM)
+/* musl has no posix_spawn_file_actions_addclosefrom_np: the same with fork and exec. Only
+   async-signal-safe calls in the child; descriptors from 4 up are closed with close_range,
+   except a close-on-exec pipe that reports a failed exec's errno, as posix_spawn does. */
+#define HAVE_SPAWN_CLOSEFROM 1
+static void close_from(int first, int keep) {
+  if (keep >= first) {
+    if (keep > first && syscall(SYS_close_range, (unsigned)first, (unsigned)keep - 1, 0U) != 0)
+      for (int fd = first; fd < keep; ++fd)
+        close(fd);
+    first = keep + 1;
+  }
+  if (syscall(SYS_close_range, (unsigned)first, ~0U, 0U) != 0)
+    for (int fd = first; fd < 1024; ++fd)
+      close(fd);
+}
+
+static int spawn_helper(
+    char *const argv[], char *const env[], const int pair[2], pid_t *pid) {
+  int child = pair[1];
+  if (child == 3) {
+    child = fcntl(pair[1], F_DUPFD_CLOEXEC, 4);
+    if (child < 0)
+      return errno;
+  }
+  int report[2];
+  if (pipe2(report, O_CLOEXEC) != 0) {
+    int error = errno;
+    if (child != pair[1])
+      close(child);
+    return error;
+  }
+  if (report[1] == 3) {
+    int moved = fcntl(report[1], F_DUPFD_CLOEXEC, 4);
+    int error = errno;
+    close(report[1]);
+    report[1] = moved;
+    if (moved < 0) {
+      close(report[0]);
+      if (child != pair[1])
+        close(child);
+      return error;
+    }
+  }
+  sigset_t all, old;
+  sigfillset(&all);
+  sigprocmask(SIG_BLOCK, &all, &old);
+  pid_t p = fork();
+  if (p == 0) {
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigaction(SIGTERM, &dfl, NULL);
+    int error = 0;
+    if (dup2(child, 3) < 0) {
+      error = errno;
+    } else {
+      for (int i = 0; i < 2; ++i)
+        if (pair[i] < 3)
+          close(pair[i]);
+      close_from(4, report[1]);
+      sigset_t none;
+      sigemptyset(&none);
+      sigprocmask(SIG_SETMASK, &none, NULL);
+      execve(argv[0], argv, env);
+      error = errno;
+    }
+    while (write(report[1], &error, sizeof error) < 0 && errno == EINTR) {
+    }
+    _exit(127);
+  }
+  int error = p < 0 ? errno : 0;
+  sigprocmask(SIG_SETMASK, &old, NULL);
+  close(report[1]);
+  if (child != pair[1])
+    close(child);
+  if (p > 0) {
+    int failed = 0;
+    ssize_t got;
+    do {
+      got = read(report[0], &failed, sizeof failed);
+    } while (got < 0 && errno == EINTR);
+    if (got == (ssize_t)sizeof failed) {
+      error = failed != 0 ? failed : ECHILD;
+      while (waitpid(p, NULL, 0) < 0 && errno == EINTR) {
+      }
+    } else {
+      *pid = p;
+    }
+  }
+  close(report[0]);
+  return error;
+}
+#elif defined(HAVE_SPAWN_CLOSEFROM)
 static int spawn_helper(
     char *const argv[], char *const env[], const int pair[2], pid_t *pid) {
   posix_spawn_file_actions_t actions;
