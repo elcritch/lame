@@ -1,4 +1,4 @@
-version = "0.4.5"
+version = "0.4.6"
 author = "Jaremy Creechley"
 description = "A Wayland display server in Nim"
 srcDir = "src"
