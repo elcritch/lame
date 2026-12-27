@@ -218,7 +218,9 @@ proc loadCursor(theme: string, index: int, size: cint): CursorImage =
     let height = int(image.height)
     var pixels = newSeq[uint32](width * height)
     copyMem(addr pixels[0], image.pixels, pixels.len * sizeof(uint32))
-    CursorImage(
+    # Assign `result`: nimsem 0.6.4 asserts (`n.isTagLit`) on a `defer`
+    # followed by a bare result expression inside a `when` branch.
+    result = CursorImage(
       frame: ShmFrame(width: width, height: height, pixels: move(pixels)),
       hotspotX: int32(image.xhot),
       hotspotY: int32(image.yhot),
