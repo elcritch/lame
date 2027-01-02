@@ -139,10 +139,7 @@ proc riverCommitted(role: Resource) {.raises: [].} =
 
 func riverStates(role: Resource): tuple[edges: uint32, serverSide: bool] =
   let window = role.riverManaged
-  if window == nil:
-    (0'u32, false)
-  else:
-    (window.tiledEdges, window.serverSide)
+  if window == nil: (0'u32, false) else: (window.tiledEdges, window.serverSide)
 
 # Borders -------------------------------------------------------------------
 
@@ -157,14 +154,8 @@ proc updateBorders(c: Client, window: RiverWindow, layer: Layer) {.lameRaises.} 
   let x0 = b.x - (if left: width else: 0)
   let x1 = b.x + b.width + (if right: width else: 0)
   let areas = [
-    (
-      (edges and RiverEdgeTop) != 0,
-      Rect(x: x0, y: b.y - width, width: x1 - x0, height: width),
-    ),
-    (
-      (edges and RiverEdgeBottom) != 0,
-      Rect(x: x0, y: b.y + b.height, width: x1 - x0, height: width),
-    ),
+    ((edges and RiverEdgeTop) != 0, Rect(x: x0, y: b.y - width, width: x1 - x0, height: width)),
+    ((edges and RiverEdgeBottom) != 0, Rect(x: x0, y: b.y + b.height, width: x1 - x0, height: width)),
     (left, Rect(x: b.x - width, y: b.y, width: width, height: b.height)),
     (right, Rect(x: b.x + b.width, y: b.y, width: width, height: b.height)),
   ]
@@ -186,8 +177,7 @@ proc updateBorders(c: Client, window: RiverWindow, layer: Layer) {.lameRaises.} 
       border.inputRegion = InputRegion() # Borders never take input.
       scene.show(border, layer, nil)
       window.borders[i] = border
-    border.viewport =
-      BufferViewport(width: int32(area.width), height: int32(area.height))
+    border.viewport = BufferViewport(width: int32(area.width), height: int32(area.height))
     border.bounds = area
     border.x = area.x
     border.y = area.y
@@ -212,6 +202,7 @@ proc bindRiverManager(c: Client, bound: Resource) {.lameRaises.} =
   let roles = registry.roles
   for _, role in roles:
     if not role.shellSurface.coreSurface.mapping.needsConfigure:
+
       manager.adoptRiverWindow(role)
 
 proc releaseRiver(registry: ToplevelRegistry) {.raises: [].} =
@@ -277,9 +268,9 @@ func dimensionsChanged(window: RiverWindow): bool =
   let layer = window.windowLayer()
   window.announced and not window.closed and layer != nil and layer.bounds.width > 0 and
     layer.bounds.height > 0 and (
-    int32(layer.bounds.width) != window.sentWidth or
-    int32(layer.bounds.height) != window.sentHeight
-  )
+      int32(layer.bounds.width) != window.sentWidth or
+      int32(layer.bounds.height) != window.sentHeight
+    )
 
 func outputsChanged(manager: RiverManager): bool =
   let scene = manager.client.scene
@@ -342,9 +333,7 @@ func riverOutputId(manager: RiverManager, output: DisplayOutput): uint32 =
       return bound.id
   0'u32
 
-proc sendWindowState(
-    c: Client, manager: RiverManager, window: RiverWindow
-) {.lameRaises.} =
+proc sendWindowState(c: Client, manager: RiverManager, window: RiverWindow) {.lameRaises.} =
   let role = window.role
   if not window.announced:
     let bound = c.registerServerResource(riverWindow, 4)
@@ -413,9 +402,8 @@ proc startManage(c: Client, manager: RiverManager) {.lameRaises.} =
     manager.opDeltaQueued = false
     let x = int32(seat.pointerX) div 256'i32
     let y = int32(seat.pointerY) div 256'i32
-    if seat.pointerInside and (
-      not manager.pointerSent or x != manager.sentPointerX or y != manager.sentPointerY
-    ):
+    if seat.pointerInside and (not manager.pointerSent or x != manager.sentPointerX or
+        y != manager.sentPointerY):
       manager.pointerSent = true
       manager.sentPointerX = x
       manager.sentPointerY = y
@@ -464,9 +452,7 @@ proc pollPointer(c: Client, manager: RiverManager) {.lameRaises.} =
     if manager.pointerWindow != nil:
       manager.queueEvent(encodeRiverSeatV1PointerLeave(manager.seatId))
     if hovered != nil:
-      manager.queueEvent(
-        encodeRiverSeatV1PointerEnter(manager.seatId, hovered.objectId)
-      )
+      manager.queueEvent(encodeRiverSeatV1PointerEnter(manager.seatId, hovered.objectId))
     manager.pointerWindow = hovered
 
 proc riverStep*(registry: ToplevelRegistry) =
@@ -507,9 +493,7 @@ proc riverStep*(registry: ToplevelRegistry) =
     c.dropClient()
     registry.releaseRiver()
 
-func riverPollTimeout*(
-    registry: ToplevelRegistry, now: MonoTime, timeout: int32
-): int32 =
+func riverPollTimeout*(registry: ToplevelRegistry, now: MonoTime, timeout: int32): int32 =
   ## Shortens a poll timeout so a slow window cannot stall a sequence.
   let manager = registry.river
   if manager == nil or manager.phase != riverConfiguring:
@@ -519,9 +503,7 @@ func riverPollTimeout*(
 
 proc finishManage(c: Client, manager: RiverManager) {.lameRaises.} =
   if manager.phase != riverManaging:
-    fail(
-      manager.managerId, RiverSequenceOrder, "manage_finish outside a manage sequence"
-    )
+    fail(manager.managerId, RiverSequenceOrder, "manage_finish outside a manage sequence")
   for i in 0 ..< manager.windows.len:
     let window = manager.windows[i]
     let role = window.role
@@ -560,8 +542,7 @@ proc finishManage(c: Client, manager: RiverManager) {.lameRaises.} =
   manager.opStart = false
   manager.opEnd = false
   manager.phase = riverConfiguring
-  manager.deadline =
-    getMonoTime() + initDuration(milliseconds = RiverConfigureTimeoutMs)
+  manager.deadline = getMonoTime() + initDuration(milliseconds = RiverConfigureTimeoutMs)
 
 func nodeRoot(node: Resource): Layer =
   result = nil
@@ -584,9 +565,7 @@ proc applyStackOp(c: Client, op: RiverStackOp) =
 
 proc finishRender(c: Client, manager: RiverManager) {.lameRaises.} =
   if manager.phase != riverRendering:
-    fail(
-      manager.managerId, RiverSequenceOrder, "render_finish outside a render sequence"
-    )
+    fail(manager.managerId, RiverSequenceOrder, "render_finish outside a render sequence")
   for i in 0 ..< manager.stackOps.len:
     c.applyStackOp(manager.stackOps[i])
   manager.stackOps.setLen(0)
@@ -728,9 +707,7 @@ proc handleRiverWindow(
   of "propose_dimensions":
     let req = packet.decode(decodeRiverWindowV1ProposeDimensions)
     if req.width < 0 or req.height < 0:
-      fail(
-        resource.id, RiverInvalidDimensions, "proposed dimensions must not be negative"
-      )
+      fail(resource.id, RiverInvalidDimensions, "proposed dimensions must not be negative")
     if live:
       manager.requireManage()
       window.proposedWidth = req.width
@@ -1055,8 +1032,9 @@ proc handleRiverXkbBindings(
     if c.nullable(req.seat, riverSeat) == nil:
       fail(1, 1, "an xkb binding requires a river_seat_v1")
     let bound = c.register(req.id, riverXkbBinding, resource.version)
-    let binding =
-      RiverBinding(objectId: bound.id, trigger: req.keysym, modifiers: req.modifiers)
+    let binding = RiverBinding(
+      objectId: bound.id, trigger: req.keysym, modifiers: req.modifiers
+    )
     bound.riverBinding = binding
     let manager = c.toplevels.river
     if manager != nil and manager.client == c:
@@ -1107,8 +1085,9 @@ proc forwardRiverRequest(
     if c.lookup(req.seat).kind != inputSeat:
       fail(1, 1, "resize requires a wl_seat")
     if manager != nil and manager.seatId != 0 and req.edges != 0:
-      event =
-        some(encodeRiverWindowV1PointerResizeRequested(id, manager.seatId, req.edges))
+      event = some(
+        encodeRiverWindowV1PointerResizeRequested(id, manager.seatId, req.edges)
+      )
   else:
     let req = packet.decode(decodeXdgToplevelShowWindowMenu)
     if c.lookup(req.seat).kind != inputSeat:

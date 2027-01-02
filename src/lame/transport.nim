@@ -340,9 +340,7 @@ proc enqueue*(
   # Keep adjacent small messages together (e.g. wl_pointer.motion and frame).
   # Preserve send boundaries for descriptors and partially written chunks.
   if fds.len == 0 and t.output.len > 0:
-    template last(): untyped =
-      t.output.peekLast()
-
+    template last: untyped = t.output.peekLast()
     let start = last.bytes.len
     if last.offset == 0 and last.descriptors.len == 0 and start + bytes.len <= ChunkSize:
       last.bytes.setLen(start + bytes.len)
