@@ -373,7 +373,7 @@ type
     owner: Client
     objectId, nodeId: uint32
     announced, closed, displayed: bool
-    titleSent, appIdSent, limitsSent, decorationSent: bool
+    titleSent, appIdSent, limitsSent, decorationSent, pidSent: bool
     sentTitle, sentAppId: string
     sentParent: RiverWindow
     sentLimits: SizeLimits

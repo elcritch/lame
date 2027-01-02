@@ -53,7 +53,12 @@ template withDisplay(host, path, body: untyped) {.untypedTemplate.} =
       removeDir(directory)
     let path = directory / "display"
     let host = newDisplayServer(
-      path, 64, 48, experimentalXdgShell = true, enableInput = true, manageWindows = true
+      path,
+      64,
+      48,
+      experimentalXdgShell = true,
+      enableInput = true,
+      manageWindows = true,
     )
     defer:
       host.close()
@@ -133,7 +138,8 @@ proc openWindow(app: Transport, host: DisplayServer) {.lameRaises.} =
   app.request(appSeat, 1, [appKeyboard])
   app.bindGlobal(
     globals.globalId("wp_single_pixel_buffer_manager_v1"),
-    "wp_single_pixel_buffer_manager_v1", appPixels,
+    "wp_single_pixel_buffer_manager_v1",
+    appPixels,
   )
   app.bindGlobal(globals.globalId("wp_viewporter"), "wp_viewporter", appViewporter)
   var title = initWireMessage(appToplevel, 2)
@@ -239,6 +245,10 @@ suite "river-window-management-v1":
       check titled >= 0
       var pos = HeaderSize
       check events[titled].bytes.readString(pos) == "Terminal"
+      when defined(linux):
+        # unreliable_pid: the test itself is the client
+        let pid = events.find(window, 15)
+        check pid >= 0 and events[pid].word() == uint32(getCurrentProcessId())
       check events[^1].id == managerId and events[^1].opcode == wmManageStart
 
       wm.request(window, 3, [40'u32, 20'u32]) # propose_dimensions
@@ -295,7 +305,9 @@ suite "river-window-management-v1":
       # Other keys reach the window.
       host.sendInput(InputEvent(kind: keyboardModifiers))
       host.sendInput(
-        InputEvent(kind: keyboardKey, code: 30, state: 1, keysym: 0x61, baseKeysym: 0x61)
+        InputEvent(
+          kind: keyboardKey, code: 30, state: 1, keysym: 0x61, baseKeysym: 0x61
+        )
       )
       app.exchange(host)
       check app.collect(appKeyboard).find(appKeyboard, 3) >= 0
@@ -383,7 +395,9 @@ suite "river-window-management-v1":
       defer:
         menu.close()
       let globals = menu.discover(host)
-      menu.bindGlobal(globals.globalId("wl_compositor"), "wl_compositor", menuCompositor, 6)
+      menu.bindGlobal(
+        globals.globalId("wl_compositor"), "wl_compositor", menuCompositor, 6
+      )
       menu.bindGlobal(
         globals.globalId("zwlr_layer_shell_v1"), "zwlr_layer_shell_v1", menuShell, 4
       )
@@ -391,9 +405,12 @@ suite "river-window-management-v1":
       menu.request(menuSeat, 1, [menuKeyboard])
       menu.bindGlobal(
         globals.globalId("wp_single_pixel_buffer_manager_v1"),
-        "wp_single_pixel_buffer_manager_v1", menuPixels,
+        "wp_single_pixel_buffer_manager_v1",
+        menuPixels,
       )
-      menu.bindGlobal(globals.globalId("wp_viewporter"), "wp_viewporter", menuViewporter)
+      menu.bindGlobal(
+        globals.globalId("wp_viewporter"), "wp_viewporter", menuViewporter
+      )
       menu.request(menuCompositor, 0, [menuSurface])
       var layer = initWireMessage(menuShell, 0)
       layer.addUint(menuLayer)
