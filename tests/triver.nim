@@ -239,6 +239,10 @@ suite "river-window-management-v1":
       check titled >= 0
       var pos = HeaderSize
       check events[titled].bytes.readString(pos) == "Terminal"
+      when defined(linux):
+        # unreliable_pid: the test itself is the client
+        let pid = events.find(window, 15)
+        check pid >= 0 and events[pid].word() == uint32(getCurrentProcessId())
       check events[^1].id == managerId and events[^1].opcode == wmManageStart
 
       wm.request(window, 3, [40'u32, 20'u32]) # propose_dimensions

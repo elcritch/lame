@@ -352,6 +352,13 @@ proc sendWindowState(c: Client, manager: RiverManager, window: RiverWindow) {.la
     window.sentAppId = role.appId
     window.appIdSent = true
     c.send encodeRiverWindowV1AppId(id, some(role.appId))
+  if not window.pidSent:
+    # the process that made the window (for a panel's global menu, say); the
+    # protocol calls it unreliable, as a pid may be reused
+    window.pidSent = true
+    let pid = window.owner.transport.peerPid
+    if pid > 0:
+      c.send encodeRiverWindowV1UnreliablePid(id, pid)
   let parent =
     if role.transientParent != nil: role.transientParent.riverManaged else: nil
   if parent != window.sentParent and (parent == nil or parent.objectId != 0):

@@ -126,6 +126,24 @@ func socketFd*(t: Transport): cint =
   ## Borrows the socket for poll. Returns -1 after close.
   if t != nil and t.socket.active: t.socket.number else: -1
 
+when defined(linux):
+  type PeerCredentials {.importc: "struct ucred", header: "<sys/socket.h>".} = object
+    pid: cint
+
+  let peerCredentials {.importc: "SO_PEERCRED", header: "<sys/socket.h>".}: cint
+
+proc peerPid*(t: Transport): int32 =
+  ## The pid of the process at the other end, 0 where the system does not
+  ## say (only Linux does, through SO_PEERCRED).
+  result = 0'i32
+  when defined(linux):
+    var credentials = default(PeerCredentials)
+    var size = SockLen(sizeof(credentials))
+    if getsockopt(
+      SocketHandle(t.socketFd), SOL_SOCKET, peerCredentials, addr credentials, addr size
+    ) == 0:
+      result = int32(credentials.pid)
+
 proc close*(t: Transport) =
   ## Closes the socket and all descriptors still queued in either direction.
   if t != nil:
